@@ -91,6 +91,22 @@ class PythonAiContractTest(unittest.TestCase):
             self.assertIn("emit_product", tool_types)
             self.assertEqual(resp.json()["product"]["name"], "Kilchoman Sanaig")
 
+    def test_load_embedder_warmup_rejects_broken_transform_and_reports_honest_health(self):
+        broken_embedder = types.SimpleNamespace(
+            is_fitted=True,
+            n_components=3,
+            transform_one=lambda _vec: (_ for _ in ()).throw(KeyError(78)),
+        )
+        with patch.object(ai_main, "FLAVOR_MODEL_PATH", "/tmp/fake_broken.pkl"), \
+             patch("os.path.exists", return_value=True), \
+             patch.object(ai_main.FlavorEmbedder, "load", return_value=broken_embedder):
+            self.assertIsNone(ai_main._load_embedder())
+
+        with patch.object(ai_main, "_EMBEDDER", None):
+            resp = self.client.get("/internal/health", headers=self.headers)
+            self.assertEqual(resp.status_code, 200)
+            self.assertFalse(resp.json()["flavor_space_fitted"])
+
 
 if __name__ == "__main__":
     unittest.main()

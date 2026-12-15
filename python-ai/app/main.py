@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import time
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
@@ -28,7 +29,8 @@ APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
 INTERNAL_TOKEN = os.getenv("PYTHON_AI_INTERNAL_TOKEN", "dev-internal-token")
 BIZROUTER_BASE_URL = os.getenv("BIZROUTER_BASE_URL", "https://api.bizrouter.ai")
 BIZROUTER_API_KEY = os.getenv("BIZROUTER_API_KEY", "").strip()
-WEB_ENRICH_ENABLED = os.getenv("WEB_ENRICH_ENABLED", "true").strip().lower() not in ("0", "false", "no")
+WEB_ENRICH_ENABLED = os.getenv("WEB_ENRICH_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+ENRICH_TOTAL_DEADLINE_SECONDS = float(os.getenv("ENRICH_TOTAL_DEADLINE_SECONDS", "38.0"))
 VISION_MODEL = os.getenv("VISION_MODEL", "anthropic/claude-sonnet-4-5")
 ENRICH_MODEL = os.getenv("ENRICH_MODEL", "anthropic/claude-sonnet-4-5")
 FLAVOR_MODEL = os.getenv("FLAVOR_MODEL", "anthropic/claude-haiku-4-5")
@@ -97,9 +99,13 @@ def _load_embedder() -> Optional[FlavorEmbedder]:
         return None
     try:
         emb = FlavorEmbedder.load(FLAVOR_MODEL_PATH)
-        return emb if emb.is_fitted else None
+        if not emb.is_fitted:
+            return None
+        # Warmup smoke verification: guarantees Numba/UMAP transform actually works before reporting fitted=True
+        emb.transform_one([3.0] * len(AXES))
+        return emb
     except Exception as exc:
-        logger.warning("Failed to load UMAP embedder from %s: %s", FLAVOR_MODEL_PATH, exc)
+        logger.warning("Embedder load/warmup failed from %s (%s); reporting flavor_space_fitted=False", FLAVOR_MODEL_PATH, exc)
         return None
 
 
@@ -342,9 +348,14 @@ def enrich_product(body: EnrichIn):
         "실제로 확인되지 않으면 found=false로."
     )
 
-    client = _bizrouter_client("bottle-universe-enrich", timeout=10.0)
+    deadline = time.monotonic() + ENRICH_TOTAL_DEADLINE_SECONDS
     messages: list[dict[str, Any]] = [{"role": "user", "content": query}]
     for _ in range(6):
+        remaining = deadline - time.monotonic()
+        if remaining <= 1.0:
+            logger.warning("web_search enrich exceeded total deadline (%.1fs); returning MISS", ENRICH_TOTAL_DEADLINE_SECONDS)
+            break
+        client = _bizrouter_client("bottle-universe-enrich", timeout=min(15.0, remaining))
         resp = client.messages.create(
             model=ENRICH_MODEL,
             max_tokens=1200,

@@ -73,7 +73,8 @@ public class HttpPythonAiGateway implements PythonAiGateway {
         String baseUrl = aiProperties.pythonService().baseUrl();
         this.internalToken = aiProperties.pythonService().internalToken();
         this.visionClient = buildClient(baseUrl, internalToken, Duration.ofSeconds(2), Duration.ofSeconds(8));
-        this.enrichClient = buildClient(baseUrl, internalToken, Duration.ofSeconds(2), Duration.ofSeconds(12));
+        // Strictly greater than python-ai ENRICH_TOTAL_DEADLINE_SECONDS (38s) so Python aborts cleanly before Spring disconnects
+        this.enrichClient = buildClient(baseUrl, internalToken, Duration.ofSeconds(2), Duration.ofSeconds(45));
         this.reviewClient = buildClient(baseUrl, internalToken, Duration.ofSeconds(3), Duration.ofSeconds(50));
         this.healthClient = buildClient(baseUrl, internalToken, Duration.ofMillis(400), Duration.ofMillis(600));
     }

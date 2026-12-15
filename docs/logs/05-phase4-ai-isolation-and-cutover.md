@@ -18,11 +18,11 @@
 - `HybridLookupService` + `CatalogTermStatsRefresher`: `REPEATABLE READ` GIN FTS + `search_tokens &&` 검색, 5가지 판정(`HIT/AMBIGUOUS/LOW_CONFIDENCE/ENRICHED/MISS`), `saveWeb` 시 30초 최소 간격 비동기 쓰로틀 `REFRESH MATERIALIZED VIEW CONCURRENTLY` (신규 웹 보강 상품의 전역 DF/IDF 반영은 최대 30초 지연 트레이드오프).
 
 ### 1.3 Resilience4j 장애 격리 & Python 3.10 AI 마이크로서비스 (`infra/ai/`, `python-ai/`)
-- `HttpPythonAiGateway`: `aiVision`, `aiEnrich`, `aiFlavor`, `aiReviewAnalysis` 도메인별 CircuitBreaker + Bulkhead + 동기 `RestClient` 소켓 타임아웃(connect 2~3s / read 8~50s) + `X-Internal-Token` 인증 + 우아한 폴백(`StubFlavorVectorizer`, 힌트 추출, `MISS`).
+- `HttpPythonAiGateway`: `aiVision`, `aiEnrich`, `aiFlavor`, `aiReviewAnalysis` 도메인별 CircuitBreaker + Bulkhead + 동기 `RestClient` 소켓 타임아웃(connect 2~3s / read `aiVision` 8s · `aiEnrich` 45s[Python 전체 마감 38s 초과 보장] · `aiReviewAnalysis` 50s) + `X-Internal-Token` 인증 + 우아한 폴백(`StubFlavorVectorizer`, 힌트 추출, `MISS`).
 - `python-ai/`: `python:3.10-slim` 고정 Dockerfile(`numpy`/`scikit-learn`/`umap-learn` 및 `FlavorEmbedder` 포함), **BizRouter** 게이트웨이 연동:
   - `/internal/v1/vision/extract`: Claude Vision 추출(API 키 미설정 시 힌트 폴백)
-  - `/internal/v1/enrich`: 원본 `enricher.py`의 `web_search_20250305` + `pause_turn` 루프 + `emit_product` 1:1 이식(`WEB_ENRICH_ENABLED` 플래그 제어)
-  - `/internal/v1/flavor/vectorize` · `/internal/v1/flavor/position`: LLM 벡터화 및 `FlavorEmbedder`(`BOTTLE_FLAVOR_MODEL_PATH`, `./models:/models:ro`) 3D 투영 + `scripts/backfill_product_flavors.py` 오프라인 배치 적재 스크립트(모델 파일 미마운트 시 정직하게 `409 flavor_space_not_built` 반환)
+  - `/internal/v1/enrich`: 원본 `enricher.py`의 `web_search_20250305` + `pause_turn` 루프 + `emit_product` 1:1 이식, 전체 벽시계 마감(`ENRICH_TOTAL_DEADLINE_SECONDS=38s`, `WEB_ENRICH_ENABLED=false` 옵트인 기본값)
+  - `/internal/v1/flavor/vectorize` · `/internal/v1/flavor/position`: LLM 벡터화 및 `FlavorEmbedder`(`BOTTLE_FLAVOR_MODEL_PATH`, `./models:/models:ro`) 3D 투영. 기동 시 `transform_one` 워밍업 검증 실패(예: 구 Numba/pynndescent 레거시 피클 `KeyError: 78`) 시 `None` 처리해 `/internal/health`가 정직하게 `flavor_space_fitted: false`를 보고. 운영 3D 좌표계는 호스트에서 `scripts/backfill_product_flavors.py` 실행(읽기/쓰기 트랜잭션 분리 + 임시 파일 저장→DB 커밋→원자적 rename, 관찰 데이터 없는 상품은 미생성 의도) 후 `docker compose restart python-ai`로 활성화.
   - `/internal/v1/reviews/analyze`: Anthropic SDK 예외(401/403/404/429/502/504) 명시적 HTTP 매핑 및 계약 테스트(`python-ai/tests/test_main.py`, `HttpPythonAiGatewayContractTest`) 완비.
 
 ### 1.4 잔여 엔드포인트 & 긴 리뷰 비동기 워커
@@ -54,4 +54,8 @@
   - `aiFlavor` 인스턴스 분리 + `ApiException` ignoreExceptions 설정(`/flavor/position` 409가 `/scan` `aiVision`을 절대 오염시키지 않음).
   - `aiReviewAnalysis` ignoreExceptions에 `AiConfigUnavailableException` + `NonRetryableReviewAnalysisException` 제외, `CallNotPermittedException`·`BulkheadFullException` 시 `releaseJob(30s)`로 시도 횟수 환원 + `AiConfigUnavailableException` 시 잔여 배치 전체 반납·중단 + Step 3 `analysis_attempts` 리스 소유권 검증.
 - **P1-5 / PM P2 (`saveWeb` Python 1:1 계약 일치)**: 64자리 SHA-256 `web_` ID 골드 픽스처 검증(`web_e03613c9...`), `content_hash` 키(`price_usd`/`rating`/`rating_scale_max` 포함) 일치, `pg_advisory_xact_lock(6142824)`, 비활성 중복 미부활, `abv`/NUL/신뢰도 검증, `product_sources(web_ondemand, unreviewed)` 기록, 30초 쓰로틀 `CONCURRENTLY` MV 갱신.
+- **PM 조건부 승인 잔여 P1 2건 및 P2 마감 반영**:
+  - **P1 #1 (UMAP 레거시 pkl `KeyError: 78` 방어 및 정책 명문화)**: `_load_embedder()`에 `transform_one` 워밍업 스모크 검증 및 실패 시 `None` 폴백(정직한 `flavor_space_fitted: false` 보고)을 추가하고 단위 테스트 검증 완료. ADR-0001 및 일지 05를 "신규 Python 3.10 런타임 `backfill_product_flavors.py` 재생성 정책"으로 정정.
+  - **P1 #2 (`web_search` enrich 타임아웃 예산 정렬)**: Python 전체 루프 벽시계 마감(`ENRICH_TOTAL_DEADLINE_SECONDS=38s`) < Spring `enrichClient` read timeout(`45s`)으로 정렬하고 `WEB_ENRICH_ENABLED=false` 안전 옵트인 기본값 적용.
+  - **P2 (`backfill_product_flavors.py` 운영 안전성)**: SELECT 후 읽기 트랜잭션 종료(`idle in transaction` 제거), 임시 파일 저장 → DB 커밋 → `os.replace` 원자적 교체, 실행 후 `docker compose restart python-ai` 절차 명문화.
 - **P1-6 / P1-7 / P3 & 마이그레이션 유의사항**: `TextNormalizer` `U+3000`/NBSP 유니코드 공백 분리 + `SequenceMatcher` UTF-32 코드포인트 배열, `ScanHistoryService.recordScanSafely` `REQUIRES_NEW` 롤백 안전성, `/scan_base64` `@NotNull` 422 검증. *(주의: 리뷰 반영 과정에서 `V3`/`V4` 체크섬이 수정되었으므로 기존 공유 DB에 이미 초기 `V3`/`V4`가 적용된 경우 `flyway repair` 또는 신규 마이그레이션 적용이 필요하다.)*

@@ -49,7 +49,7 @@
 
 | 평가 기준 | 대안 A (100% Java 단일) | 대안 B (프록시 분기 + DB 공유) | 대안 C (Spring Core + Stateless Python AI) |
 |---|---|---|---|
-| 기존 UMAP 3D 좌표계(`flavor_embedder.pkl`) 호환성 | 불가 (재설계·좌표 왜곡) | 완전 호환 | **완전 호환** (Python 3.10 격리 유지) |
+| UMAP 3D 좌표계(`FlavorEmbedder`) 재현·운영성 | 불가 (재설계·좌표 왜곡) | 호환 가능 | **Python 3.10 격리 + 신규 버전 백필(`backfill_product_flavors.py`)로 안정 재현** |
 | DB 트랜잭션·스키마 단일 소유권 | 단일 소유 (양호) | 이중 소유 (스키마 드리프트 위험) | **Spring Core 단독 소유** (명확한 경계) |
 | AI 장애·지연 시 코어 서비스 생존성 | 스레드 풀/서킷 격리 필요 | 스캔·조회 경로 동반 502 장애 | **프로세스 + Resilience4j 이중 격리 (코어 100% 생존)** |
 | 배포·운영 복잡도 | 낮음 (컨테이너 1개) | 높음 (양쪽 DB/인증 동기화) | 중간 (내부 Stateless 컨테이너 1개 추가) |
@@ -70,7 +70,7 @@
 
 ### 긍정적 효과 (Positive)
 - **완벽한 장애 격리**: Python AI 컨테이너가 OOM으로 재시작되거나 Anthropic API가 30초 이상 지연되어도, Spring Core의 인증·도감·상품 상세·로컬 `/lookup`·리뷰·보관함 API는 영향 없이 동작하며 `/scan_base64` 역시 500/502 대신 서킷 브레이커 폴백(`LOW_CONFIDENCE`/`MISS` → 수동 검색 유도)으로 우아하게 저하(Graceful Degradation)된다.
-- **런타임 독립성 확보**: Java 21 LTS와 Python 3.10(Numba/UMAP 호환 버전)을 각자의 최적 런타임으로 독립 업그레이드·스케일링할 수 있다.
+- **런타임 독립성 및 워밍업 가드 확보**: Java 21 LTS와 Python 3.10을 독립 배포·스케일링할 수 있다. 특히 Numba/pynndescent 버전 차이에 따른 레거시 피클 직렬화 오류(실물 371KB pkl `KeyError: 78` 재현 확인)를 방어하기 위해 `_load_embedder()` 기동 시 `transform_one` 워밍업 검증을 강제하고, 운영 컷오버 시 `scripts/backfill_product_flavors.py`로 현재 Python 3.10 런타임에 맞는 새 `flavor_models.version` 피클·DB 좌표를 일괄 생성하는 정책을 채택했다.
 - **조회 성능 극대화**: `pipeline.py`의 조회 시점 실시간 `flavor.position()` 호출을 제거하고 DB 영속 좌표(`product_flavors`)로 전환하여 `/lookup` 지연을 수백 ms~수 초에서 수십 ms로 단축한다.
 
 ### 감수하는 비용 및 완화책 (Negative & Mitigations)

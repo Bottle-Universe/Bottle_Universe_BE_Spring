@@ -149,7 +149,7 @@ app:
       review-analysis-model: ${REVIEW_ANALYSIS_MODEL:anthropic/claude-opus-5.5}
       review-analysis-effort: ${REVIEW_ANALYSIS_EFFORT:high}
 
-# Synchronous RestClient enforces connect/read timeouts directly (aiVision 8s, aiEnrich 12s, aiReviewAnalysis 50s).
+# Synchronous RestClient enforces connect/read timeouts directly (aiVision 8s, aiEnrich 45s > python 38s deadline, aiReviewAnalysis 50s).
 resilience4j:
   circuitbreaker:
     instances:

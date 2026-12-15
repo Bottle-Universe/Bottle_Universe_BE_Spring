@@ -1,5 +1,7 @@
 package app.bottleuniverse.lookup;
 
+import jakarta.validation.constraints.NotNull;
+
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -160,7 +162,7 @@ public final class LookupModels {
         }
     }
 
-    public record ScanBase64Request(String imageBase64, String mime) {
+    public record ScanBase64Request(@NotNull String imageBase64, String mime) {
     }
 
     public record RankedCandidate(CatalogProductRecord product, double score, Map<String, Object> why) {

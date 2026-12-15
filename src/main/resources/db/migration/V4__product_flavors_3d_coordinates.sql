@@ -31,3 +31,8 @@ CREATE TABLE IF NOT EXISTS product_flavors (
 
 CREATE INDEX IF NOT EXISTS ix_product_flavors_model_version
     ON product_flavors (model_version);
+
+-- Guarantee at most one active 3D coordinate model at any time
+CREATE UNIQUE INDEX IF NOT EXISTS uq_flavor_models_single_active
+    ON flavor_models ((1))
+    WHERE is_active = true;

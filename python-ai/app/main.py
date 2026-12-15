@@ -1,23 +1,34 @@
 """Stateless Python 3.10 AI Microservice (ADR-0001).
 
 Spring Boot Core handles 100% of external client contracts, authentication, and PostgreSQL
-transactions. This service only executes isolated Vision, Web Enrich, Flavor Vector/UMAP,
-and Long-Review BizRouter LLM inference behind `X-Internal-Token`.
+transactions. This service executes isolated Vision extraction, Web Enrich, Flavor
+vectorization/UMAP 3D positioning, and Long-Review BizRouter LLM analysis behind
+`X-Internal-Token`.
 """
 from __future__ import annotations
 
 import hmac
 import json
+import logging
 import os
+import pickle
+from contextlib import asynccontextmanager
 from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+logger = logging.getLogger("python_ai")
+
+APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
 INTERNAL_TOKEN = os.getenv("PYTHON_AI_INTERNAL_TOKEN", "dev-internal-token")
 BIZROUTER_BASE_URL = os.getenv("BIZROUTER_BASE_URL", "https://api.bizrouter.ai")
-BIZROUTER_API_KEY = os.getenv("BIZROUTER_API_KEY", "")
+BIZROUTER_API_KEY = os.getenv("BIZROUTER_API_KEY", "").strip()
+VISION_MODEL = os.getenv("VISION_MODEL", "anthropic/claude-sonnet-4-5")
+ENRICH_MODEL = os.getenv("ENRICH_MODEL", "anthropic/claude-sonnet-4-5")
+FLAVOR_MODEL = os.getenv("FLAVOR_MODEL", "anthropic/claude-haiku-4-5")
 REVIEW_ANALYSIS_MODEL = os.getenv("REVIEW_ANALYSIS_MODEL", "anthropic/claude-opus-5.5")
+FLAVOR_MODEL_PATH = os.getenv("BOTTLE_FLAVOR_MODEL_PATH", "")
 PROMPT_VERSION = "review-flavor-v2"
 
 AXES = [
@@ -34,7 +45,47 @@ LABELS = {
     "yeast_earthy": "효모·흙내음", "peat_smoky": "피트·스모키",
 }
 
-app = FastAPI(title="Bottle Universe Python 3.10 AI Service", version="0.1.0")
+BASELINES = {
+    "whisky": [3, 1, 1, 1, 6, 0, 7, 7, 4, 2, 4, 6, 4, 1, 2],
+    "wine": [3, 6, 2, 5, 5, 0, 3, 5, 6, 4, 1, 3, 2, 2, 0],
+    "beer": [3, 2, 2, 1, 4, 7, 2, 4, 3, 3, 3, 1, 2, 5, 0],
+    "sake": [4, 3, 5, 0, 4, 1, 3, 4, 5, 4, 1, 1, 1, 4, 0],
+}
+
+CATEGORY_ALIASES = {
+    "위스키": "whisky", "증류주": "whisky", "whisky": "whisky", "whiskey": "whisky",
+    "와인": "wine", "wine": "wine",
+    "맥주": "beer", "beer": "beer",
+    "사케": "sake", "sake": "sake", "청주": "sake",
+}
+
+_EMBEDDER: Any = None
+
+
+def _load_embedder() -> Any:
+    if not FLAVOR_MODEL_PATH or not os.path.exists(FLAVOR_MODEL_PATH):
+        return None
+    try:
+        with open(FLAVOR_MODEL_PATH, "rb") as fp:
+            obj = pickle.load(fp)
+        if hasattr(obj, "transform_one") or hasattr(obj, "transform"):
+            return obj
+    except Exception as exc:
+        logger.warning("Failed to load UMAP embedder from %s: %s", FLAVOR_MODEL_PATH, exc)
+    return None
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global _EMBEDDER
+    if APP_ENV == "production" and (not INTERNAL_TOKEN or INTERNAL_TOKEN == "dev-internal-token"):
+        raise RuntimeError("PYTHON_AI_INTERNAL_TOKEN must be set to a strong non-default value in production")
+    _EMBEDDER = _load_embedder()
+    yield
+    _EMBEDDER = None
+
+
+app = FastAPI(title="Bottle Universe Python 3.10 AI Service", version="0.2.0", lifespan=lifespan)
 
 
 def require_internal_token(x_internal_token: Optional[str] = Header(default=None)) -> None:
@@ -42,9 +93,55 @@ def require_internal_token(x_internal_token: Optional[str] = Header(default=None
         raise HTTPException(status_code=401, detail={"code": "unauthorized_internal_call"})
 
 
+def _bizrouter_client(title: str, timeout: float = 45.0):
+    import anthropic
+
+    return anthropic.Anthropic(
+        api_key=BIZROUTER_API_KEY,
+        base_url=BIZROUTER_BASE_URL,
+        timeout=timeout,
+        max_retries=0,
+        default_headers={"X-Title": title},
+    )
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    start, end = raw_text.find("{"), raw_text.rfind("}")
+    if start == -1 or end <= start:
+        raise HTTPException(status_code=502, detail={"code": "invalid_llm_output"})
+    try:
+        parsed = json.loads(raw_text[start : end + 1])
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=502, detail={"code": "invalid_llm_output"}) from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=502, detail={"code": "invalid_llm_output"})
+    return parsed
+
+
+def _stub_vectorize(text: str, category: Optional[str]) -> dict[str, Any]:
+    scores: dict[str, Optional[int]] = {axis: None for axis in AXES}
+    lower = (text or "").lower()
+    if any(k in lower for k in ("피트", "스모키", "peat", "smoky")):
+        scores["peat_smoky"] = 8
+    if any(k in lower for k in ("바닐라", "오크", "vanilla", "oak")):
+        scores["oak_vanilla"] = 7
+    if any(k in lower for k in ("달콤", "단맛", "sweet", "honey")):
+        scores["sweet"] = 6
+    known = [ax for ax in AXES if scores[ax] is not None]
+    canon = CATEGORY_ALIASES.get((category or "").strip().lower()) or CATEGORY_ALIASES.get((category or "").strip())
+    return {
+        "scores": scores,
+        "labels": LABELS,
+        "known": known,
+        "coverage": round(len(known) / len(AXES), 3),
+        "category": canon,
+        "source": "stub",
+    }
+
+
 class VisionExtractIn(BaseModel):
-    image_base64: Optional[str] = None
-    mime: Optional[str] = None
+    image_base64: Optional[str] = Field(default=None, max_length=15_000_000)
+    mime: Optional[str] = Field(default=None, max_length=64)
     hint: Optional[dict[str, Any]] = None
 
 
@@ -62,24 +159,31 @@ class EnrichIn(BaseModel):
 
 
 class FlavorVectorizeIn(BaseModel):
-    text: str
+    text: str = Field(max_length=6000)
     category: Optional[str] = None
 
 
 class FlavorPositionIn(BaseModel):
-    text: Optional[str] = None
+    text: Optional[str] = Field(default=None, max_length=6000)
     scores: Optional[dict[str, Optional[int]]] = None
     category: Optional[str] = None
 
 
 class ReviewAnalyzeIn(BaseModel):
-    body: str
+    body: str = Field(min_length=1, max_length=6000)
     category: Optional[str] = None
+
+
+@app.get("/internal/live")
+def internal_live():
+    """Unauthenticated minimal liveness probe for container healthchecks."""
+    return {"status": "alive"}
 
 
 @app.get("/internal/health", dependencies=[Depends(require_internal_token)])
 def internal_health():
     has_key = bool(BIZROUTER_API_KEY)
+    fitted = _EMBEDDER is not None
     return {
         "status": "ok",
         "gateway": "bizrouter",
@@ -87,53 +191,117 @@ def internal_health():
         "extractor": "claude_vision" if has_key else "stub",
         "enricher": "claude_web" if has_key else "disabled",
         "vectorizer": "llm" if has_key else "stub",
-        "flavor_space_fitted": False,
+        "flavor_space_fitted": fitted,
         "flavor_dims": 3,
     }
 
 
 @app.post("/internal/v1/vision/extract", dependencies=[Depends(require_internal_token)])
 def extract_label(body: VisionExtractIn):
-    # Returns hint-based stub extraction when no Vision API key is configured.
     hint = body.hint or {}
+    if not BIZROUTER_API_KEY or not body.image_base64:
+        return {
+            "producer": hint.get("producer"),
+            "brand": hint.get("brand"),
+            "expression": hint.get("expression"),
+            "age": hint.get("age"),
+            "abv": hint.get("abv"),
+            "cask": hint.get("cask"),
+            "vintage": hint.get("vintage"),
+            "category": hint.get("category"),
+            "country": hint.get("country"),
+            "confidence": hint.get("confidence", 0.9 if hint else None),
+        }
+
+    mime = body.mime if body.mime in ("image/jpeg", "image/png", "image/webp", "image/gif") else "image/jpeg"
+    client = _bizrouter_client("bottle-universe-vision", timeout=7.0)
+    prompt = (
+        "Read the bottle label in this image and return ONLY a single JSON object with keys: "
+        "producer, brand, expression, age, abv (number or null), cask, vintage, category "
+        "(one of 위스키, 와인, 맥주, 사케 or null), country, confidence (0..1 float). "
+        "Use null for unknown fields."
+    )
+    resp = client.messages.create(
+        model=VISION_MODEL,
+        max_tokens=512,
+        messages=[{
+            "role": "user",
+            "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": mime, "data": body.image_base64}},
+                {"type": "text", "text": prompt},
+            ],
+        }],
+    )
+    text = "\n".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
+    parsed = _extract_json_object(text)
     return {
-        "producer": hint.get("producer"),
-        "brand": hint.get("brand"),
-        "expression": hint.get("expression"),
-        "age": hint.get("age"),
-        "abv": hint.get("abv"),
-        "cask": hint.get("cask"),
-        "vintage": hint.get("vintage"),
-        "category": hint.get("category"),
-        "country": hint.get("country"),
-        "confidence": hint.get("confidence", 0.9 if hint else None),
+        "producer": parsed.get("producer") or hint.get("producer"),
+        "brand": parsed.get("brand") or hint.get("brand"),
+        "expression": parsed.get("expression") or hint.get("expression"),
+        "age": str(parsed["age"]) if parsed.get("age") is not None else hint.get("age"),
+        "abv": parsed.get("abv") if parsed.get("abv") is not None else hint.get("abv"),
+        "cask": parsed.get("cask") or hint.get("cask"),
+        "vintage": str(parsed["vintage"]) if parsed.get("vintage") is not None else hint.get("vintage"),
+        "category": parsed.get("category") or hint.get("category"),
+        "country": parsed.get("country") or hint.get("country"),
+        "confidence": parsed.get("confidence", 0.8),
     }
 
 
 @app.post("/internal/v1/enrich", dependencies=[Depends(require_internal_token)])
 def enrich_product(body: EnrichIn):
-    # Stateless web enrichment endpoint; returns None when disabled/no key so Spring returns MISS cleanly.
-    return {"product": None}
+    if not BIZROUTER_API_KEY:
+        return {"product": None}
+    client = _bizrouter_client("bottle-universe-enrich", timeout=10.0)
+    prompt = (
+        "Identify this alcoholic beverage from the label extraction and return ONLY a JSON object "
+        '{"product": {"name": str, "brand": str, "category": "위스키"|"와인"|"맥주"|"사케", '
+        '"variety": str, "abv": number|null, "country": str, "region": str, "description": str, '
+        '"attributes": {"producer": str, "age": str|int|null, "cask": str|null, "web_confidence": 0..1}}} '
+        'or {"product": null} if uncertain.\n'
+        f"Extraction: {json.dumps(body.model_dump(exclude_none=True), ensure_ascii=False)}"
+    )
+    resp = client.messages.create(
+        model=ENRICH_MODEL,
+        max_tokens=768,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    text = "\n".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
+    parsed = _extract_json_object(text)
+    return {"product": parsed.get("product")}
 
 
 @app.post("/internal/v1/flavor/vectorize", dependencies=[Depends(require_internal_token)])
 def vectorize_flavor(body: FlavorVectorizeIn):
-    scores = {axis: None for axis in AXES}
-    text = (body.text or "").lower()
-    if any(k in text for k in ("피트", "스모키", "peat", "smoky")):
-        scores["peat_smoky"] = 8
-    if any(k in text for k in ("바닐라", "오크", "vanilla", "oak")):
-        scores["oak_vanilla"] = 7
-    if any(k in text for k in ("달콤", "단맛", "sweet", "honey")):
-        scores["sweet"] = 6
+    if not BIZROUTER_API_KEY:
+        return _stub_vectorize(body.text, body.category)
+    client = _bizrouter_client("bottle-universe-flavor-vec", timeout=7.0)
+    prompt = (
+        f"Score only the flavor axes explicitly mentioned in this tasting note on an integer 0..10 scale "
+        f"(null if not mentioned). Allowed keys: {', '.join(AXES)}. Return ONLY JSON {{\"scores\": {{...}}}}.\n"
+        f"Category: {body.category or 'unknown'}\nText: {body.text}"
+    )
+    resp = client.messages.create(
+        model=FLAVOR_MODEL,
+        max_tokens=512,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    text = "\n".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
+    parsed = _extract_json_object(text)
+    raw_scores = parsed.get("scores") if isinstance(parsed.get("scores"), dict) else {}
+    scores: dict[str, Optional[int]] = {}
+    for ax in AXES:
+        val = raw_scores.get(ax)
+        scores[ax] = max(0, min(10, int(val))) if isinstance(val, int) and not isinstance(val, bool) else None
     known = [ax for ax in AXES if scores[ax] is not None]
+    canon = CATEGORY_ALIASES.get((body.category or "").strip().lower()) or CATEGORY_ALIASES.get((body.category or "").strip())
     return {
         "scores": scores,
         "labels": LABELS,
         "known": known,
         "coverage": round(len(known) / len(AXES), 3),
-        "category": body.category,
-        "source": "python-ai-stub",
+        "category": canon,
+        "source": "llm",
     }
 
 
@@ -141,7 +309,32 @@ def vectorize_flavor(body: FlavorVectorizeIn):
 def position_flavor(body: FlavorPositionIn):
     if not body.text and not body.scores:
         raise HTTPException(status_code=400, detail={"code": "text_or_scores_required"})
-    raise HTTPException(status_code=409, detail={"code": "flavor_space_not_built"})
+    if _EMBEDDER is None:
+        raise HTTPException(status_code=409, detail={"code": "flavor_space_not_built"})
+    if body.scores is not None:
+        scores = {ax: body.scores.get(ax) for ax in AXES}
+        known = [ax for ax in AXES if scores[ax] is not None]
+        canon = CATEGORY_ALIASES.get((body.category or "").strip().lower()) or CATEGORY_ALIASES.get((body.category or "").strip())
+        flavor = {
+            "scores": scores,
+            "labels": LABELS,
+            "known": known,
+            "coverage": round(len(known) / len(AXES), 3),
+            "category": canon,
+            "source": "input",
+        }
+    else:
+        flavor = vectorize_flavor(FlavorVectorizeIn(text=body.text or "", category=body.category))
+        scores = flavor["scores"]
+        canon = flavor["category"]
+    baseline = BASELINES.get(canon or "", [3, 3, 2, 2, 5, 2, 4, 5, 4, 3, 2, 3, 2, 3, 0])
+    vec = [float(scores[ax] if scores[ax] is not None else baseline[i]) for i, ax in enumerate(AXES)]
+    if hasattr(_EMBEDDER, "transform_one"):
+        coords = _EMBEDDER.transform_one(vec)
+    else:
+        arr = _EMBEDDER.transform([vec])[0]
+        coords = {"x": float(arr[0]), "y": float(arr[1]), "z": float(arr[2])}
+    return {"coordinates": coords, "flavor": flavor}
 
 
 @app.post("/internal/v1/reviews/analyze", dependencies=[Depends(require_internal_token)])
@@ -149,18 +342,10 @@ def analyze_review(body: ReviewAnalyzeIn):
     if not BIZROUTER_API_KEY:
         raise HTTPException(status_code=401, detail={"code": "bizrouter_api_key_missing"})
 
-    import anthropic
-
-    client = anthropic.Anthropic(
-        api_key=BIZROUTER_API_KEY,
-        base_url=BIZROUTER_BASE_URL,
-        timeout=55.0,
-        max_retries=1,
-        default_headers={"X-Title": "bottle-universe-review-analysis"},
-    )
+    client = _bizrouter_client("bottle-universe-review-analysis", timeout=45.0)
     prompt = (
         "Extract only flavor axes explicitly supported by verbatim quotes in <review>. "
-        "Return strict JSON: {\"flavors\": [{\"axis\": ..., \"score\": 0-10 int, \"evidence\": \"verbatim quote\"}]}.\n"
+        'Return strict JSON: {"flavors": [{"axis": ..., "score": 0-10 int, "evidence": "verbatim quote"}]}.\n'
         f"Category: {body.category or 'unknown'}\n"
         f"<review>\n{body.body}\n</review>"
     )
@@ -170,11 +355,7 @@ def analyze_review(body: ReviewAnalyzeIn):
         messages=[{"role": "user", "content": prompt}],
     )
     text_parts = [block.text for block in resp.content if getattr(block, "type", None) == "text"]
-    raw_text = "\n".join(text_parts).strip()
-    start, end = raw_text.find("{"), raw_text.rfind("}")
-    if start == -1 or end <= start:
-        raise HTTPException(status_code=502, detail={"code": "invalid_llm_output"})
-    parsed = json.loads(raw_text[start : end + 1])
+    parsed = _extract_json_object("\n".join(text_parts).strip())
     return {
         "flavors": parsed.get("flavors", []),
         "model_name": REVIEW_ANALYSIS_MODEL,

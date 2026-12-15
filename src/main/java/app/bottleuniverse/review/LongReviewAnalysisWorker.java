@@ -3,6 +3,8 @@ package app.bottleuniverse.review;
 import app.bottleuniverse.flavor.FlavorAxes;
 import app.bottleuniverse.infra.ai.PythonAiGateway;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.resilience4j.bulkhead.BulkheadFullException;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
@@ -26,7 +28,8 @@ import java.util.UUID;
  * <ol>
  *   <li><b>Step 1 (Claim & Commit)</b>: {@code FOR UPDATE SKIP LOCKED}로 작업 임대 획득(300초 lease) 후 즉시 커밋.</li>
  *   <li><b>Step 2 (Lock-Free AI Call)</b>: DB 락 없이 Python AI(BizRouter) 호출 및 원문 인용 근거 검증({@link ReviewEvidenceGrounder}).</li>
- *   <li><b>Step 3 (Pessimistic Verify & Write)</b>: {@code FOR UPDATE} 재잠금 후 {@code content_version} 일치 시에만 반영(Stale Write 원천 차단)하고
+ *   <li><b>Step 3 (Pessimistic Verify & Write)</b>: {@code FOR UPDATE} 재잠금 후 {@code content_version}과
+ *       임대 시 획득한 {@code analysis_attempts}가 모두 일치할 때만 반영(Stale Write 및 리스 만료 덮어쓰기 원천 차단)하고
  *       {@link FlavorObservationChangedEvent}를 발행해 {@code TasteSpace} 캐시를 {@code AFTER_COMMIT} 무효화한다.</li>
  * </ol>
  */
@@ -34,6 +37,7 @@ import java.util.UUID;
 public class LongReviewAnalysisWorker {
 
     private static final Logger log = LoggerFactory.getLogger(LongReviewAnalysisWorker.class);
+    private static final long CIRCUIT_OPEN_RETRY_DELAY_SECONDS = 30L;
 
     private final JdbcClient jdbcClient;
     private final PythonAiGateway aiGateway;
@@ -61,16 +65,38 @@ public class LongReviewAnalysisWorker {
         this.tx = new TransactionTemplate(transactionManager);
     }
 
-    public record AnalysisJob(UUID reviewId, String productId, int contentVersion, String body, String category) {
+    public record AnalysisJob(
+            UUID reviewId,
+            String productId,
+            int contentVersion,
+            int claimedAttempts,
+            String body,
+            String category
+    ) {
     }
 
-    /** 1회 폴링 배치 처리 (스케줄러 또는 수동/테스트 트리거에서 호출). 처리한 잡 수를 반환한다. */
-    public int processBatch(int limit) {
+    public record BatchOutcome(int claimedCount, int processedCount, boolean configUnavailable) {
+    }
+
+    /**
+     * 1회 폴링 배치 처리.
+     * {@link PythonAiGateway.AiConfigUnavailableException} 발생 시 남은 잡 전체를 즉시 반납하고 배치를 중단한다.
+     */
+    public BatchOutcome processBatch(int limit) {
         List<AnalysisJob> jobs = claimAnalysisJobs(limit);
-        for (AnalysisJob job : jobs) {
-            processSingleJob(job);
+        int processed = 0;
+        for (int i = 0; i < jobs.size(); i++) {
+            AnalysisJob job = jobs.get(i);
+            JobResult result = processSingleJob(job);
+            if (result == JobResult.CONFIG_UNAVAILABLE) {
+                for (int j = i + 1; j < jobs.size(); j++) {
+                    releaseJob(jobs.get(j), 0L);
+                }
+                return new BatchOutcome(jobs.size(), processed, true);
+            }
+            processed++;
         }
-        return jobs.size();
+        return new BatchOutcome(jobs.size(), processed, false);
     }
 
     public List<AnalysisJob> claimAnalysisJobs(int limit) {
@@ -120,46 +146,62 @@ public class LongReviewAnalysisWorker {
                             .update();
                     continue;
                 }
+                int nextAttempts = row.attempts() + 1;
                 jdbcClient.sql("""
                         UPDATE product_reviews
                         SET analysis_status = 'processing',
-                            analysis_attempts = analysis_attempts + 1,
+                            analysis_attempts = :nextAttempts,
                             analysis_error_code = NULL,
                             analysis_available_at = :leaseUntil
                         WHERE id = :id
                         """)
+                        .param("nextAttempts", nextAttempts)
                         .param("leaseUntil", now.plusSeconds(leaseSeconds))
                         .param("id", row.id())
                         .update();
-                claimed.add(new AnalysisJob(row.id(), row.productId(), row.contentVersion(),
+                claimed.add(new AnalysisJob(row.id(), row.productId(), row.contentVersion(), nextAttempts,
                         row.body() != null ? row.body() : "", row.category()));
             }
             return claimed;
         });
     }
 
-    public void processSingleJob(AnalysisJob job) {
+    private enum JobResult {
+        DONE,
+        CONFIG_UNAVAILABLE
+    }
+
+    private JobResult processSingleJob(AnalysisJob job) {
         try {
             // Step 2: Lock-free external AI call & evidence grounding
             PythonAiGateway.ReviewAnalysisRawResponse raw = aiGateway.analyzeLongReview(job.body(), job.category());
             ReviewEvidenceGrounder.GroundedAnalysis grounded = grounder.ground(job.body(), raw);
-            // Step 3: Pessimistic re-lock + content_version check + commit
+            // Step 3: Pessimistic re-lock + content_version & lease attempt check + commit
             recordSuccess(job, grounded);
+            return JobResult.DONE;
         } catch (PythonAiGateway.AiConfigUnavailableException ex) {
-            log.error("AI gateway config unavailable; releasing job {}: {}", job.reviewId(), ex.getMessage());
-            releaseJob(job);
+            log.error("AI gateway config unavailable; releasing job {} and aborting batch: {}", job.reviewId(), ex.getMessage());
+            releaseJob(job, 0L);
+            return JobResult.CONFIG_UNAVAILABLE;
+        } catch (CallNotPermittedException | BulkheadFullException ex) {
+            // AI outage/backpressure must NOT burn review analysis_attempts
+            log.warn("AI circuit/bulkhead unavailable for {}; releasing job with {}s delay", job.reviewId(), CIRCUIT_OPEN_RETRY_DELAY_SECONDS);
+            releaseJob(job, CIRCUIT_OPEN_RETRY_DELAY_SECONDS);
+            return JobResult.DONE;
         } catch (PythonAiGateway.ReviewAnalysisException ex) {
             log.warn("Long review analysis failed for {}: code={} retryable={}", job.reviewId(), ex.code(), ex.retryable());
             recordFailure(job, ex.code(), ex.retryable());
+            return JobResult.DONE;
         } catch (Exception ex) {
             log.warn("Unexpected error during long review analysis for {}: {}", job.reviewId(), ex.getMessage());
             recordFailure(job, "analysis_error", true);
+            return JobResult.DONE;
         }
     }
 
     public boolean recordSuccess(AnalysisJob job, ReviewEvidenceGrounder.GroundedAnalysis grounded) {
         Boolean applied = tx.execute(status -> {
-            LockedState state = lockIfMatchingVersion(job.reviewId(), job.contentVersion());
+            LockedState state = lockIfMatchingLease(job);
             if (state == null) {
                 return false;
             }
@@ -204,8 +246,8 @@ public class LongReviewAnalysisWorker {
 
     public boolean recordFailure(AnalysisJob job, String errorCode, boolean retryable) {
         Boolean applied = tx.execute(status -> {
-            LockedState state = lockIfMatchingVersion(job.reviewId(), job.contentVersion());
-            if (state == null || !"processing".equals(state.analysisStatus())) {
+            LockedState state = lockIfMatchingLease(job);
+            if (state == null) {
                 return false;
             }
             OffsetDateTime nextAt = null;
@@ -230,33 +272,33 @@ public class LongReviewAnalysisWorker {
         return Boolean.TRUE.equals(applied);
     }
 
-    public void releaseJob(AnalysisJob job) {
+    public void releaseJob(AnalysisJob job, long delaySeconds) {
         tx.executeWithoutResult(status -> {
-            LockedState state = lockIfMatchingVersion(job.reviewId(), job.contentVersion());
-            if (state == null || !"processing".equals(state.analysisStatus())) {
+            LockedState state = lockIfMatchingLease(job);
+            if (state == null) {
                 return;
             }
             jdbcClient.sql("""
                     UPDATE product_reviews
                     SET analysis_status = 'pending',
                         analysis_attempts = GREATEST(analysis_attempts - 1, 0),
-                        analysis_available_at = :now
+                        analysis_available_at = :nextAt
                     WHERE id = :id
                     """)
-                    .param("now", nowUtc())
+                    .param("nextAt", nowUtc().plusSeconds(Math.max(0L, delaySeconds)))
                     .param("id", job.reviewId())
                     .update();
         });
     }
 
-    private LockedState lockIfMatchingVersion(UUID reviewId, int expectedContentVersion) {
+    private LockedState lockIfMatchingLease(AnalysisJob job) {
         LockedState state = jdbcClient.sql("""
                 SELECT review_type, body, content_version, analysis_status, analysis_attempts
                 FROM product_reviews
                 WHERE id = :id
                 FOR UPDATE
                 """)
-                .param("id", reviewId)
+                .param("id", job.reviewId())
                 .query((rs, rowNum) -> new LockedState(
                         rs.getString("review_type"),
                         rs.getString("body"),
@@ -266,7 +308,11 @@ public class LongReviewAnalysisWorker {
                 ))
                 .optional()
                 .orElse(null);
-        if (state == null || !"long".equals(state.reviewType()) || state.contentVersion() != expectedContentVersion) {
+        if (state == null
+                || !"long".equals(state.reviewType())
+                || !"processing".equals(state.analysisStatus())
+                || state.contentVersion() != job.contentVersion()
+                || state.attempts() != job.claimedAttempts()) {
             return null;
         }
         return state;

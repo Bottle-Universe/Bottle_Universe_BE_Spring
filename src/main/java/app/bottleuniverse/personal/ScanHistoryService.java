@@ -10,7 +10,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -36,17 +39,21 @@ public class ScanHistoryService {
     private final CursorCodec cursorCodec;
     private final ObjectMapper objectMapper;
     private final ProductImageProxyService imageProxyService;
+    private final TransactionTemplate requiresNewTx;
 
     public ScanHistoryService(
             JdbcClient jdbcClient,
             CursorCodec cursorCodec,
             ObjectMapper objectMapper,
-            ProductImageProxyService imageProxyService
+            ProductImageProxyService imageProxyService,
+            PlatformTransactionManager transactionManager
     ) {
         this.jdbcClient = jdbcClient;
         this.cursorCodec = cursorCodec;
         this.objectMapper = objectMapper;
         this.imageProxyService = imageProxyService;
+        this.requiresNewTx = new TransactionTemplate(transactionManager);
+        this.requiresNewTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
     public PersonalDtos.ScanPageOut listScans(String userId, int limit, String cursor) {
@@ -132,100 +139,111 @@ public class ScanHistoryService {
     }
 
     /**
-     * 로그인 회원의 {@code /scan}, {@code /scan_base64} 결과를 이력에 저장한다.
-     * 익명이면 null을 반환하며, 저장 실패가 스캔 응답 자체를 깨뜨리지 않는다.
+     * 로그인 회원의 {@code /scan}, {@code /scan_base64} 결과를 독립 트랜잭션({@code REQUIRES_NEW})으로 저장한다.
+     * 익명이면 null을 반환하며, FK/CHECK 등 DB 예외가 발생해도 내부 트랜잭션만 안전하게 롤백되어
+     * 바깥 요청(/scan 응답)을 절대 500으로 깨뜨리지 않는다.
      */
-    @Transactional
     @SuppressWarnings("unchecked")
     public UUID recordScanSafely(String userId, Map<String, Object> extraction, Map<String, Object> result) {
         if (userId == null || result == null) {
             return null;
         }
         try {
-            String status = result.get("status") instanceof String s ? s : null;
-            if (status == null || !SCAN_STATUSES.contains(status)) {
-                return null;
-            }
-            String matchedProductId = null;
-            List<Map<String, Object>> candidates = new ArrayList<>();
-            Object rawScore = null;
-
-            if ("HIT".equals(status) || "ENRICHED".equals(status)) {
-                Map<String, Object> cand = extractCandidate(Map.of(
-                        "product", result.get("product") != null ? result.get("product") : Map.of(),
-                        "score", result.get("score") != null ? result.get("score") : ""
-                ));
-                if (cand != null) {
-                    candidates.add(cand);
-                    matchedProductId = (String) cand.get("product_id");
+            return requiresNewTx.execute(txStatus -> {
+                String status = result.get("status") instanceof String s ? s : null;
+                if (status == null || !SCAN_STATUSES.contains(status)) {
+                    return null;
                 }
-                rawScore = result.get("score");
-            } else if ("MISS".equals(status)) {
-                rawScore = result.get("top_local_score");
-            } else {
-                if (result.get("candidates") instanceof List<?> rawList) {
-                    for (Object item : rawList) {
-                        if (candidates.size() >= MAX_SCAN_CANDIDATES) {
-                            break;
-                        }
-                        if (item instanceof Map<?, ?> m) {
-                            Map<String, Object> cand = extractCandidate((Map<String, Object>) m);
-                            if (cand != null) {
-                                candidates.add(cand);
+                String matchedProductId = null;
+                List<Map<String, Object>> candidates = new ArrayList<>();
+                Object rawScore = null;
+
+                if ("HIT".equals(status) || "ENRICHED".equals(status)) {
+                    Map<String, Object> cand = extractCandidate(Map.of(
+                            "product", result.get("product") != null ? result.get("product") : Map.of(),
+                            "score", result.get("score") != null ? result.get("score") : ""
+                    ));
+                    if (cand != null) {
+                        candidates.add(cand);
+                        matchedProductId = (String) cand.get("product_id");
+                    }
+                    rawScore = result.get("score");
+                } else if ("MISS".equals(status)) {
+                    rawScore = result.get("top_local_score");
+                } else {
+                    if (result.get("candidates") instanceof List<?> rawList) {
+                        for (Object item : rawList) {
+                            if (candidates.size() >= MAX_SCAN_CANDIDATES) {
+                                break;
+                            }
+                            if (item instanceof Map<?, ?> m) {
+                                Map<String, Object> cand = extractCandidate((Map<String, Object>) m);
+                                if (cand != null) {
+                                    candidates.add(cand);
+                                }
                             }
                         }
                     }
-                }
-                if (!candidates.isEmpty()) {
-                    rawScore = candidates.get(0).get("score");
-                }
-            }
-
-            if (matchedProductId != null) {
-                Boolean exists = jdbcClient.sql("SELECT EXISTS(SELECT 1 FROM products WHERE id = :id)")
-                        .param("id", matchedProductId)
-                        .query(Boolean.class)
-                        .single();
-                if (!Boolean.TRUE.equals(exists)) {
-                    matchedProductId = null;
-                }
-            }
-
-            Map<String, Object> cleanedExtraction = new LinkedHashMap<>();
-            Object rawConfidence = null;
-            if (extraction != null) {
-                rawConfidence = extraction.get("confidence");
-                for (Map.Entry<String, Object> e : extraction.entrySet()) {
-                    if ("confidence".equals(e.getKey()) || e.getValue() == null || "".equals(e.getValue())) {
-                        continue;
+                    if (!candidates.isEmpty()) {
+                        rawScore = candidates.get(0).get("score");
                     }
-                    cleanedExtraction.put(e.getKey(), e.getValue());
                 }
-            }
 
-            UUID scanId = UUID.randomUUID();
-            OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
-            jdbcClient.sql("""
-                    INSERT INTO scan_histories
-                        (id, user_id, matched_product_id, result_status, extraction, candidates,
-                         match_score, extraction_confidence, created_at)
-                    VALUES
-                        (:id, :userId, :matchedProductId, :status, :extraction::jsonb, :candidates::jsonb,
-                         :matchScore, :confidence, :now)
-                    """)
-                    .param("id", scanId)
-                    .param("userId", userId)
-                    .param("matchedProductId", matchedProductId)
-                    .param("status", status)
-                    .param("extraction", objectMapper.writeValueAsString(cleanedExtraction))
-                    .param("candidates", objectMapper.writeValueAsString(candidates))
-                    .param("matchScore", toBoundedDecimal(rawScore, 0.0, 999999.0))
-                    .param("confidence", toBoundedDecimal(rawConfidence, 0.0, 1.0))
-                    .param("now", now)
-                    .update();
-            return scanId;
+                if (matchedProductId != null) {
+                    Boolean exists = jdbcClient.sql("SELECT EXISTS(SELECT 1 FROM products WHERE id = :id)")
+                            .param("id", matchedProductId)
+                            .query(Boolean.class)
+                            .single();
+                    if (!Boolean.TRUE.equals(exists)) {
+                        matchedProductId = null;
+                    }
+                }
+
+                Map<String, Object> cleanedExtraction = new LinkedHashMap<>();
+                Object rawConfidence = null;
+                if (extraction != null) {
+                    rawConfidence = extraction.get("confidence");
+                    for (Map.Entry<String, Object> e : extraction.entrySet()) {
+                        if ("confidence".equals(e.getKey()) || e.getValue() == null || "".equals(e.getValue())) {
+                            continue;
+                        }
+                        cleanedExtraction.put(e.getKey(), e.getValue());
+                    }
+                }
+
+                UUID scanId = UUID.randomUUID();
+                OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
+                String extJson;
+                String candJson;
+                try {
+                    extJson = objectMapper.writeValueAsString(cleanedExtraction);
+                    candJson = objectMapper.writeValueAsString(candidates);
+                } catch (Exception jsonEx) {
+                    throw new IllegalStateException(jsonEx);
+                }
+
+                jdbcClient.sql("""
+                        INSERT INTO scan_histories
+                            (id, user_id, matched_product_id, result_status, extraction, candidates,
+                             match_score, extraction_confidence, created_at)
+                        VALUES
+                            (:id, :userId, :matchedProductId, :status, :extraction::jsonb, :candidates::jsonb,
+                             :matchScore, :confidence, :now)
+                        """)
+                        .param("id", scanId)
+                        .param("userId", userId)
+                        .param("matchedProductId", matchedProductId)
+                        .param("status", status)
+                        .param("extraction", extJson)
+                        .param("candidates", candJson)
+                        .param("matchScore", toBoundedDecimal(rawScore, 0.0, 999999.0))
+                        .param("confidence", toBoundedDecimal(rawConfidence, 0.0, 1.0))
+                        .param("now", now)
+                        .update();
+                return scanId;
+            });
         } catch (Exception ex) {
-            log.warn("Scan history could not be saved: {}", ex.getMessage());
+            log.warn("Scan history could not be saved (rolled back safely): {}", ex.getMessage());
             return null;
         }
     }

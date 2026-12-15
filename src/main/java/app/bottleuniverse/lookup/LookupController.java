@@ -3,6 +3,7 @@ package app.bottleuniverse.lookup;
 import app.bottleuniverse.auth.security.AuthenticatedUser;
 import app.bottleuniverse.infra.ai.PythonAiGateway;
 import app.bottleuniverse.personal.ScanHistoryService;
+import jakarta.validation.Valid;
 import org.springframework.http.MediaType;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -67,7 +68,7 @@ public class LookupController {
         if (vintage != null) hint.put("vintage", vintage);
 
         LookupModels.LabelExtraction ex = aiGateway.extractLabel(imageBytes, mime, hint);
-        Map<String, Object> result = lookupService.lookup(ex);
+        Map<String, Object> result = lookupService.lookupCatalogChecked(ex);
         Map<String, Object> exMap = ex.toMap();
         UUID scanId = scanHistoryService.recordScanSafely(user != null ? user.id() : null, exMap, result);
 
@@ -80,13 +81,13 @@ public class LookupController {
 
     @PostMapping("/scan_base64")
     public Map<String, Object> scanBase64(
-            @RequestBody LookupModels.ScanBase64Request request,
+            @Valid @RequestBody LookupModels.ScanBase64Request request,
             @AuthenticationPrincipal AuthenticatedUser user
     ) {
         lookupService.requireCatalogReady();
-        byte[] imageBytes = decodeBase64Image(request != null ? request.imageBase64() : null);
-        LookupModels.LabelExtraction ex = aiGateway.extractLabel(imageBytes, request != null ? request.mime() : null, Map.of());
-        Map<String, Object> result = lookupService.lookup(ex);
+        byte[] imageBytes = decodeBase64Image(request.imageBase64());
+        LookupModels.LabelExtraction ex = aiGateway.extractLabel(imageBytes, request.mime(), Map.of());
+        Map<String, Object> result = lookupService.lookupCatalogChecked(ex);
         Map<String, Object> exMap = ex.toMap();
         UUID scanId = scanHistoryService.recordScanSafely(user != null ? user.id() : null, exMap, result);
 

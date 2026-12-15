@@ -6,6 +6,9 @@ import app.bottleuniverse.infra.ai.PythonAiGateway;
 import app.bottleuniverse.recommend.RecommendEngine;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -32,22 +35,28 @@ import java.util.stream.Collectors;
 
 /**
  * 16.8만 건 하이브리드 라벨 검색·매칭 서비스 (PostgreSQL GIN FTS + {@code search_tokens &&} +
- * 전역 {@code product_term_stats} DF/IDF + {@link LookupMatcher} + 사전 계산된 {@code product_flavors} 3D 좌표).
+ * 전역 {@code product_term_stats} DF/IDF + {@link LookupMatcher} + 활성 {@code flavor_models} 기준
+ * 사전 계산 {@code product_flavors} 3D 좌표 조인).
  *
- * <p>외부 AI 웹 보강({@code enrichProduct})은 DB 트랜잭션 밖에서 Resilience4j 보호 하에 실행하며,
- * 저장 시 {@code REFRESH MATERIALIZED VIEW CONCURRENTLY}를 비동기 디바운스로 예약해 읽기 블로킹을 제거한다.</p>
+ * <p>{@code saveWeb}은 Python {@code products/repository.py}·{@code serialization.py}와 100% 동일한
+ * 64자리 SHA-256 {@code web_} ID, {@code pg_advisory_xact_lock(6142824)}, 비활성 중복 미부활,
+ * {@code abv}/NUL/신뢰도 검증, {@code product_sources(web_ondemand, unreviewed)} 기록,
+ * 비동기 쓰로틀 {@code REFRESH MATERIALIZED VIEW CONCURRENTLY}를 수행한다.</p>
  */
 @Service
 public class HybridLookupService {
 
+    private static final Logger log = LoggerFactory.getLogger(HybridLookupService.class);
     public static final double THETA_HIGH = 0.62;
     public static final double THETA_LOW = 0.38;
     public static final double CONF_MIN = 0.5;
+    private static final long CATALOG_LOCK_KEY = 6142824L;
     private static final Set<String> ALLOWED_CATEGORIES = Set.of("위스키", "와인", "맥주", "사케");
     private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};
 
     private final JdbcClient jdbcClient;
     private final ObjectMapper objectMapper;
+    private final ObjectMapper canonicalMapper;
     private final PythonAiGateway aiGateway;
     private final CatalogTermStatsRefresher termStatsRefresher;
     private final TransactionTemplate repeatableReadTx;
@@ -62,6 +71,8 @@ public class HybridLookupService {
     ) {
         this.jdbcClient = jdbcClient;
         this.objectMapper = objectMapper;
+        this.canonicalMapper = objectMapper.copy()
+                .configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true);
         this.aiGateway = aiGateway;
         this.termStatsRefresher = termStatsRefresher;
 
@@ -87,6 +98,10 @@ public class HybridLookupService {
 
     public Map<String, Object> lookup(LookupModels.LabelExtraction ex) {
         requireCatalogReady();
+        return lookupCatalogChecked(ex);
+    }
+
+    public Map<String, Object> lookupCatalogChecked(LookupModels.LabelExtraction ex) {
         List<LookupModels.RankedCandidate> ranked = rank(ex);
         LookupModels.RankedCandidate top = ranked.isEmpty() ? null : ranked.get(0);
         double topScore = top != null ? top.score() : 0.0;
@@ -207,12 +222,15 @@ public class HybridLookupService {
                 return List.of();
             }
 
+            // Filter product_flavors strictly by currently active flavor_models version
             List<LookupModels.CatalogProductRecord> fetched = jdbcClient.sql("""
                     SELECT p.id, p.name, p.brand, p.category, p.variety, p.abv,
                            p.country, p.region, p.description, p.attributes::text AS attributes_json, p.source,
                            pf.x, pf.y, pf.z, pf.scores::text AS pf_scores, pf.coverage AS pf_coverage
                     FROM products p
-                    LEFT JOIN product_flavors pf ON pf.product_id = p.id
+                    LEFT JOIN product_flavors pf
+                      ON pf.product_id = p.id
+                     AND pf.model_version = (SELECT version FROM flavor_models WHERE is_active = true LIMIT 1)
                     WHERE p.id IN (:ids)
                     """)
                     .param("ids", ids)
@@ -252,30 +270,71 @@ public class HybridLookupService {
         });
     }
 
+    /**
+     * Python {@code products/repository.py:save_web}과 동일한 ID·검증·잠금·중복·출처 규칙으로 저장한다.
+     * 검증 실패 또는 비활성 상품과의 충돌 시 null을 반환해 호출부가 안전하게 {@code MISS}로 처리하도록 한다.
+     */
     public LookupModels.CatalogProductRecord saveWeb(LookupModels.CatalogProductRecord candidate) {
         if (candidate == null || candidate.name() == null || candidate.name().isBlank()
                 || !ALLOWED_CATEGORIES.contains(candidate.category())) {
             return null;
         }
         Map<String, Object> attrs = candidate.attributes() != null ? candidate.attributes() : Map.of();
-        String identity = String.join("|",
-                TextNormalizer.normText(candidate.name()),
-                TextNormalizer.normText(candidate.brand()),
-                candidate.category(),
-                String.valueOf(attrs.getOrDefault("age", "")),
-                String.valueOf(attrs.getOrDefault("vintage", "")),
-                TextNormalizer.normText(attrs.get("cask") != null ? String.valueOf(attrs.get("cask")) : ""),
-                String.valueOf(candidate.abv()),
-                candidate.country() != null ? candidate.country() : "",
-                candidate.region() != null ? candidate.region() : ""
-        );
-        String webId = "web_" + sha256Hex(identity).substring(0, 16);
+
+        BigDecimal validAbv;
+        BigDecimal validConfidence;
+        try {
+            validAbv = validateBoundedNumber(candidate.abv(), 2, new BigDecimal("100"));
+            validConfidence = validateBoundedNumber(attrs.get("web_confidence"), 4, BigDecimal.ONE);
+        } catch (IllegalArgumentException ex) {
+            log.debug("Rejected invalid web-enriched numeric field: {}", ex.getMessage());
+            return null;
+        }
+
+        String name = candidate.name();
+        String brand = nullToEmpty(candidate.brand());
+        String category = candidate.category();
+        String variety = nullToEmpty(candidate.variety());
+        String country = nullToEmpty(candidate.country());
+        String region = nullToEmpty(candidate.region());
+        String description = nullToEmpty(candidate.description());
+
+        String webId = computeWebProductId(name, brand, category, attrs, candidate.abv(), country, region);
 
         LookupModels.CatalogProductRecord toSave = new LookupModels.CatalogProductRecord(
-                webId, candidate.name(), candidate.brand(), candidate.category(), candidate.variety(),
-                candidate.abv(), candidate.country(), candidate.region(), candidate.description(),
-                attrs, "web", null
+                webId, name, brand, category, variety,
+                validAbv != null ? validAbv.doubleValue() : null,
+                country, region, description, attrs, "web", null
         );
+
+        String attrsJson;
+        String contentHash;
+        try {
+            attrsJson = canonicalMapper.writeValueAsString(attrs);
+            if (containsNul(name) || containsNul(brand) || containsNul(variety)
+                    || containsNul(country) || containsNul(region) || containsNul(description)
+                    || attrsJson.contains("\\u0000") || containsNul(attrsJson)) {
+                return null;
+            }
+            Map<String, Object> hashPayload = new LinkedHashMap<>();
+            hashPayload.put("id", webId);
+            hashPayload.put("name", name);
+            hashPayload.put("brand", brand);
+            hashPayload.put("category", category);
+            hashPayload.put("variety", variety);
+            hashPayload.put("abv", validAbv != null ? validAbv.doubleValue() : null);
+            hashPayload.put("country", country);
+            hashPayload.put("region", region);
+            hashPayload.put("description", description);
+            hashPayload.put("attributes", attrs);
+            hashPayload.put("source", "web");
+            hashPayload.put("is_active", true);
+            contentHash = sha256Hex(canonicalMapper.writeValueAsString(hashPayload));
+        } catch (Exception ex) {
+            log.debug("Rejected unserializable web product candidate: {}", ex.getMessage());
+            return null;
+        }
+
         String docText = toSave.docText();
         String matchKey = toSave.matchKey();
         String[] docTokens = docText.isEmpty() ? new String[0] : docText.split(" ");
@@ -288,37 +347,164 @@ public class HybridLookupService {
         }
         String[] searchTokens = searchSet.toArray(String[]::new);
         String searchText = String.join(" ", searchTokens);
-        String attrsJson = toJson(attrs);
-        OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
 
-        writeTx.executeWithoutResult(status -> jdbcClient.sql("""
-                INSERT INTO products
-                    (id, name, brand, category, variety, abv, country, region, description,
-                     attributes, source, is_active, search_text, doc_tokens, search_tokens, created_at, updated_at)
-                VALUES
-                    (:id, :name, :brand, :category, :variety, :abv, :country, :region, :description,
-                     :attrs::jsonb, 'web', true, :searchText, :docTokens::text[], :searchTokens::text[], :now, :now)
-                ON CONFLICT (id) DO NOTHING
-                """)
-                .param("id", webId)
-                .param("name", toSave.name())
-                .param("brand", toSave.brand() != null ? toSave.brand() : "")
-                .param("category", toSave.category())
-                .param("variety", toSave.variety() != null ? toSave.variety() : "")
-                .param("abv", toSave.abv())
-                .param("country", toSave.country() != null ? toSave.country() : "")
-                .param("region", toSave.region() != null ? toSave.region() : "")
-                .param("description", toSave.description() != null ? toSave.description() : "")
-                .param("attrs", attrsJson)
-                .param("searchText", searchText)
-                .param("docTokens", docTokens)
-                .param("searchTokens", searchTokens)
-                .param("now", now)
-                .update());
+        Map<String, Object> sourceAttrs = new LinkedHashMap<>();
+        sourceAttrs.put("producer", brand);
+        sourceAttrs.put("web_confidence", validConfidence != null ? validConfidence.doubleValue() : null);
+        String sourceAttrsJson = toJson(sourceAttrs);
 
-        // Non-blocking async debounced CONCURRENTLY refresh (never blocks reads)
-        termStatsRefresher.scheduleRefresh();
-        return toSave;
+        try {
+            SaveWebOutcome outcome = writeTx.execute(status -> {
+                // Serialize catalog writes with Python/Spring imports via shared advisory lock
+                jdbcClient.sql("SELECT pg_advisory_xact_lock(:key)")
+                        .param("key", CATALOG_LOCK_KEY)
+                        .query(Object.class)
+                        .optional();
+
+                ExistingProduct existing = jdbcClient.sql("""
+                        SELECT p.id, p.name, p.brand, p.category, p.variety, p.abv,
+                               p.country, p.region, p.description, p.attributes::text AS attributes_json,
+                               p.source, p.is_active,
+                               pf.x, pf.y, pf.z, pf.scores::text AS pf_scores, pf.coverage AS pf_coverage
+                        FROM products p
+                        LEFT JOIN product_flavors pf
+                          ON pf.product_id = p.id
+                         AND pf.model_version = (SELECT version FROM flavor_models WHERE is_active = true LIMIT 1)
+                        WHERE p.id = :id
+                        """)
+                        .param("id", webId)
+                        .query((rs, rowNum) -> new ExistingProduct(mapProductRow(rs), rs.getBoolean("is_active")))
+                        .optional()
+                        .orElse(null);
+
+                if (existing != null) {
+                    // Never resurrect a deactivated product
+                    return new SaveWebOutcome(existing.active() ? existing.record() : null, false);
+                }
+
+                OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
+                jdbcClient.sql("""
+                        INSERT INTO products
+                            (id, name, brand, category, variety, abv, country, region, description,
+                             attributes, source, is_active, search_text, doc_tokens, search_tokens, created_at, updated_at)
+                        VALUES
+                            (:id, :name, :brand, :category, :variety, :abv, :country, :region, :description,
+                             :attrs::jsonb, 'web', true, :searchText, :docTokens::text[], :searchTokens::text[], :now, :now)
+                        """)
+                        .param("id", webId)
+                        .param("name", name)
+                        .param("brand", brand)
+                        .param("category", category)
+                        .param("variety", variety)
+                        .param("abv", validAbv)
+                        .param("country", country)
+                        .param("region", region)
+                        .param("description", description)
+                        .param("attrs", attrsJson)
+                        .param("searchText", searchText)
+                        .param("docTokens", docTokens)
+                        .param("searchTokens", searchTokens)
+                        .param("now", now)
+                        .update();
+
+                jdbcClient.sql("""
+                        INSERT INTO product_sources
+                            (product_id, source_name, source_key, content_hash, confidence,
+                             attributes, review_status, fetched_at, updated_at)
+                        VALUES
+                            (:productId, 'web_ondemand', :sourceKey, :contentHash, :confidence,
+                             :sourceAttrs::jsonb, 'unreviewed', :now, :now)
+                        """)
+                        .param("productId", webId)
+                        .param("sourceKey", webId)
+                        .param("contentHash", contentHash)
+                        .param("confidence", validConfidence)
+                        .param("sourceAttrs", sourceAttrsJson)
+                        .param("now", now)
+                        .update();
+
+                return new SaveWebOutcome(toSave, true);
+            });
+
+            if (outcome != null && outcome.inserted()) {
+                // Non-blocking async throttled CONCURRENTLY refresh (never blocks reads)
+                termStatsRefresher.scheduleRefresh();
+            }
+            return outcome != null ? outcome.record() : null;
+        } catch (Exception ex) {
+            log.warn("saveWeb rejected candidate due to persistence error: {}", ex.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Python {@code 'web_' + digest(identity)} 64자리 SHA-256 ID와 바이트 단위로 동일한 ID 생성기.
+     */
+    public String computeWebProductId(
+            String name,
+            String brand,
+            String category,
+            Map<String, Object> attrs,
+            Double abv,
+            String country,
+            String region
+    ) {
+        List<String> identity = List.of(
+                TextNormalizer.normText(name),
+                TextNormalizer.normText(brand),
+                nullToEmpty(category),
+                pythonTruthyStr(attrs != null ? attrs.get("age") : null),
+                pythonTruthyStr(attrs != null ? attrs.get("vintage") : null),
+                TextNormalizer.normText(attrs != null && attrs.get("cask") != null ? String.valueOf(attrs.get("cask")) : null),
+                abv == null ? "None" : String.valueOf(abv),
+                nullToEmpty(country),
+                nullToEmpty(region)
+        );
+        try {
+            String compactJson = canonicalMapper.writeValueAsString(identity);
+            return "web_" + sha256Hex(compactJson);
+        } catch (Exception ex) {
+            throw new IllegalStateException("Failed to compute web product id", ex);
+        }
+    }
+
+    private static String pythonTruthyStr(Object val) {
+        if (val == null) {
+            return "";
+        }
+        if (val instanceof Number n && n.doubleValue() == 0.0) {
+            return "";
+        }
+        String s = String.valueOf(val);
+        return s.isEmpty() ? "" : s;
+    }
+
+    private static BigDecimal validateBoundedNumber(Object raw, int maxScale, BigDecimal maxValue) {
+        if (raw == null) {
+            return null;
+        }
+        String text = String.valueOf(raw).strip();
+        if (text.isEmpty()) {
+            return null;
+        }
+        BigDecimal bd;
+        try {
+            bd = new BigDecimal(text);
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException("invalid_number");
+        }
+        if (bd.compareTo(BigDecimal.ZERO) < 0 || bd.compareTo(maxValue) > 0) {
+            throw new IllegalArgumentException("out_of_range");
+        }
+        BigDecimal stripped = bd.stripTrailingZeros();
+        if (stripped.scale() > maxScale) {
+            throw new IllegalArgumentException("precision_exceeded");
+        }
+        return bd;
+    }
+
+    private static boolean containsNul(String s) {
+        return s != null && s.indexOf('\0') >= 0;
     }
 
     private Map<String, Long> fetchDocumentFrequencies(List<String> tokens) {
@@ -401,5 +587,11 @@ public class HybridLookupService {
 
     private static String nullToEmpty(String s) {
         return s != null ? s : "";
+    }
+
+    private record ExistingProduct(LookupModels.CatalogProductRecord record, boolean active) {
+    }
+
+    private record SaveWebOutcome(LookupModels.CatalogProductRecord record, boolean inserted) {
     }
 }

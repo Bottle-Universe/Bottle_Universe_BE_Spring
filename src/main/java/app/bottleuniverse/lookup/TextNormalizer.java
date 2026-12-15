@@ -10,13 +10,13 @@ import java.util.regex.Pattern;
 
 /**
  * {@code Bottle_Universe_BE/bottleuniverse/normalize.py}의 1:1 이식.
- * 전 스크립트(한글·한자·가나·라틴)를 유지하고 {@code TOKEN_ALIAS} 치환 후 공백 재분할 및
- * {@code NOISE_TOKENS} 제거 순서를 동일하게 따른다.
+ * 전 스크립트(한글·한자·가나·라틴)를 유지하고 전각 공백(U+3000)·NBSP(U+00A0)를 포함한
+ * 모든 유니코드 공백을 Python {@code re.sub(r"\s+", " ", ..., UNICODE)} 및 {@code str.split()}과 동일하게 정규화한다.
  */
 public final class TextNormalizer {
 
     private static final Pattern NON_WORD_SPACE = Pattern.compile("[^\\p{L}\\p{N}_\\s]", Pattern.UNICODE_CHARACTER_CLASS);
-    private static final Pattern MULTI_SPACE = Pattern.compile("\\s+");
+    private static final Pattern UNICODE_SPACE = Pattern.compile("[\\s\\p{Zs}]+", Pattern.UNICODE_CHARACTER_CLASS);
     private static final Pattern FIRST_DIGITS = Pattern.compile("\\d+");
 
     public static final Map<String, String> TOKEN_ALIAS = Map.ofEntries(
@@ -48,16 +48,19 @@ public final class TextNormalizer {
         if (s == null || s.isEmpty()) {
             return "";
         }
-        String lower = s.toLowerCase(Locale.ROOT).strip();
+        String lower = s.toLowerCase(Locale.ROOT);
         String cleaned = NON_WORD_SPACE.matcher(lower).replaceAll(" ");
-        cleaned = MULTI_SPACE.matcher(cleaned).replaceAll(" ").strip();
+        cleaned = UNICODE_SPACE.matcher(cleaned).replaceAll(" ").strip();
         if (cleaned.isEmpty()) {
             return "";
         }
-        String[] parts = cleaned.split(" ");
+        String[] parts = UNICODE_SPACE.split(cleaned);
         StringBuilder sb = new StringBuilder(cleaned.length());
         for (int i = 0; i < parts.length; i++) {
-            if (i > 0) {
+            if (parts[i].isEmpty()) {
+                continue;
+            }
+            if (!sb.isEmpty()) {
                 sb.append(' ');
             }
             sb.append(TOKEN_ALIAS.getOrDefault(parts[i], parts[i]));
@@ -89,7 +92,7 @@ public final class TextNormalizer {
         if (normalized.isEmpty()) {
             return List.of();
         }
-        String[] parts = normalized.split(" ");
+        String[] parts = UNICODE_SPACE.split(normalized);
         List<String> out = new ArrayList<>(parts.length);
         for (String t : parts) {
             if (!t.isEmpty() && !NOISE_TOKENS.contains(t)) {

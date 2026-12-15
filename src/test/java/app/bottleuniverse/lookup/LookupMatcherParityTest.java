@@ -19,6 +19,10 @@ class LookupMatcherParityTest {
                 .containsExactly("laphroaig", "10");
         assertThat(TextNormalizer.tokens("Glenfidich 12yr")).containsExactly("glenfiddich", "12yr");
         assertThat(TextNormalizer.tokens("男山 純米大吟醸")).containsExactly("男山", "純米大吟醸");
+        // P1-6: Full-width CJK space (U+3000), NBSP (U+00A0), tabs, newlines & full-width punctuation
+        assertThat(TextNormalizer.tokens("純米\u3000大吟醸")).containsExactly("純米", "大吟醸");
+        assertThat(TextNormalizer.tokens("glen\u00a0moray\t12\n")).containsExactly("glen", "moray", "12");
+        assertThat(TextNormalizer.tokens("라프로익！１０")).containsExactly("laphroaig", "１０");
 
         assertThat(TextNormalizer.normAge("12yr")).isEqualTo(12);
         assertThat(TextNormalizer.normAge("18 years")).isEqualTo(18);
@@ -38,6 +42,8 @@ class LookupMatcherParityTest {
         assertThat(SequenceMatcher.ratio("ardbeg", "laphroaig")).isCloseTo(2.0 * 3 / (6 + 9), within(1e-9));
         assertThat(SequenceMatcher.ratio("", "")).isEqualTo(1.0);
         assertThat(SequenceMatcher.ratio("abc", "")).isEqualTo(0.0);
+        // UTF-32 code-point parity: "🥃a" vs "🥃b" has 2 code points each -> 2*1 / (2+2) = 0.5 (UTF-16 would wrongly yield 0.667)
+        assertThat(SequenceMatcher.ratio("🥃a", "🥃b")).isCloseTo(0.5, within(1e-9));
     }
 
     @Test

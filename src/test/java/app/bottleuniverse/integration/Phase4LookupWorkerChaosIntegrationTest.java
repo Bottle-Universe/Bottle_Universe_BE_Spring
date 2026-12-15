@@ -7,9 +7,12 @@ import app.bottleuniverse.infra.ai.PythonAiGateway;
 import app.bottleuniverse.lookup.CatalogTermStatsRefresher;
 import app.bottleuniverse.lookup.HybridLookupService;
 import app.bottleuniverse.lookup.LookupModels;
+import app.bottleuniverse.personal.ScanHistoryService;
 import app.bottleuniverse.recommend.TasteSpaceCacheService;
 import app.bottleuniverse.review.LongReviewAnalysisWorker;
 import app.bottleuniverse.support.PostgresRedisTestcontainersBase;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -71,6 +74,12 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
     @Autowired
     private TasteSpaceCacheService tasteSpaceCacheService;
 
+    @Autowired
+    private ScanHistoryService scanHistoryService;
+
+    @Autowired
+    private CircuitBreakerRegistry circuitBreakerRegistry;
+
     private String userId;
     private String token;
 
@@ -78,6 +87,7 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
     void setUp() {
         jdbcClient.sql("DELETE FROM product_flavors").update();
         jdbcClient.sql("DELETE FROM flavor_models").update();
+        jdbcClient.sql("DELETE FROM product_sources").update();
         jdbcClient.sql("DELETE FROM flavor_observations").update();
         jdbcClient.sql("DELETE FROM external_reviews").update();
         jdbcClient.sql("DELETE FROM product_reviews").update();
@@ -86,6 +96,7 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
         jdbcClient.sql("DELETE FROM products").update();
         jdbcClient.sql("DELETE FROM users").update();
         tasteSpaceCacheService.evictAll();
+        circuitBreakerRegistry.getAllCircuitBreakers().forEach(CircuitBreaker::reset);
 
         User user = User.createSocialUser("phase4@example.com", "페이즈4유저", "페이즈4유저", null);
         userRepository.save(user);
@@ -222,13 +233,27 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
         assertThat(posUnbuilt.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
         assertThat(errorCode(posUnbuilt)).isEqualTo("flavor_space_not_built");
 
-        // 9. saveWeb + Lock-Free REFRESH MATERIALIZED VIEW CONCURRENTLY
-        LookupModels.CatalogProductRecord saved = hybridLookupService.saveWeb(new LookupModels.CatalogProductRecord(
+        // 9. saveWeb: Exact Python 64-char SHA-256 ID parity, product_sources row, inactive non-resurrection, invalid ABV/NUL -> null
+        LookupModels.CatalogProductRecord candidate = new LookupModels.CatalogProductRecord(
                 "", "Kilchoman Machir Bay", "Kilchoman", "위스키", "", 46.0, "스코틀랜드", "Islay",
-                "Peated Islay single malt", Map.of("producer", "Kilchoman", "abv", 46.0), "web", null
-        ));
+                "Peated Islay single malt", Map.of("producer", "Kilchoman", "abv", 46.0, "web_confidence", 0.85), "web", null
+        );
+        LookupModels.CatalogProductRecord saved = hybridLookupService.saveWeb(candidate);
         assertThat(saved).isNotNull();
-        assertThat(saved.id()).startsWith("web_");
+        // Exact Python digest(identity) gold fixture
+        assertThat(saved.id()).isEqualTo("web_e03613c918d65da1ae3ff72f5dec7f2f62ec2245e1c61d87b8d7562fc60beeaf");
+
+        String sourceReviewStatus = jdbcClient.sql("""
+                SELECT review_status FROM product_sources WHERE product_id = :pid AND source_name = 'web_ondemand'
+                """).param("pid", saved.id()).query(String.class).single();
+        assertThat(sourceReviewStatus).isEqualTo("unreviewed");
+
+        // Invalid ABV=150 & NUL char must safely return null (-> MISS, never 500)
+        assertThat(hybridLookupService.saveWeb(new LookupModels.CatalogProductRecord(
+                "", "Bad Abv", "B", "위스키", "", 150.0, "", "", "", Map.of(), "web", null))).isNull();
+        assertThat(hybridLookupService.saveWeb(new LookupModels.CatalogProductRecord(
+                "", "Bad\u0000Nul", "B", "위스키", "", 40.0, "", "", "", Map.of(), "web", null))).isNull();
+
         termStatsRefresher.refreshNowConcurrently();
 
         // Verify newly web-enriched product is immediately searchable as HIT
@@ -238,7 +263,41 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
         assertThat(webHit.getBody().get("status")).isEqualTo("HIT");
         assertThat(((Map<String, Object>) webHit.getBody().get("product")).get("id")).isEqualTo(saved.id());
 
-        // 10. Core Dogam API remains 100% healthy throughout AI outage
+        // Deactivate saved web product -> re-calling saveWeb MUST return null (never resurrect!)
+        jdbcClient.sql("UPDATE products SET is_active = false WHERE id = :id").param("id", saved.id()).update();
+        assertThat(hybridLookupService.saveWeb(candidate)).isNull();
+
+        // 10. P1-7: recordScanSafely rolls back FK failure cleanly in REQUIRES_NEW and returns null (never 500)
+        assertThat(scanHistoryService.recordScanSafely(
+                "non-existent-user-id",
+                Map.of("producer", "Lagavulin"),
+                Map.of("status", "MISS", "top_local_score", 0.1)
+        )).isNull();
+
+        // 11. P3: /scan_base64 missing image_base64 returns 422 validation_error
+        ResponseEntity<Map> missingB64 = restTemplate.postForEntity("/scan_base64", Map.of(), Map.class);
+        assertThat(missingB64.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+
+        // 12. P1-1 & P1-2: /flavor/position 409s do NOT open aiVision CB; repeated aiVision failures DO open aiVision CB!
+        circuitBreakerRegistry.getAllCircuitBreakers().forEach(CircuitBreaker::reset);
+        for (int i = 0; i < 15; i++) {
+            ResponseEntity<Map> r = restTemplate.postForEntity("/flavor/position", Map.of("text", "스모키"), Map.class);
+            assertThat(r.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        }
+        // aiVision is completely isolated from aiFlavor
+        assertThat(circuitBreakerRegistry.circuitBreaker("aiVision").getState())
+                .isEqualTo(CircuitBreaker.State.CLOSED);
+
+        // Now trigger 10 aiVision failures -> CB MUST transition to OPEN (proving Bulkhead does not swallow CB failures)
+        for (int i = 0; i < 10; i++) {
+            ResponseEntity<Map> r = restTemplate.postForEntity(
+                    "/scan_base64", Map.of("image_base64", "AAAA"), Map.class);
+            assertThat(r.getStatusCode()).isEqualTo(HttpStatus.OK);
+        }
+        assertThat(circuitBreakerRegistry.circuitBreaker("aiVision").getState())
+                .isEqualTo(CircuitBreaker.State.OPEN);
+
+        // 13. Core Dogam API remains 100% healthy throughout AI outage
         ResponseEntity<Map> dogamResp = restTemplate.getForEntity("/v1/dogam/countries", Map.class);
         assertThat(dogamResp.getStatusCode()).isEqualTo(HttpStatus.OK);
     }
@@ -323,6 +382,29 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
         assertThat(scores.get("peat_smoky")).isEqualTo(8);
         assertThat(scores.get("spicy")).isEqualTo(7);
         assertThat(scores.get("fruity")).isNull();
+
+        // P1-3: When aiReviewAnalysis CB is OPEN, processBatch MUST release job WITHOUT burning analysis_attempts!
+        ResponseEntity<Map> created2 = restTemplate.exchange(
+                "/v1/products/w_laph10/reviews",
+                HttpMethod.POST,
+                new HttpEntity<>("{\"type\":\"long\",\"body\":\"아일라 해풍과 요오드, 강렬한 피트가 인상적인 위스키입니다.\"}", auth),
+                Map.class
+        );
+        assertThat(created2.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        UUID review2Id = UUID.fromString((String) created2.getBody().get("id"));
+
+        circuitBreakerRegistry.circuitBreaker("aiReviewAnalysis").transitionToOpenState();
+        for (int i = 0; i < 3; i++) {
+            // Reset available_at to NOW so each loop iteration tests claim -> CB OPEN -> release
+            jdbcClient.sql("UPDATE product_reviews SET analysis_available_at = NOW() - INTERVAL '1 second' WHERE id = :id")
+                    .param("id", review2Id).update();
+            longReviewWorker.processBatch(3);
+        }
+        Map<String, Object> rev2Row = jdbcClient.sql(
+                "SELECT analysis_status, analysis_attempts FROM product_reviews WHERE id = :id")
+                .param("id", review2Id).query().singleRow();
+        assertThat(rev2Row.get("analysis_status")).isEqualTo("pending");
+        assertThat(((Number) rev2Row.get("analysis_attempts")).intValue()).isZero();
     }
 
     @SuppressWarnings("unchecked")

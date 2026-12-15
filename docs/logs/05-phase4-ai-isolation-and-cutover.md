@@ -35,3 +35,16 @@
 - Phase 3: 리뷰 CRUD/재시도 7개 + 향미 집계 1개 + 추천 1개 + 취향 리포트 1개 (10개)
 - Phase 4: 검색/스캔 3개 (`/lookup`, `/scan`, `/scan_base64`) + 향미 2개 (`/flavor/vectorize`, `/flavor/position`) (5개)
 - **합계: 39 / 39개 API 100% 이관 및 계약 검증 완료.**
+
+---
+
+## 4. Phase 4 교차 리뷰(코드 리뷰 봇) P0/P1 전수 반영 내역
+
+- **P0-1 (`@EnableScheduling` + `LongReviewAnalysisScheduler`)**: 운영 주기 폴링 러너(`batch-size=3 < lease 300s / timeout 50s`), 다중 인스턴스 `FOR UPDATE OF r SKIP LOCKED` 안전성, 설정 오류 시 `config-backoff-seconds` 쿨다운 및 자동 실행 통합 테스트(`LongReviewSchedulerWiringTest`) 완비.
+- **P0-2 (`python-ai/app/main.py` 실구현 + 정직한 헬스 보고 + V4 활성 모델 제약)**: BizRouter 기반 실제 Claude Vision 추출·웹 보강·LLM 향미 벡터화·선택적 UMAP 피클 로더(`BOTTLE_FLAVOR_MODEL_PATH`) 및 정직한 `/internal/health` 보고, `/internal/live` 비인증 프로브, `docker-compose.yml` 내부 `expose` 격리, 운영 기본 토큰 fail-fast, `V4` 단일 활성 `flavor_models` 유니크 인덱스 및 조인 필터 적용.
+- **P1-1 / P1-2 / P1-3 / P1-4 (Resilience4j 서킷 브레이커 정교화)**:
+  - `@Bulkhead`의 중복 `fallbackMethod` 제거(예외가 바깥 `@CircuitBreaker`로 전파되어 10회 실패 시 실제 `OPEN` 전환 검증).
+  - `aiFlavor` 인스턴스 분리 + `ApiException` ignoreExceptions 설정(`/flavor/position` 409가 `/scan` `aiVision`을 절대 오염시키지 않음).
+  - `CallNotPermittedException`·`BulkheadFullException` 시 `releaseJob(30s)`로 시도 횟수 환원 + `AiConfigUnavailableException` 시 잔여 배치 전체 반납·중단 + Step 3 `analysis_attempts` 리스 소유권 검증.
+- **P1-5 (`saveWeb` Python 1:1 계약 일치)**: 64자리 SHA-256 `web_` ID 골드 픽스처 검증(`web_e03613c9...`), `pg_advisory_xact_lock(6142824)`, 비활성 중복 미부활, `abv`/NUL/신뢰도 검증, `product_sources(web_ondemand, unreviewed)` 기록, 30초 쓰로틀 `CONCURRENTLY` MV 갱신.
+- **P1-6 / P1-7 / P3**: `TextNormalizer` `U+3000`/NBSP 유니코드 공백 분리 + `SequenceMatcher` UTF-32 코드포인트 배열, `ScanHistoryService.recordScanSafely` `REQUIRES_NEW` 롤백 안전성, `/scan_base64` `@NotNull` 422 검증 완료.

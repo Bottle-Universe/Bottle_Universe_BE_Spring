@@ -9,6 +9,8 @@ import java.util.Map;
 
 /**
  * Python {@code difflib.SequenceMatcher(None, a, b).ratio()}의 Ratcliff/Obershelp 알고리즘 정밀 이식.
+ * UTF-32 코드포인트 배열({@code codePoints()}) 단위로 비교하여 CJK 확장 B 한자 및 이모지에서도
+ * Python 문자열과 동일한 비율을 계산한다 (라벨 매칭 키 기준 200코드포인트 미만 대상).
  */
 public final class SequenceMatcher {
 
@@ -22,31 +24,32 @@ public final class SequenceMatcher {
         if (b == null) {
             b = "";
         }
-        int totalLen = a.length() + b.length();
+        int[] acp = a.codePoints().toArray();
+        int[] bcp = b.codePoints().toArray();
+        int totalLen = acp.length + bcp.length;
         if (totalLen == 0) {
             return 1.0;
         }
-        if (a.isEmpty() || b.isEmpty()) {
+        if (acp.length == 0 || bcp.length == 0) {
             return 0.0;
         }
         if (a.equals(b)) {
             return 1.0;
         }
 
-        // Index positions of each character in b (equivalent to difflib.__chain_b without autojunk)
-        Map<Character, List<Integer>> b2j = new HashMap<>();
-        for (int i = 0; i < b.length(); i++) {
-            b2j.computeIfAbsent(b.charAt(i), k -> new ArrayList<>()).add(i);
+        Map<Integer, List<Integer>> b2j = new HashMap<>();
+        for (int i = 0; i < bcp.length; i++) {
+            b2j.computeIfAbsent(bcp[i], k -> new ArrayList<>()).add(i);
         }
 
         int matches = 0;
         Deque<int[]> queue = new ArrayDeque<>();
-        queue.push(new int[]{0, a.length(), 0, b.length()});
+        queue.push(new int[]{0, acp.length, 0, bcp.length});
 
         while (!queue.isEmpty()) {
             int[] range = queue.pop();
             int alo = range[0], ahi = range[1], blo = range[2], bhi = range[3];
-            int[] best = findLongestMatch(a, b, b2j, alo, ahi, blo, bhi);
+            int[] best = findLongestMatch(acp, b2j, alo, ahi, blo, bhi);
             int i = best[0], j = best[1], k = best[2];
             if (k > 0) {
                 matches += k;
@@ -62,9 +65,8 @@ public final class SequenceMatcher {
     }
 
     private static int[] findLongestMatch(
-            String a,
-            String b,
-            Map<Character, List<Integer>> b2j,
+            int[] a,
+            Map<Integer, List<Integer>> b2j,
             int alo, int ahi, int blo, int bhi
     ) {
         int bestI = alo;
@@ -74,7 +76,7 @@ public final class SequenceMatcher {
         Map<Integer, Integer> j2len = new HashMap<>();
         for (int i = alo; i < ahi; i++) {
             Map<Integer, Integer> newJ2len = new HashMap<>();
-            List<Integer> positions = b2j.get(a.charAt(i));
+            List<Integer> positions = b2j.get(a[i]);
             if (positions != null) {
                 for (int j : positions) {
                     if (j < blo) {

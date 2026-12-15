@@ -72,7 +72,10 @@ public class SecurityConfig {
                                 "/v1/dogam/countries",
                                 "/v1/dogam/countries/*/products",
                                 "/v1/products/*",
-                                "/v1/products/*/image").permitAll()
+                                "/v1/products/*/image",
+                                "/v1/products/*/reviews",
+                                "/v1/products/*/flavor",
+                                "/v1/products/*/recommendations").permitAll()
                         .anyRequest().authenticated()
                 )
                 .exceptionHandling(ex -> ex

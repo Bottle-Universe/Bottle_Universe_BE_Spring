@@ -27,10 +27,16 @@ public class PersonalController {
 
     private final CollectionService collectionService;
     private final ScanHistoryService scanHistoryService;
+    private final TasteReportService tasteReportService;
 
-    public PersonalController(CollectionService collectionService, ScanHistoryService scanHistoryService) {
+    public PersonalController(
+            CollectionService collectionService,
+            ScanHistoryService scanHistoryService,
+            TasteReportService tasteReportService
+    ) {
         this.collectionService = collectionService;
         this.scanHistoryService = scanHistoryService;
+        this.tasteReportService = tasteReportService;
     }
 
     @GetMapping("/products")
@@ -97,6 +103,11 @@ public class PersonalController {
             @AuthenticationPrincipal AuthenticatedUser user
     ) {
         return collectionService.clearTasted(user.id(), productId);
+    }
+
+    @GetMapping("/taste-report")
+    public PersonalDtos.TasteReportOut myTasteReport(@AuthenticationPrincipal AuthenticatedUser user) {
+        return tasteReportService.getTasteReport(user.id());
     }
 
     @GetMapping("/scans")

@@ -108,4 +108,44 @@ public final class PersonalDtos {
             String nextCursor
     ) {
     }
+
+    public record TasteAxisOut(
+            String axis,
+            String label,
+            double average,
+            double position,
+            String level,
+            int productCount
+    ) {
+    }
+
+    public record TasteCountryOut(
+            String iso,
+            String name,
+            long count
+    ) {
+    }
+
+    public record TasteRecentOut(
+            PersonalProductOut product,
+            OffsetDateTime tastedAt
+    ) {
+    }
+
+    public record TasteReportOut(
+            long tastedCount,
+            long flavorProductCount,
+            boolean enoughData,
+            List<TasteAxisOut> axes,
+            List<TasteAxisOut> topAxes,
+            String summaryText,
+            String trendText,
+            List<String> earlierTopAxes,
+            List<String> recentTopAxes,
+            List<CountOut> categories,
+            List<TasteCountryOut> countries,
+            Double averageAbv,
+            List<TasteRecentOut> recent
+    ) {
+    }
 }

@@ -6,9 +6,16 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.within;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class RecommendEngineParityTest {
 
@@ -91,5 +98,50 @@ class RecommendEngineParityTest {
         assertThat(wineRec.crossCategory()).isTrue();
         assertThat(wineRec.similarity()).isCloseTo(1.0, within(1e-9));
         assertThat(wineRec.commonAxes()).isEqualTo(3);
+    }
+
+    @Test
+    void binaryExactRoundingMatchesPythonRoundAndCacheGenerationPreventsStalePutRace() throws Exception {
+        // Exact Python round() binary ties-to-even parity
+        assertThat(RecommendEngine.roundHalfEven(0.35, 1)).isEqualTo(0.3);
+        assertThat(RecommendEngine.roundHalfEven(107.0 / 40.0, 2)).isEqualTo(2.67);
+
+        // Stale-put race test: Reader A starts loading gen=0 -> Writer B commits & evicts (gen=1) ->
+        // Reader A finishes loading stale data -> Reader C MUST see fresh gen=1 data!
+        ReviewRepository mockRepo = mock(ReviewRepository.class);
+        CountDownLatch readerAEntered = new CountDownLatch(1);
+        CountDownLatch releaseReaderA = new CountDownLatch(1);
+        AtomicInteger callCount = new AtomicInteger(0);
+
+        var staleProfile = profile("stale_p", "B", "위스키", Map.of("sweet", 1.0), 1);
+        var freshProfile = profile("fresh_p", "B", "위스키", Map.of("sweet", 9.0), 1);
+
+        when(mockRepo.findActiveFlavorProfiles()).thenAnswer(inv -> {
+            int n = callCount.incrementAndGet();
+            if (n == 1) {
+                readerAEntered.countDown();
+                releaseReaderA.await();
+                return List.of(staleProfile);
+            }
+            return List.of(freshProfile);
+        });
+
+        TasteSpaceCacheService cacheService = new TasteSpaceCacheService(mockRepo);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<TasteSpaceCacheService.TasteSpaceSnapshot> readerA = pool.submit(() -> cacheService.getSnapshot(30));
+            readerAEntered.await();
+            // Writer B commits while Reader A is suspended mid-query
+            cacheService.evictAll();
+            releaseReaderA.countDown();
+            assertThat(readerA.get().byProductId()).containsKey("stale_p");
+
+            // Reader C must NOT see stale_p; it must load fresh gen=1 snapshot
+            var readerC = cacheService.getSnapshot(30);
+            assertThat(readerC.byProductId()).containsKey("fresh_p");
+            assertThat(readerC.byProductId()).doesNotContainKey("stale_p");
+        } finally {
+            pool.shutdownNow();
+        }
     }
 }

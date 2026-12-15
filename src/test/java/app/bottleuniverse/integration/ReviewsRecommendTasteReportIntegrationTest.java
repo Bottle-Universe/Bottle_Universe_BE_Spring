@@ -43,7 +43,7 @@ class ReviewsRecommendTasteReportIntegrationTest extends PostgresRedisTestcontai
     private JwtTokenProvider jwtTokenProvider;
 
     @Autowired
-    private CacheManager cacheManager;
+    private TasteSpaceCacheService tasteSpaceCacheService;
 
     private String userAId;
     private String tokenA;
@@ -60,10 +60,7 @@ class ReviewsRecommendTasteReportIntegrationTest extends PostgresRedisTestcontai
         jdbcClient.sql("DELETE FROM products").update();
         jdbcClient.sql("DELETE FROM users").update();
 
-        Cache cache = cacheManager.getCache(TasteSpaceCacheService.CACHE_NAME);
-        if (cache != null) {
-            cache.clear();
-        }
+        tasteSpaceCacheService.evictAll();
 
         User userA = User.createSocialUser("rev_a@example.com", "리뷰유저A", "리뷰유저a", null);
         userRepository.save(userA);
@@ -333,6 +330,34 @@ class ReviewsRecommendTasteReportIntegrationTest extends PostgresRedisTestcontai
         assertThat((List<?>) reportFull.getBody().get("earlier_top_axes")).isNotEmpty();
         assertThat((List<?>) reportFull.getBody().get("recent_top_axes")).isNotEmpty();
         assertThat((List<?>) reportFull.getBody().get("recent")).hasSize(5); // capped at RECENT_LIMIT=5
+
+        // 5. Rolled-back failed create (duplicate 409) must NOT advance cache generation
+        long genBeforeRollback = tasteSpaceCacheService.currentGeneration();
+        ResponseEntity<Map> dupErr = restTemplate.exchange(
+                "/v1/products/p4/reviews", HttpMethod.POST,
+                rawJsonAuthEntity(tokenA, "{\"type\":\"short\",\"scores\":{\"sweet\":5}}"), Map.class);
+        assertThat(dupErr.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(tasteSpaceCacheService.currentGeneration()).isEqualTo(genBeforeRollback);
+
+        // 6. Binary-exact Python round() parity on /flavor: sum=107, count=40 -> 2.675 -> 2.67
+        // 39 * 2 + 1 * 29 impossible (max 10), so use 17 * 3 + 23 * 2 = 51+46=97; 27*3 + 13*2 = 81+26 = 107!
+        jdbcClient.sql("""
+                INSERT INTO flavor_observations
+                    (id, product_id, source_type, source_key, sweet, model_name, prompt_version, created_at, updated_at)
+                SELECT
+                    gen_random_uuid(), 'p6', 'product_ai', 'round_test_' || g,
+                    CASE WHEN g <= 27 THEN 3 ELSE 2 END,
+                    'claude-opus-5-5', 'v2', NOW(), NOW()
+                FROM generate_series(1, 40) AS g
+                """).update();
+        // Remove p6's short review (sweet=9) first so only the 40 rows (sum=107, count=40) remain
+        restTemplate.exchange("/v1/products/p6/reviews/me", HttpMethod.DELETE, rawJsonAuthEntity(tokenA, null), Void.class);
+        ResponseEntity<Map> roundFlavor = restTemplate.getForEntity("/v1/products/p6/flavor", Map.class);
+        assertThat(roundFlavor.getStatusCode()).isEqualTo(HttpStatus.OK);
+        List<Map<String, Object>> roundAxes = (List<Map<String, Object>>) roundFlavor.getBody().get("axes");
+        Map<String, Object> sweetAxis = roundAxes.stream().filter(a -> "sweet".equals(a.get("axis"))).findFirst().orElseThrow();
+        assertThat(((Number) sweetAxis.get("count")).longValue()).isEqualTo(40L);
+        assertThat(((Number) sweetAxis.get("average")).doubleValue()).isEqualTo(2.67);
     }
 
     private void seedExternalObs(String productId, int sweet, int body, int finish, int peat, int spicy) {

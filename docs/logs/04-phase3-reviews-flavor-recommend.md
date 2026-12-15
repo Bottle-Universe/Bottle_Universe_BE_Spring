@@ -32,3 +32,13 @@
 - **단위·패리티 테스트**: `ReviewRequestParserTest`(15건 StrictInt/`extra="forbid"`), `RecommendEngineParityTest`(중앙 순위 백분위·`signature_axis`·타 주종 구조 축 제외·브랜드 상한).
 - **통합·캐시 벤치마크 테스트**: `ReviewsRecommendTasteReportIntegrationTest` + `RecommendCacheBenchmarkTest`(1,000상품/3,000관측치 기준 `p50 12.117ms → 3.353ms (3.6x)`, `p95 17.393ms → 5.207ms (3.3x)`).
 - **공개 조회 인증 패리티**: `GET /v1/products/*/{reviews,flavor,recommendations}` 경로를 `JwtAuthenticationFilter.shouldNotFilter`에 추가해 만료된 Bearer 헤더가 공개 조회를 깨뜨리지 않도록 FastAPI 원본과 일치시킴.
+
+---
+
+## 4. Phase 3 교차 리뷰(코드 리뷰 봇) 반영 내역 및 설계 노트
+
+- **P2 #1 (`ReviewRequestParser` Pydantic v2 판별 유니온 위치·유형 1:1 일치)**: `["body","short",...]`, `["body","long",...]`, `union_tag_not_found`, `union_tag_invalid`, `model_attributes_type`, `BigInteger` 범위 초과 `greater_than_equal`/`less_than_equal`까지 완전 일치시키고 위치·유형 검증 테스트 보강.
+- **P2 #2 (UTF-32 코드포인트 길이 및 유니코드 공백 제거)**: `codePointCount` + `isWhitespace || isSpaceChar`(U+00A0 NBSP 등 포함)로 Python `len(body.strip())`와 일치(이모지 5/10/5000개 및 NBSP 경계값 테스트 추가).
+- **P2 #3 (Python `round()` 정확 2진 ties-to-even 일치)**: `new BigDecimal(value).setScale(scale, HALF_EVEN)`으로 전환(`0.35 → 0.3`, `107/40=2.675 → 2.67` 통합/단위 테스트 검증).
+- **P2 #4 (`TasteSpaceCacheService` Stale-Put 경합 및 Stampede 차단)**: `AtomicLong generation` 키 격리 + Caffeine `cache.get()` 단일 비행(Single-Flight) 로딩 + `fallbackExecution = true` 도입, `CountDownLatch` 경합 재현 및 롤백 미무효화 테스트 추가.
+- **P3 및 문서화 사항**: `ReviewProperties` `@Validated` 범위 제약, `/flavor` `REPEATABLE_READ` 일관성 스냅샷, `23505` 제약 위반 분기 적용. 확장 항목(`RECOMMEND_REASON_MAX_GAP`, 비활성 상품 `image_proxy_url=null` 일관화) 및 **Phase 4 워커의 `long_review_llm` 저장 시 `FlavorObservationChangedEvent` 발행 의무**를 명시했다.

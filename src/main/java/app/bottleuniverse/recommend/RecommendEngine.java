@@ -262,7 +262,11 @@ public final class RecommendEngine {
         return true;
     }
 
+    /**
+     * Python {@code round(float, ndigits)}와 동일한 정확 2진 부동소수점 ties-to-even 반올림.
+     * ({@code BigDecimal.valueOf(double)}은 10진 문자열 축약을 거쳐 0.35/2.675에서 차이가 난다.)
+     */
     public static double roundHalfEven(double value, int scale) {
-        return BigDecimal.valueOf(value).setScale(scale, RoundingMode.HALF_EVEN).doubleValue();
+        return new BigDecimal(value).setScale(scale, RoundingMode.HALF_EVEN).doubleValue();
     }
 }

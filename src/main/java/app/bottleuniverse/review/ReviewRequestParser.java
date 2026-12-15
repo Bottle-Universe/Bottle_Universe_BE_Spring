@@ -7,6 +7,7 @@ import app.bottleuniverse.flavor.FlavorAxes;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.stereotype.Component;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -14,16 +15,9 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Pydantic {@code StrictInt} + {@code ConfigDict(extra="forbid")} + {@code Field(discriminator="type")}
- * 리뷰 입력 계약을 100% 엄격하게 검증하는 파서.
- *
- * <ul>
- *   <li>알 수 없는 최상위/점수 필드 → 422 {@code extra_forbidden}</li>
- *   <li>{@code 7.0}, {@code "7"}, {@code true}, {@code false} 등 비정수 JSON 토큰 → 422 {@code int_type}</li>
- *   <li>범위 외 점수(&lt;0 또는 &gt;10) → 422 {@code greater_than_equal} / {@code less_than_equal}</li>
- *   <li>모든 축이 null/생략된 짧은 리뷰 → 422 {@code value_error}</li>
- *   <li>긴 리뷰 본문 공백 제거 후 길이 &lt;10 또는 &gt;5000 → 422 {@code value_error}</li>
- * </ul>
+ * Pydantic v2 {@code StrictInt} + {@code ConfigDict(extra="forbid")} + {@code Field(discriminator="type")}
+ * 리뷰 입력 계약을 오류 위치({@code fields[].location})·오류 유형({@code fields[].type})·코드포인트 길이까지
+ * 1:1로 일치시키는 파서.
  */
 @Component
 public class ReviewRequestParser {
@@ -33,19 +27,22 @@ public class ReviewRequestParser {
 
     public ReviewDtos.ParsedReviewRequest parse(JsonNode root) {
         if (root == null || !root.isObject()) {
-            throw validationError(List.of(new ErrorResponse.ErrorField(List.of("body"), "model_type")));
+            throw validationError(List.of(new ErrorResponse.ErrorField(List.of("body"), "model_attributes_type")));
         }
 
         JsonNode typeNode = root.get("type");
-        if (typeNode == null || !typeNode.isTextual()) {
-            throw validationError(List.of(new ErrorResponse.ErrorField(List.of("body", "type"), "union_tag_invalid")));
+        if (typeNode == null) {
+            throw validationError(List.of(new ErrorResponse.ErrorField(List.of("body"), "union_tag_not_found")));
+        }
+        if (!typeNode.isTextual()) {
+            throw validationError(List.of(new ErrorResponse.ErrorField(List.of("body"), "union_tag_invalid")));
         }
 
         String type = typeNode.asText();
         return switch (type) {
             case "short" -> parseShort(root);
             case "long" -> parseLong(root);
-            default -> throw validationError(List.of(new ErrorResponse.ErrorField(List.of("body", "type"), "union_tag_invalid")));
+            default -> throw validationError(List.of(new ErrorResponse.ErrorField(List.of("body"), "union_tag_invalid")));
         };
     }
 
@@ -55,17 +52,17 @@ public class ReviewRequestParser {
         while (fieldNames.hasNext()) {
             String field = fieldNames.next();
             if (!"type".equals(field) && !"scores".equals(field)) {
-                errors.add(new ErrorResponse.ErrorField(List.of("body", field), "extra_forbidden"));
+                errors.add(new ErrorResponse.ErrorField(List.of("body", "short", field), "extra_forbidden"));
             }
         }
 
         JsonNode scoresNode = root.get("scores");
         if (scoresNode == null || scoresNode.isNull()) {
-            errors.add(new ErrorResponse.ErrorField(List.of("body", "scores"), "missing"));
+            errors.add(new ErrorResponse.ErrorField(List.of("body", "short", "scores"), "missing"));
             throw validationError(errors);
         }
         if (!scoresNode.isObject()) {
-            errors.add(new ErrorResponse.ErrorField(List.of("body", "scores"), "model_type"));
+            errors.add(new ErrorResponse.ErrorField(List.of("body", "short", "scores"), "model_attributes_type"));
             throw validationError(errors);
         }
 
@@ -74,7 +71,7 @@ public class ReviewRequestParser {
             Map.Entry<String, JsonNode> entry = scoreEntries.next();
             String key = entry.getKey();
             if (!FlavorAxes.AXIS_SET.contains(key)) {
-                errors.add(new ErrorResponse.ErrorField(List.of("body", "scores", key), "extra_forbidden"));
+                errors.add(new ErrorResponse.ErrorField(List.of("body", "short", "scores", key), "extra_forbidden"));
             }
         }
 
@@ -88,20 +85,22 @@ public class ReviewRequestParser {
             }
             // StrictInt: reject boolean, float/double (e.g. 7.0), string ("7"), array, object
             if (!val.isIntegralNumber() || val.isBoolean() || val.isFloatingPointNumber() || val.isTextual()) {
-                errors.add(new ErrorResponse.ErrorField(List.of("body", "scores", axis), "int_type"));
+                errors.add(new ErrorResponse.ErrorField(List.of("body", "short", "scores", axis), "int_type"));
                 continue;
             }
             if (!val.canConvertToInt()) {
-                errors.add(new ErrorResponse.ErrorField(List.of("body", "scores", axis), "int_type"));
+                BigInteger big = val.bigIntegerValue();
+                String boundType = big.signum() < 0 ? "greater_than_equal" : "less_than_equal";
+                errors.add(new ErrorResponse.ErrorField(List.of("body", "short", "scores", axis), boundType));
                 continue;
             }
             int intVal = val.intValue();
             if (intVal < FlavorAxes.SCORE_MIN) {
-                errors.add(new ErrorResponse.ErrorField(List.of("body", "scores", axis), "greater_than_equal"));
+                errors.add(new ErrorResponse.ErrorField(List.of("body", "short", "scores", axis), "greater_than_equal"));
                 continue;
             }
             if (intVal > FlavorAxes.SCORE_MAX) {
-                errors.add(new ErrorResponse.ErrorField(List.of("body", "scores", axis), "less_than_equal"));
+                errors.add(new ErrorResponse.ErrorField(List.of("body", "short", "scores", axis), "less_than_equal"));
                 continue;
             }
             scores.put(axis, intVal);
@@ -109,7 +108,7 @@ public class ReviewRequestParser {
         }
 
         if (errors.isEmpty() && nonNullCount == 0) {
-            errors.add(new ErrorResponse.ErrorField(List.of("body", "scores"), "value_error"));
+            errors.add(new ErrorResponse.ErrorField(List.of("body", "short", "scores"), "value_error"));
         }
 
         if (!errors.isEmpty()) {
@@ -124,29 +123,55 @@ public class ReviewRequestParser {
         while (fieldNames.hasNext()) {
             String field = fieldNames.next();
             if (!"type".equals(field) && !"body".equals(field)) {
-                errors.add(new ErrorResponse.ErrorField(List.of("body", field), "extra_forbidden"));
+                errors.add(new ErrorResponse.ErrorField(List.of("body", "long", field), "extra_forbidden"));
             }
         }
 
         JsonNode bodyNode = root.get("body");
         if (bodyNode == null || bodyNode.isNull()) {
-            errors.add(new ErrorResponse.ErrorField(List.of("body", "body"), "missing"));
+            errors.add(new ErrorResponse.ErrorField(List.of("body", "long", "body"), "missing"));
             throw validationError(errors);
         }
         if (!bodyNode.isTextual()) {
-            errors.add(new ErrorResponse.ErrorField(List.of("body", "body"), "string_type"));
+            errors.add(new ErrorResponse.ErrorField(List.of("body", "long", "body"), "string_type"));
             throw validationError(errors);
         }
 
-        String stripped = bodyNode.asText().strip();
-        if (stripped.length() < REVIEW_BODY_MIN_LENGTH || stripped.length() > REVIEW_BODY_MAX_LENGTH) {
-            errors.add(new ErrorResponse.ErrorField(List.of("body", "body"), "value_error"));
+        String stripped = stripUnicodeWhitespace(bodyNode.asText());
+        int codePointLen = stripped.codePointCount(0, stripped.length());
+        if (codePointLen < REVIEW_BODY_MIN_LENGTH || codePointLen > REVIEW_BODY_MAX_LENGTH) {
+            errors.add(new ErrorResponse.ErrorField(List.of("body", "long", "body"), "value_error"));
         }
 
         if (!errors.isEmpty()) {
             throw validationError(errors);
         }
         return new ReviewDtos.LongReviewPayload(stripped);
+    }
+
+    /** Python {@code str.strip()} 기준(U+00A0 NBSP, U+2007, U+202F 포함) 공백 제거 */
+    static String stripUnicodeWhitespace(String s) {
+        int start = 0;
+        int end = s.length();
+        while (start < end) {
+            int cp = s.codePointAt(start);
+            if (!isPythonSpace(cp)) {
+                break;
+            }
+            start += Character.charCount(cp);
+        }
+        while (end > start) {
+            int cp = s.codePointBefore(end);
+            if (!isPythonSpace(cp)) {
+                break;
+            }
+            end -= Character.charCount(cp);
+        }
+        return s.substring(start, end);
+    }
+
+    private static boolean isPythonSpace(int cp) {
+        return Character.isWhitespace(cp) || Character.isSpaceChar(cp);
     }
 
     private static ApiException validationError(List<ErrorResponse.ErrorField> fields) {

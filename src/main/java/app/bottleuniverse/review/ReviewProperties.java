@@ -1,25 +1,53 @@
 package app.bottleuniverse.review;
 
+import jakarta.validation.constraints.DecimalMax;
+import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.validation.annotation.Validated;
 
+@Validated
 @ConfigurationProperties(prefix = "app.review")
 public class ReviewProperties {
 
+    @Min(1)
     private int flavorMinUserReviews = 3;
+    @Min(1)
+    @Max(15)
     private int recommendMinCommonAxes = 3;
+    @DecimalMin("0.0")
+    @DecimalMax("1.0")
     private double recommendMinSimilarity = 0.8;
+    @DecimalMin("0.0")
+    @DecimalMax("1.0")
     private double recommendOverlapWeight = 0.2;
+    @Min(1)
     private int recommendMaxPerBrand = 2;
+    @DecimalMin("0.0")
+    @DecimalMax("1.0")
     private double recommendSignaturePercentile = 0.9;
+    @DecimalMin("0.0")
+    @DecimalMax("1.0")
     private double recommendSignatureMaxGap = 0.25;
+    @DecimalMin("0.0")
+    @DecimalMax("1.0")
     private double recommendCrossCategoryRatio = 0.34;
+    @DecimalMin("0.0")
+    @DecimalMax("1.0")
     private double recommendTrustBonus = 0.05;
+    @Min(1)
     private int recommendMinCategorySamples = 30;
+    @DecimalMin("0.0")
+    @DecimalMax("1.0")
     private double recommendReasonMaxGap = 0.2;
 
     // Phase 4 long-review worker defaults
+    @Min(1)
     private int analysisMaxAttempts = 3;
+    @Min(1)
     private int analysisBackoffSeconds = 60;
+    @Min(30)
     private int analysisLeaseSeconds = 300;
 
     public int getFlavorMinUserReviews() { return flavorMinUserReviews; }

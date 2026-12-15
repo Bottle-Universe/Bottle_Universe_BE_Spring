@@ -3,15 +3,16 @@ package app.bottleuniverse.review;
 import app.bottleuniverse.common.error.ApiException;
 import app.bottleuniverse.common.error.ErrorCode;
 import app.bottleuniverse.flavor.FlavorAxes;
+import app.bottleuniverse.recommend.RecommendEngine;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.math.BigDecimal;
-import java.math.RoundingMode;
+import java.sql.SQLException;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -114,7 +115,10 @@ public class ReviewService {
                         .update();
             }
         } catch (DataIntegrityViolationException ex) {
-            throw new ApiException(ErrorCode.REVIEW_ALREADY_EXISTS);
+            if (isUniqueReviewViolation(ex)) {
+                throw new ApiException(ErrorCode.REVIEW_ALREADY_EXISTS);
+            }
+            throw ex;
         }
 
         return reviewRepository.findReviewOutById(reviewId, false);
@@ -229,15 +233,14 @@ public class ReviewService {
         return reviewRepository.findReviewOutById(review.id(), false);
     }
 
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public ReviewDtos.ProductFlavorOut getProductFlavor(String productId) {
         requireReviewableProduct(productId);
         ReviewRepository.FlavorAggregate agg = reviewRepository.aggregateProductFlavor(productId);
         List<ReviewDtos.FlavorAxisStatOut> axes = new ArrayList<>(FlavorAxes.AXES.size());
         for (String axis : FlavorAxes.AXES) {
             Double rawAvg = agg.average(axis);
-            Double rounded = rawAvg != null
-                    ? BigDecimal.valueOf(rawAvg).setScale(2, RoundingMode.HALF_EVEN).doubleValue()
-                    : null;
+            Double rounded = rawAvg != null ? RecommendEngine.roundHalfEven(rawAvg, 2) : null;
             axes.add(new ReviewDtos.FlavorAxisStatOut(
                     axis,
                     FlavorAxes.label(axis),
@@ -348,6 +351,17 @@ public class ReviewService {
         return jdbcClient.sql("DELETE FROM flavor_observations WHERE review_id = :reviewId")
                 .param("reviewId", reviewId)
                 .update();
+    }
+
+    private static boolean isUniqueReviewViolation(DataIntegrityViolationException ex) {
+        Throwable cur = ex;
+        while (cur != null) {
+            if (cur instanceof SQLException sqlEx && "23505".equals(sqlEx.getSQLState())) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
     }
 
     private static OffsetDateTime nowUtc() {

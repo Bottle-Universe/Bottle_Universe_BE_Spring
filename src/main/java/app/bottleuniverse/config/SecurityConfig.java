@@ -67,7 +67,12 @@ public class SecurityConfig {
                                 "/v1/auth/oauth/google",
                                 "/v1/auth/oauth/kakao",
                                 "/v1/auth/refresh",
-                                "/v1/auth/logout").permitAll()
+                                "/v1/auth/logout",
+                                "/lookup",
+                                "/scan",
+                                "/scan_base64",
+                                "/flavor/vectorize",
+                                "/flavor/position").permitAll()
                         .requestMatchers(HttpMethod.GET,
                                 "/v1/dogam/countries",
                                 "/v1/dogam/countries/*/products",

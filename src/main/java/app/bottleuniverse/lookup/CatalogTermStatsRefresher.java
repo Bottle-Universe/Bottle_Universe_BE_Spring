@@ -1,0 +1,63 @@
+package app.bottleuniverse.lookup;
+
+import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Component;
+
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * 웹 보강 저장({@code saveWeb}) 직후 전체 검색을 블로킹하던 동기
+ * {@code REFRESH MATERIALIZED VIEW product_term_stats}를 대체하는
+ * 비동기 디바운스 {@code CONCURRENTLY} 갱신기 (ADR-0002 / Story 3).
+ *
+ * <p>{@code V1}의 고유 인덱스 {@code ix_product_term_stats_token}을 활용해
+ * 읽기 무락(Lock-Free Read) 상태를 유지한다.</p>
+ */
+@Component
+public class CatalogTermStatsRefresher {
+
+    private static final Logger log = LoggerFactory.getLogger(CatalogTermStatsRefresher.class);
+
+    private final JdbcClient jdbcClient;
+    private final AtomicBoolean scheduled = new AtomicBoolean(false);
+    private final ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "mv-term-stats-refresher");
+        t.setDaemon(true);
+        return t;
+    });
+
+    public CatalogTermStatsRefresher(JdbcClient jdbcClient) {
+        this.jdbcClient = jdbcClient;
+    }
+
+    /** 여러 건의 saveWeb이 짧은 시간에 몰려도 디바운스 후 단 1회만 CONCURRENTLY 갱신한다. */
+    public void scheduleRefresh() {
+        if (scheduled.compareAndSet(false, true)) {
+            executor.schedule(this::runRefreshSafe, 500, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    public void refreshNowConcurrently() {
+        jdbcClient.sql("REFRESH MATERIALIZED VIEW CONCURRENTLY product_term_stats").update();
+    }
+
+    private void runRefreshSafe() {
+        scheduled.set(false);
+        try {
+            refreshNowConcurrently();
+        } catch (Exception ex) {
+            log.warn("Async CONCURRENTLY refresh of product_term_stats failed: {}", ex.getMessage());
+        }
+    }
+
+    @PreDestroy
+    void shutdown() {
+        executor.shutdownNow();
+    }
+}

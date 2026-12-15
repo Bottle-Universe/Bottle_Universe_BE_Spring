@@ -14,10 +14,12 @@ docs/
 ├── adr/                                       # 아키텍처 의사결정 기록 (ADR)
 │   ├── 0001-hybrid-architecture-spring-core-python-ai.md
 │   ├── 0002-persistence-and-flyway-migration-strategy.md
-│   └── 0003-dogam-performance-optimization-strategy.md
+│   ├── 0003-dogam-performance-optimization-strategy.md
+│   └── 0004-refresh-token-family-and-zero-downtime-auth.md
 ├── logs/                                      # As-Is 기준선 및 Phase별 구현·검증 기록
 │   ├── 00-baseline-as-is.md
-│   └── 01-phase0-foundation.md
+│   ├── 01-phase0-foundation.md
+│   └── 02-phase1-auth-security.md
 └── troubleshooting/                           # 기술 트러블슈팅 기록
     └── 01-testcontainers-docker29-api-version.md
 ```
@@ -30,7 +32,7 @@ docs/
 |---|---|---|---|---|---|
 | **Baseline** | 기존 FastAPI 39개 API · DB(`0001~0007`) · 실운영 병목 분석 및 이관 설계 | 완료 | [00-baseline-as-is.md](./logs/00-baseline-as-is.md) | [ADR-0001](./adr/0001-hybrid-architecture-spring-core-python-ai.md) · [ADR-0002](./adr/0002-persistence-and-flyway-migration-strategy.md) · [ADR-0003](./adr/0003-dogam-performance-optimization-strategy.md) | — |
 | **Phase 0** | Spring Boot 3.4 / Java 21 기반 구축, Flyway `V1` 승계, `422` 오류 봉투, 3종 커서, Testcontainers | 완료 | [01-phase0-foundation.md](./logs/01-phase0-foundation.md) | [ADR-0002](./adr/0002-persistence-and-flyway-migration-strategy.md) | [Testcontainers Docker 29 대응](./troubleshooting/01-testcontainers-docker29-api-version.md) |
-| **Phase 1** | 인증 9개 API 무중단 호환(Argon2id/HS256), Refresh Family 탈취 감지, Redis Lua Rate Limit | 예정 | — | [ADR-0002](./adr/0002-persistence-and-flyway-migration-strategy.md) | — |
+| **Phase 1** | 인증 9개 API 무중단 호환(Argon2id/HS256), `V2` Refresh Family 탈취 감지 · Grace Window, Redis Lua Rate Limit | 완료 | [02-phase1-auth-security.md](./logs/02-phase1-auth-security.md) | [ADR-0004](./adr/0004-refresh-token-family-and-zero-downtime-auth.md) | — |
 | **Phase 2** | 도감 `country_iso` 복합 부분 인덱스 · `pg_trgm`, 상품 상세 · 이미지 프록시, 보관함 · 스캔 이력 | 예정 | — | [ADR-0003](./adr/0003-dogam-performance-optimization-strategy.md) | — |
 | **Phase 3** | 리뷰 CRUD(`StrictInt`/`content_version`), 15축 실시간 집계, 주종 백분위 추천 캐시, 취향 리포트 | 예정 | — | [ADR-0002](./adr/0002-persistence-and-flyway-migration-strategy.md) | — |
 | **Phase 4** | 하이브리드 검색(`Matcher` DF/IDF · `SequenceMatcher`), Python 3.10 AI 분리, Resilience4j 장애 격리, 긴 리뷰 워커 | 예정 | — | [ADR-0001](./adr/0001-hybrid-architecture-spring-core-python-ai.md) | — |
@@ -63,4 +65,4 @@ docs/
 ### 5. 프론트엔드 수정 없는 39개 API 계약 호환 및 인증 보안 고도화
 - **배경**: 운영 중인 Expo Web / Android 앱이 39개 API 계약, `422 validation_error` 봉투, `pwdlib` Argon2id 해시, Raw UTF-8 HS256 JWT에 결합되어 있으며, Refresh 동시 갱신 경합 및 탈취 재사용 감지가 필요함.
 - **해결**: 무접두사 PHC `$argon2id$`(`m=65536, t=3, p=4`) · Raw UTF-8 HS256 호환, Expand/Contract `V2` Refresh Session Family 탈취 감지 + 5초 Grace Window + 90일 절대 만료, Redis Lua 이중(IP+이메일) Rate Limiting, Pre-Account Takeover 방어 구현.
-- **검증**: [마스터 설계서](./migration/MIGRATION_PLAN.md) 참고.
+- **검증**: Python `.venv` 실제 생성 해시·토큰 상호 호환, 5스레드 동시 Refresh 경합, 탈취 Family 즉시 폐기, Redis 429 Rate Limit 통합 테스트 통과 ([Phase 1 일지](./logs/02-phase1-auth-security.md)).

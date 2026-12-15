@@ -1,0 +1,266 @@
+package app.bottleuniverse.auth.config;
+
+import jakarta.annotation.PostConstruct;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+import java.net.URI;
+import java.util.List;
+import java.util.Set;
+
+/**
+ * 인증·JWT·OAuth·이메일·Rate Limit 설정.
+ * production 환경에서는 개발용 JWT secret, 비-HTTPS redirect URI 등을 기동 시점에 차단한다.
+ */
+@ConfigurationProperties(prefix = "app.auth")
+public class AuthProperties {
+
+    public static final String DEVELOPMENT_JWT_SECRET = "development-secret-change-me-32-bytes";
+    private static final Set<String> LOOPBACK_HOSTS = Set.of("localhost", "127.0.0.1", "::1");
+    private static final List<String> DEV_GOOGLE_REDIRECTS = List.of(
+            "http://localhost:8000/docs",
+            "http://localhost:8081/oauth/google/callback"
+    );
+    private static final List<String> DEV_KAKAO_REDIRECTS = List.of(
+            "http://localhost:8000/docs",
+            "http://localhost:8081/oauth/kakao/callback"
+    );
+
+    private String jwtSecret = DEVELOPMENT_JWT_SECRET;
+    private int accessTokenMinutes = 15;
+    private int refreshTokenDays = 30;
+    private int refreshAbsoluteDays = 90;
+    private int emailVerificationHours = 24;
+    private String emailVerificationUrl = "bottleuniverse://verify";
+    private String emailBackend = "console";
+    private String emailFrom = "no-reply@bottle-universe.local";
+    private String googleClientId = "";
+    private String googleClientSecret = "";
+    private List<String> googleRedirectUris = List.of();
+    private String kakaoClientId = "";
+    private String kakaoClientSecret = "";
+    private List<String> kakaoRedirectUris = List.of();
+    private RateLimit rateLimit = new RateLimit();
+
+    @Value("${app.env:development}")
+    private String appEnv = "development";
+
+    @PostConstruct
+    void validateStartup() {
+        assertSafe(appEnv);
+    }
+
+    public void assertSafe(String env) {
+        boolean production = "production".equalsIgnoreCase(env);
+        if (production && (jwtSecret == null || jwtSecret.length() < 32 || DEVELOPMENT_JWT_SECRET.equals(jwtSecret))) {
+            throw new IllegalStateException("JWT_SECRET must be a non-development secret of at least 32 characters in production");
+        }
+        if (production && hasText(googleClientId) && redirectUrisFor("google", env).isEmpty()) {
+            throw new IllegalStateException("GOOGLE_REDIRECT_URIS is required in production when GOOGLE_CLIENT_ID is set");
+        }
+        if (production && hasText(kakaoClientId) && redirectUrisFor("kakao", env).isEmpty()) {
+            throw new IllegalStateException("KAKAO_REDIRECT_URIS is required in production when KAKAO_CLIENT_ID is set");
+        }
+        for (String uri : redirectUrisFor("google", env)) {
+            validateWebUrl(uri, production);
+        }
+        for (String uri : redirectUrisFor("kakao", env)) {
+            validateWebUrl(uri, production);
+        }
+        if (!"bottleuniverse://verify".equals(emailVerificationUrl) || !"development".equalsIgnoreCase(env)) {
+            validateWebUrl(emailVerificationUrl, production);
+        }
+        URI parsedVerify = URI.create(emailVerificationUrl);
+        if (parsedVerify.getRawQuery() != null && !parsedVerify.getRawQuery().isEmpty()) {
+            throw new IllegalArgumentException("EMAIL_VERIFICATION_URL must not include a query");
+        }
+    }
+
+    public List<String> redirectUrisFor(String provider) {
+        return redirectUrisFor(provider, appEnv);
+    }
+
+    public List<String> redirectUrisFor(String provider, String env) {
+        List<String> configured = "google".equals(provider) ? googleRedirectUris : kakaoRedirectUris;
+        List<String> cleaned = configured == null ? List.of() : configured.stream()
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .toList();
+        if (!cleaned.isEmpty()) {
+            return cleaned;
+        }
+        if ("development".equalsIgnoreCase(env)) {
+            return "google".equals(provider) ? DEV_GOOGLE_REDIRECTS : DEV_KAKAO_REDIRECTS;
+        }
+        return List.of();
+    }
+
+    private static void validateWebUrl(String value, boolean production) {
+        if (value == null || value.contains("*") || value.chars().anyMatch(c -> Character.isWhitespace(c) || c < 32 || c == 127)) {
+            throw new IllegalArgumentException("URLs must not contain wildcards, whitespace, or control characters");
+        }
+        URI uri = URI.create(value);
+        if (uri.getHost() == null || uri.getUserInfo() != null || uri.getFragment() != null) {
+            throw new IllegalArgumentException("URL must have a host and no credentials or fragment");
+        }
+        if (!"https".equalsIgnoreCase(uri.getScheme())) {
+            if (production || !"http".equalsIgnoreCase(uri.getScheme()) || !LOOPBACK_HOSTS.contains(uri.getHost())) {
+                throw new IllegalArgumentException("HTTPS is required except for development loopback URLs");
+            }
+        }
+    }
+
+    private static boolean hasText(String s) {
+        return s != null && !s.isBlank();
+    }
+
+    public String getJwtSecret() {
+        return jwtSecret;
+    }
+
+    public void setJwtSecret(String jwtSecret) {
+        this.jwtSecret = jwtSecret;
+    }
+
+    public int getAccessTokenMinutes() {
+        return accessTokenMinutes;
+    }
+
+    public void setAccessTokenMinutes(int accessTokenMinutes) {
+        this.accessTokenMinutes = accessTokenMinutes;
+    }
+
+    public int getRefreshTokenDays() {
+        return refreshTokenDays;
+    }
+
+    public void setRefreshTokenDays(int refreshTokenDays) {
+        this.refreshTokenDays = refreshTokenDays;
+    }
+
+    public int getRefreshAbsoluteDays() {
+        return refreshAbsoluteDays;
+    }
+
+    public void setRefreshAbsoluteDays(int refreshAbsoluteDays) {
+        this.refreshAbsoluteDays = refreshAbsoluteDays;
+    }
+
+    public int getEmailVerificationHours() {
+        return emailVerificationHours;
+    }
+
+    public void setEmailVerificationHours(int emailVerificationHours) {
+        this.emailVerificationHours = emailVerificationHours;
+    }
+
+    public String getEmailVerificationUrl() {
+        return emailVerificationUrl;
+    }
+
+    public void setEmailVerificationUrl(String emailVerificationUrl) {
+        this.emailVerificationUrl = emailVerificationUrl;
+    }
+
+    public String getEmailBackend() {
+        return emailBackend;
+    }
+
+    public void setEmailBackend(String emailBackend) {
+        this.emailBackend = emailBackend;
+    }
+
+    public String getEmailFrom() {
+        return emailFrom;
+    }
+
+    public void setEmailFrom(String emailFrom) {
+        this.emailFrom = emailFrom;
+    }
+
+    public String getGoogleClientId() {
+        return googleClientId;
+    }
+
+    public void setGoogleClientId(String googleClientId) {
+        this.googleClientId = googleClientId;
+    }
+
+    public String getGoogleClientSecret() {
+        return googleClientSecret;
+    }
+
+    public void setGoogleClientSecret(String googleClientSecret) {
+        this.googleClientSecret = googleClientSecret;
+    }
+
+    public List<String> getGoogleRedirectUris() {
+        return googleRedirectUris;
+    }
+
+    public void setGoogleRedirectUris(List<String> googleRedirectUris) {
+        this.googleRedirectUris = googleRedirectUris;
+    }
+
+    public String getKakaoClientId() {
+        return kakaoClientId;
+    }
+
+    public void setKakaoClientId(String kakaoClientId) {
+        this.kakaoClientId = kakaoClientId;
+    }
+
+    public String getKakaoClientSecret() {
+        return kakaoClientSecret;
+    }
+
+    public void setKakaoClientSecret(String kakaoClientSecret) {
+        this.kakaoClientSecret = kakaoClientSecret;
+    }
+
+    public List<String> getKakaoRedirectUris() {
+        return kakaoRedirectUris;
+    }
+
+    public void setKakaoRedirectUris(List<String> kakaoRedirectUris) {
+        this.kakaoRedirectUris = kakaoRedirectUris;
+    }
+
+    public RateLimit getRateLimit() {
+        return rateLimit;
+    }
+
+    public void setRateLimit(RateLimit rateLimit) {
+        this.rateLimit = rateLimit;
+    }
+
+    public static class RateLimit {
+        private boolean enabled = true;
+        private int maxRequests = 20;
+        private int windowSeconds = 60;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public int getMaxRequests() {
+            return maxRequests;
+        }
+
+        public void setMaxRequests(int maxRequests) {
+            this.maxRequests = maxRequests;
+        }
+
+        public int getWindowSeconds() {
+            return windowSeconds;
+        }
+
+        public void setWindowSeconds(int windowSeconds) {
+            this.windowSeconds = windowSeconds;
+        }
+    }
+}

@@ -1,16 +1,24 @@
 package app.bottleuniverse.config;
 
+import app.bottleuniverse.auth.repository.UserRepository;
+import app.bottleuniverse.auth.security.AuthRateLimitFilter;
+import app.bottleuniverse.auth.security.AuthRateLimiter;
+import app.bottleuniverse.auth.security.JwtAuthenticationFilter;
+import app.bottleuniverse.auth.security.JwtTokenProvider;
 import app.bottleuniverse.common.error.ErrorCode;
 import app.bottleuniverse.common.error.ErrorResponse;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
@@ -19,8 +27,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 /**
- * Phase 0 기본 Stateless 보안 설정.
- * Phase 1에서 JWT 인증 필터(Required/Optional 분기)를 체인에 추가한다.
+ * Stateless JWT + Redis Rate Limit 기반 Spring Security 설정.
+ * {@code @WebMvcTest} 슬라이스 테스트에서도 불필요한 JPA/Redis 빈 없이 동작하도록
+ * {@link ObjectProvider}로 필터 의존성을 선택 주입한다.
  */
 @Configuration
 public class SecurityConfig {
@@ -34,7 +43,12 @@ public class SecurityConfig {
     }
 
     @Bean
-    SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+    SecurityFilterChain securityFilterChain(
+            HttpSecurity http,
+            ObjectProvider<JwtTokenProvider> jwtTokenProvider,
+            ObjectProvider<UserRepository> userRepository,
+            ObjectProvider<AuthRateLimiter> authRateLimiter
+    ) throws Exception {
         http
                 .csrf(AbstractHttpConfigurer::disable)
                 .httpBasic(AbstractHttpConfigurer::disable)
@@ -45,6 +59,15 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/health", "/actuator/health", "/actuator/health/**",
                                 "/actuator/info", "/actuator/prometheus").permitAll()
+                        .requestMatchers(HttpMethod.POST,
+                                "/v1/auth/email/signup",
+                                "/v1/auth/email/resend",
+                                "/v1/auth/email/verify",
+                                "/v1/auth/email/login",
+                                "/v1/auth/oauth/google",
+                                "/v1/auth/oauth/kakao",
+                                "/v1/auth/refresh",
+                                "/v1/auth/logout").permitAll()
                         .anyRequest().authenticated()
                 )
                 .exceptionHandling(ex -> ex
@@ -53,6 +76,20 @@ public class SecurityConfig {
                         .accessDeniedHandler((request, response, accessDeniedException) ->
                                 writeError(response, ErrorCode.FORBIDDEN))
                 );
+
+        AuthRateLimiter rateLimiter = authRateLimiter.getIfAvailable();
+        if (rateLimiter != null) {
+            http.addFilterBefore(new AuthRateLimitFilter(rateLimiter, objectMapper),
+                    UsernamePasswordAuthenticationFilter.class);
+        }
+
+        JwtTokenProvider tokenProvider = jwtTokenProvider.getIfAvailable();
+        UserRepository users = userRepository.getIfAvailable();
+        if (tokenProvider != null && users != null) {
+            http.addFilterBefore(new JwtAuthenticationFilter(tokenProvider, users, objectMapper),
+                    UsernamePasswordAuthenticationFilter.class);
+        }
+
         return http.build();
     }
 

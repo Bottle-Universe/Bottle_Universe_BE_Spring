@@ -19,15 +19,22 @@ repositories {
 
 val querydslVersion = "5.1.0"
 val resilience4jVersion = "2.2.0"
+val jjwtVersion = "0.12.6"
+val bouncyCastleVersion = "1.79"
 
 dependencies {
     // Web & Validation
     implementation("org.springframework.boot:spring-boot-starter-web")
     implementation("org.springframework.boot:spring-boot-starter-validation")
     implementation("org.springframework.boot:spring-boot-starter-aop")
+    implementation("org.springframework.boot:spring-boot-starter-mail")
 
-    // Security
+    // Security & Cryptography (Argon2id PHC + Raw UTF-8 HS256 JWT)
     implementation("org.springframework.boot:spring-boot-starter-security")
+    implementation("org.bouncycastle:bcprov-jdk18on:$bouncyCastleVersion")
+    implementation("io.jsonwebtoken:jjwt-api:$jjwtVersion")
+    runtimeOnly("io.jsonwebtoken:jjwt-impl:$jjwtVersion")
+    runtimeOnly("io.jsonwebtoken:jjwt-jackson:$jjwtVersion")
 
     // Persistence: JPA + QueryDSL + Flyway + PostgreSQL
     implementation("org.springframework.boot:spring-boot-starter-data-jpa")

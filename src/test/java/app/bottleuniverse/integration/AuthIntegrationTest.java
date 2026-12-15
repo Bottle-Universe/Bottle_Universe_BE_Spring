@@ -1,0 +1,484 @@
+package app.bottleuniverse.integration;
+
+import app.bottleuniverse.auth.AuthCryptoParityTest;
+import app.bottleuniverse.auth.entity.RefreshSession;
+import app.bottleuniverse.auth.entity.User;
+import app.bottleuniverse.auth.external.OAuthExchangeException;
+import app.bottleuniverse.auth.external.OAuthProviderClient;
+import app.bottleuniverse.auth.external.SocialProfile;
+import app.bottleuniverse.auth.external.VerificationMailer;
+import app.bottleuniverse.auth.repository.EmailVerificationRepository;
+import app.bottleuniverse.auth.repository.RefreshSessionRepository;
+import app.bottleuniverse.auth.repository.SocialAccountRepository;
+import app.bottleuniverse.auth.repository.UserRepository;
+import app.bottleuniverse.auth.security.AuthCrypto;
+import app.bottleuniverse.support.PostgresRedisTestcontainersBase;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+@TestPropertySource(properties = {
+        "app.auth.rate-limit.enabled=true",
+        "app.auth.rate-limit.max-requests=50",
+        "app.auth.rate-limit.window-seconds=60"
+})
+class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
+
+    @Autowired
+    private TestRestTemplate restTemplate;
+
+    @Autowired
+    private UserRepository userRepository;
+
+    @Autowired
+    private SocialAccountRepository socialAccountRepository;
+
+    @Autowired
+    private EmailVerificationRepository emailVerificationRepository;
+
+    @Autowired
+    private RefreshSessionRepository refreshSessionRepository;
+
+    @Autowired
+    private AuthCrypto authCrypto;
+
+    @Autowired
+    private JdbcClient jdbcClient;
+
+    @Autowired
+    private StringRedisTemplate redisTemplate;
+
+    @MockitoBean
+    private OAuthProviderClient oauthProviderClient;
+
+    @MockitoBean
+    private VerificationMailer verificationMailer;
+
+    private final AtomicReference<String> lastVerificationToken = new AtomicReference<>();
+
+    @BeforeEach
+    void setUp() {
+        refreshSessionRepository.deleteAll();
+        emailVerificationRepository.deleteAll();
+        socialAccountRepository.deleteAll();
+        userRepository.deleteAll();
+
+        Set<String> keys = redisTemplate.keys("rl:auth:*");
+        if (keys != null && !keys.isEmpty()) {
+            redisTemplate.delete(keys);
+        }
+
+        reset(oauthProviderClient, verificationMailer);
+        lastVerificationToken.set(null);
+        doAnswer(invocation -> {
+            lastVerificationToken.set(invocation.getArgument(1));
+            return null;
+        }).when(verificationMailer).sendVerificationEmail(anyString(), anyString());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void emailSignupResendVerifyLoginAndMeEndToEndFlow() {
+        // 1. Signup -> 202
+        ResponseEntity<Map> signup = postJson("/v1/auth/email/signup", Map.of(
+                "email", "Whisky@Example.com",
+                "password", "StrongPassword2026!",
+                "nickname", "PeatLover",
+                "display_name", "Peat Explorer"
+        ));
+        assertThat(signup.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+        assertThat(signup.getBody()).containsEntry("message", "verification_email_sent");
+        String firstToken = lastVerificationToken.get();
+        assertThat(firstToken).isNotBlank();
+
+        // Duplicate email -> 409
+        ResponseEntity<Map> dupEmail = postJson("/v1/auth/email/signup", Map.of(
+                "email", "whisky@example.com",
+                "password", "StrongPassword2026!",
+                "nickname", "OtherNick"
+        ));
+        assertThat(dupEmail.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(errorCode(dupEmail)).isEqualTo("email_already_registered");
+
+        // Duplicate nickname (case-insensitive NFKC) -> 409
+        ResponseEntity<Map> dupNick = postJson("/v1/auth/email/signup", Map.of(
+                "email", "another@example.com",
+                "password", "StrongPassword2026!",
+                "nickname", "peAtlover"
+        ));
+        assertThat(dupNick.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(errorCode(dupNick)).isEqualTo("nickname_already_taken");
+
+        // 2. Unverified login -> 403 email_not_verified
+        ResponseEntity<Map> unverifiedLogin = postJson("/v1/auth/email/login", Map.of(
+                "email", "whisky@example.com",
+                "password", "StrongPassword2026!"
+        ));
+        assertThat(unverifiedLogin.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(errorCode(unverifiedLogin)).isEqualTo("email_not_verified");
+
+        // 3. Resend invalidates previous token and issues a new token
+        ResponseEntity<Map> resend = postJson("/v1/auth/email/resend", Map.of("email", "whisky@example.com"));
+        assertThat(resend.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+        assertThat(resend.getBody()).containsEntry("message", "verification_email_sent_if_eligible");
+        String secondToken = lastVerificationToken.get();
+        assertThat(secondToken).isNotBlank().isNotEqualTo(firstToken);
+
+        // Old token rejected -> 400
+        ResponseEntity<Map> oldVerify = postJson("/v1/auth/email/verify", Map.of("token", firstToken));
+        assertThat(oldVerify.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(errorCode(oldVerify)).isEqualTo("invalid_or_expired_verification_token");
+
+        // 4. Verify with latest token -> 200 TokenOut
+        ResponseEntity<Map> verified = postJson("/v1/auth/email/verify", Map.of("token", secondToken));
+        assertThat(verified.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(verified.getBody().get("token_type")).isEqualTo("bearer");
+        assertThat(((Number) verified.getBody().get("expires_in")).intValue()).isEqualTo(900);
+        Map<String, Object> userMap = (Map<String, Object>) verified.getBody().get("user");
+        assertThat(userMap.get("is_email_verified")).isEqualTo(true);
+        assertThat(userMap.get("nickname")).isEqualTo("PeatLover");
+
+        // 5. Verified login + /v1/auth/me
+        ResponseEntity<Map> login = postJson("/v1/auth/email/login", Map.of(
+                "email", "whisky@example.com",
+                "password", "StrongPassword2026!"
+        ));
+        assertThat(login.getStatusCode()).isEqualTo(HttpStatus.OK);
+        String accessToken = (String) login.getBody().get("access_token");
+
+        ResponseEntity<Map> me = getWithBearer("/v1/auth/me", accessToken);
+        assertThat(me.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(me.getBody()).containsEntry("nickname", "PeatLover");
+        assertThat(me.getBody()).containsEntry("is_email_verified", true);
+
+        // Missing token -> 401 missing_access_token; invalid token -> 401 invalid_access_token
+        assertThat(errorCode(restTemplate.getForEntity("/v1/auth/me", Map.class))).isEqualTo("missing_access_token");
+        assertThat(errorCode(getWithBearer("/v1/auth/me", "tampered.jwt.token"))).isEqualTo("invalid_access_token");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void legacyPythonPwdlibUserAndPyJwtTokenWorkWithoutReLoginOrRehash() {
+        jdbcClient.sql("""
+                INSERT INTO users (id, email, password_hash, display_name, nickname, nickname_key,
+                                   is_email_verified, is_active, created_at, updated_at)
+                VALUES ('legacy-user-001', 'legacy@bottleuniverse.app', :hash, 'Legacy User',
+                        'LegacyNick', 'legacynick', true, true, NOW(), NOW())
+                """)
+                .param("hash", AuthCryptoParityTest.PYTHON_PWDLIB_ARGON2_HASH)
+                .update();
+
+        // Login with password hashed by Python pwdlib
+        ResponseEntity<Map> login = postJson("/v1/auth/email/login", Map.of(
+                "email", "legacy@bottleuniverse.app",
+                "password", "WhiskyLover2026!"
+        ));
+        assertThat(login.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        // Access /v1/auth/me using real PyJWT-signed token
+        ResponseEntity<Map> me = getWithBearer("/v1/auth/me", AuthCryptoParityTest.PYTHON_PYJWT_ACCESS_TOKEN);
+        assertThat(me.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(me.getBody()).containsEntry("id", "legacy-user-001");
+        assertThat(me.getBody()).containsEntry("nickname", "LegacyNick");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void oauthGoogleAndKakaoFlowsAccountLinkingAndRedirectGuard() {
+        // 1. Disallowed redirect URI rejected BEFORE calling provider
+        ResponseEntity<Map> badRedirect = postJson("/v1/auth/oauth/google", Map.of(
+                "code", "auth-code-123",
+                "redirect_uri", "https://evil.example.com/callback"
+        ));
+        assertThat(badRedirect.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(errorCode(badRedirect)).isEqualTo("invalid_redirect_uri");
+        verifyNoInteractions(oauthProviderClient);
+
+        // 2. New Google user without nickname -> 422 nickname_required
+        when(oauthProviderClient.exchangeGoogle(eq("g-code-1"), eq("http://localhost:8081/oauth/google/callback"), eq("pkce-v1")))
+                .thenReturn(new SocialProfile("google", "g-sub-1", "social@example.com", true, "Google User"));
+
+        ResponseEntity<Map> missingNick = postJson("/v1/auth/oauth/google", Map.of(
+                "code", "g-code-1",
+                "redirect_uri", "http://localhost:8081/oauth/google/callback",
+                "code_verifier", "pkce-v1"
+        ));
+        assertThat(missingNick.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+        assertThat(errorCode(missingNick)).isEqualTo("nickname_required");
+
+        // 3. New Google user with nickname -> 200
+        ResponseEntity<Map> googleSignup = postJson("/v1/auth/oauth/google", Map.of(
+                "code", "g-code-1",
+                "redirect_uri", "http://localhost:8081/oauth/google/callback",
+                "code_verifier", "pkce-v1",
+                "nickname", "BottleStar"
+        ));
+        assertThat(googleSignup.getStatusCode()).isEqualTo(HttpStatus.OK);
+        String googleUserId = (String) ((Map<String, Object>) googleSignup.getBody().get("user")).get("id");
+
+        // 4. Existing Google user sending different nickname preserves original nickname
+        ResponseEntity<Map> googleRelogin = postJson("/v1/auth/oauth/google", Map.of(
+                "code", "g-code-1",
+                "redirect_uri", "http://localhost:8081/oauth/google/callback",
+                "code_verifier", "pkce-v1",
+                "nickname", "IgnoredNick"
+        ));
+        assertThat(googleRelogin.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(((Map<String, Object>) googleRelogin.getBody().get("user")).get("nickname")).isEqualTo("BottleStar");
+
+        // 5. Kakao with same verified email auto-links to existing Google account (no nickname needed)
+        when(oauthProviderClient.exchangeKakao(eq("k-code-link"), eq("http://localhost:8081/oauth/kakao/callback"), isNull()))
+                .thenReturn(new SocialProfile("kakao", "k-sub-1", "social@example.com", true, "Kakao Name"));
+
+        ResponseEntity<Map> kakaoLinked = postJson("/v1/auth/oauth/kakao", Map.of(
+                "code", "k-code-link",
+                "redirect_uri", "http://localhost:8081/oauth/kakao/callback"
+        ));
+        assertThat(kakaoLinked.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(((Map<String, Object>) kakaoLinked.getBody().get("user")).get("id")).isEqualTo(googleUserId);
+
+        // 6. Kakao without email is allowed to sign up with nickname
+        when(oauthProviderClient.exchangeKakao(eq("k-code-noemail"), eq("http://localhost:8081/oauth/kakao/callback"), isNull()))
+                .thenReturn(new SocialProfile("kakao", "k-sub-noemail", null, false, "NoEmailUser"));
+
+        ResponseEntity<Map> kakaoNoEmail = postJson("/v1/auth/oauth/kakao", Map.of(
+                "code", "k-code-noemail",
+                "redirect_uri", "http://localhost:8081/oauth/kakao/callback",
+                "nickname", "KakaoGuest"
+        ));
+        assertThat(kakaoNoEmail.getStatusCode()).isEqualTo(HttpStatus.OK);
+        Map<String, Object> guestUser = (Map<String, Object>) kakaoNoEmail.getBody().get("user");
+        assertThat(guestUser.get("email")).isNull();
+        assertThat(guestUser.get("is_email_verified")).isEqualTo(false);
+
+        // 7. Provider exchange failure -> 401 oauth_exchange_failed
+        when(oauthProviderClient.exchangeGoogle(eq("bad-code"), eq("http://localhost:8081/oauth/google/callback"), isNull()))
+                .thenThrow(new OAuthExchangeException("failed", "token_exchange", "invalid_grant", 400));
+
+        ResponseEntity<Map> failedOAuth = postJson("/v1/auth/oauth/google", Map.of(
+                "code", "bad-code",
+                "redirect_uri", "http://localhost:8081/oauth/google/callback"
+        ));
+        assertThat(failedOAuth.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(errorCode(failedOAuth)).isEqualTo("oauth_exchange_failed");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void refreshTokenRotationReuseDetectionRevokesEntireFamilyAndEnforcesAbsoluteExpiry() {
+        Map<String, Object> initial = createVerifiedUserAndLogin("family@example.com", "FamilyUser");
+        String r1 = (String) initial.get("refresh_token");
+
+        // Rotate R1 -> R2
+        ResponseEntity<Map> rot1 = postJson("/v1/auth/refresh", Map.of("refresh_token", r1));
+        assertThat(rot1.getStatusCode()).isEqualTo(HttpStatus.OK);
+        String r2 = (String) rot1.getBody().get("refresh_token");
+        assertThat(r2).isNotEqualTo(r1);
+
+        RefreshSession s1 = refreshSessionRepository.findByTokenHash(authCrypto.tokenDigest(r1)).orElseThrow();
+        RefreshSession s2 = refreshSessionRepository.findByTokenHash(authCrypto.tokenDigest(r2)).orElseThrow();
+        assertThat(s2.getFamilyId()).isEqualTo(s1.getFamilyId());
+        assertThat(s1.getReplacedById()).isEqualTo(s2.getId());
+        assertThat(s1.getRevokedAt()).isNotNull();
+
+        // Attacker replays stolen R1 -> 401 AND entire family (including active R2) is revoked via REQUIRES_NEW
+        ResponseEntity<Map> replay = postJson("/v1/auth/refresh", Map.of("refresh_token", r1));
+        assertThat(replay.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(errorCode(replay)).isEqualTo("invalid_refresh_token");
+
+        RefreshSession s2AfterReplay = refreshSessionRepository.findById(s2.getId()).orElseThrow();
+        assertThat(s2AfterReplay.getRevokedAt()).isNotNull();
+
+        // Legitimate user trying R2 is now also blocked (theft contained)
+        ResponseEntity<Map> victimAttempt = postJson("/v1/auth/refresh", Map.of("refresh_token", r2));
+        assertThat(victimAttempt.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(errorCode(victimAttempt)).isEqualTo("invalid_refresh_token");
+
+        // Absolute 90-day expiry blocks refresh even if sliding expires_at is still in future
+        Map<String, Object> secondLogin = loginVerifiedUser("family@example.com");
+        String rAbs = (String) secondLogin.get("refresh_token");
+        jdbcClient.sql("UPDATE refresh_sessions SET absolute_expires_at = :past WHERE token_hash = :hash")
+                .param("past", OffsetDateTime.now(ZoneOffset.UTC).minusMinutes(1))
+                .param("hash", authCrypto.tokenDigest(rAbs))
+                .update();
+
+        ResponseEntity<Map> absExpired = postJson("/v1/auth/refresh", Map.of("refresh_token", rAbs));
+        assertThat(absExpired.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(errorCode(absExpired)).isEqualTo("invalid_refresh_token");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void concurrentRefreshRequestsAllowExactlyOneWinnerViaPessimisticLock() throws Exception {
+        Map<String, Object> initial = createVerifiedUserAndLogin("race@example.com", "RaceUser");
+        String sharedRefreshToken = (String) initial.get("refresh_token");
+
+        int threads = 5;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<HttpStatus>> futures = new ArrayList<>();
+
+        for (int i = 0; i < threads; i++) {
+            Callable<HttpStatus> task = () -> {
+                ready.countDown();
+                start.await();
+                ResponseEntity<Map> resp = postJson("/v1/auth/refresh", Map.of("refresh_token", sharedRefreshToken));
+                return HttpStatus.valueOf(resp.getStatusCode().value());
+            };
+            futures.add(pool.submit(task));
+        }
+        ready.await();
+        start.countDown();
+
+        int okCount = 0;
+        int unauthorizedCount = 0;
+        for (Future<HttpStatus> f : futures) {
+            HttpStatus status = f.get();
+            if (status == HttpStatus.OK) {
+                okCount++;
+            } else if (status == HttpStatus.UNAUTHORIZED) {
+                unauthorizedCount++;
+            }
+        }
+        pool.shutdownNow();
+
+        assertThat(okCount).isEqualTo(1);
+        assertThat(unauthorizedCount).isEqualTo(threads - 1);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void inactiveUserBlockedEverywhereAndLogoutIsIdempotent() {
+        Map<String, Object> tokens = createVerifiedUserAndLogin("inactive@example.com", "InactiveUser");
+        String access = (String) tokens.get("access_token");
+        String refresh = (String) tokens.get("refresh_token");
+        String userId = (String) ((Map<String, Object>) tokens.get("user")).get("id");
+
+        // Deactivate user
+        User user = userRepository.findById(userId).orElseThrow();
+        user.setActive(false);
+        userRepository.saveAndFlush(user);
+
+        assertThat(getWithBearer("/v1/auth/me", access).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(errorCode(getWithBearer("/v1/auth/me", access))).isEqualTo("user_unavailable");
+
+        ResponseEntity<Map> refreshResp = postJson("/v1/auth/refresh", Map.of("refresh_token", refresh));
+        assertThat(refreshResp.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(errorCode(refreshResp)).isEqualTo("user_unavailable");
+
+        ResponseEntity<Map> loginResp = postJson("/v1/auth/email/login", Map.of(
+                "email", "inactive@example.com",
+                "password", "StrongPassword2026!"
+        ));
+        assertThat(loginResp.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(errorCode(loginResp)).isEqualTo("user_unavailable");
+
+        // Logout is idempotent
+        ResponseEntity<Map> logout1 = postJson("/v1/auth/logout", Map.of("refresh_token", refresh));
+        ResponseEntity<Map> logout2 = postJson("/v1/auth/logout", Map.of("refresh_token", refresh));
+        assertThat(logout1.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(logout2.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(logout1.getBody()).containsEntry("message", "logged_out");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void redisRateLimiterBlocksExcessiveRequestsWith429AndRetryAfter() {
+        String ip = "203.0.113.77";
+        // Pre-fill counter to max-requests (50) in Redis for /v1/auth/email/resend
+        String key = "rl:auth:_v1_auth_email_resend:" + ip;
+        redisTemplate.opsForValue().set(key, "50");
+        redisTemplate.expire(key, java.time.Duration.ofSeconds(60));
+
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.set("X-Forwarded-For", ip);
+        ResponseEntity<Map> blocked = restTemplate.postForEntity(
+                "/v1/auth/email/resend",
+                new HttpEntity<>(Map.of("email", "nobody@example.com"), headers),
+                Map.class
+        );
+        assertThat(blocked.getStatusCode()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
+        assertThat(blocked.getHeaders().getFirst(HttpHeaders.RETRY_AFTER)).isNotBlank();
+        assertThat(errorCode(blocked)).isEqualTo("rate_limit_exceeded");
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> createVerifiedUserAndLogin(String email, String nickname) {
+        postJson("/v1/auth/email/signup", Map.of(
+                "email", email,
+                "password", "StrongPassword2026!",
+                "nickname", nickname
+        ));
+        ResponseEntity<Map> verified = postJson("/v1/auth/email/verify", Map.of("token", lastVerificationToken.get()));
+        assertThat(verified.getStatusCode()).isEqualTo(HttpStatus.OK);
+        return verified.getBody();
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> loginVerifiedUser(String email) {
+        ResponseEntity<Map> login = postJson("/v1/auth/email/login", Map.of(
+                "email", email,
+                "password", "StrongPassword2026!"
+        ));
+        assertThat(login.getStatusCode()).isEqualTo(HttpStatus.OK);
+        return login.getBody();
+    }
+
+    @SuppressWarnings("rawtypes")
+    private ResponseEntity<Map> postJson(String path, Map<String, Object> payload) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        return restTemplate.postForEntity(path, new HttpEntity<>(payload, headers), Map.class);
+    }
+
+    @SuppressWarnings("rawtypes")
+    private ResponseEntity<Map> getWithBearer(String path, String token) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setBearerAuth(token);
+        return restTemplate.exchange(path, HttpMethod.GET, new HttpEntity<>(headers), Map.class);
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private String errorCode(ResponseEntity<Map> response) {
+        Map<String, Object> body = response.getBody();
+        assertThat(body).isNotNull();
+        Map<String, Object> error = (Map<String, Object>) body.get("error");
+        assertThat(error).isNotNull();
+        return (String) error.get("code");
+    }
+}

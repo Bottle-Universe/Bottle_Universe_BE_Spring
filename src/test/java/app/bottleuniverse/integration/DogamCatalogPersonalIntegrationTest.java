@@ -3,6 +3,8 @@ package app.bottleuniverse.integration;
 import app.bottleuniverse.auth.entity.User;
 import app.bottleuniverse.auth.repository.UserRepository;
 import app.bottleuniverse.auth.security.JwtTokenProvider;
+import app.bottleuniverse.common.cursor.CursorCodec;
+import app.bottleuniverse.dogam.CountryRegistry;
 import app.bottleuniverse.support.PostgresRedisTestcontainersBase;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -18,12 +20,18 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
+import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -43,6 +51,9 @@ class DogamCatalogPersonalIntegrationTest extends PostgresRedisTestcontainersBas
 
     @Autowired
     private CacheManager cacheManager;
+
+    @Autowired
+    private CursorCodec cursorCodec;
 
     private String userAId;
     private String tokenA;
@@ -466,6 +477,158 @@ class DogamCatalogPersonalIntegrationTest extends PostgresRedisTestcontainersBas
         ResponseEntity<Map> dupDelete = restTemplate.exchange(
                 "/v1/users/me/scans/" + scan1, HttpMethod.DELETE, authEntity(tokenA, null), Map.class);
         assertThat(dupDelete.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void reviewFixesParityTestsImageAuthSkipSqlCountryParityConcurrencyBatchValidationAndCursors() throws Exception {
+        // 1. Image proxy ignores invalid/expired Authorization header (does NOT return 401)
+        ResponseEntity<Map> imageWithBadJwt = restTemplate.exchange(
+                "/v1/products/uk_1/image",
+                HttpMethod.GET,
+                authEntity("expired.or.invalid.jwt", null),
+                Map.class
+        );
+        assertThat(imageWithBadJwt.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(errorCode(imageWithBadJwt)).isEqualTo("image_not_available");
+
+        // 2. SQL dogam_country_iso_for() vs Java CountryRegistry.isoFor() exact parity across all 89 countries + whitespace + aliases
+        List<String> samples = new ArrayList<>();
+        for (CountryRegistry.Country c : CountryRegistry.all()) {
+            samples.add(c.nameKo());
+            samples.add(c.code());
+            samples.add(c.code().toLowerCase());
+            samples.add(" \t" + c.nameKo() + "\u00a0 ");
+        }
+        samples.addAll(List.of("스코틀랜드", "잉글랜드", "웨일스", "북아일랜드", " \t스코틀랜드\n", "알수없는나라", ""));
+        for (String sample : samples) {
+            String sqlIso = jdbcClient.sql("SELECT dogam_country_iso_for(:raw)")
+                    .param("raw", sample)
+                    .query(String.class)
+                    .optional()
+                    .orElse(null);
+            assertThat(sqlIso)
+                    .as("Parity mismatch for raw country [%s]", sample)
+                    .isEqualTo(CountryRegistry.isoFor(sample));
+        }
+
+        // 3. Inactive product visible to owner who ONLY has a review (no user_products row), hidden from stranger
+        OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
+        jdbcClient.sql("""
+                INSERT INTO product_reviews (id, user_id, product_id, review_type, body, analysis_status, created_at, updated_at)
+                VALUES (:id, :uid, 'uk_inactive', 'short', NULL, 'not_required', :now, :now)
+                """)
+                .param("id", UUID.randomUUID())
+                .param("uid", userAId)
+                .param("now", now)
+                .update();
+        ResponseEntity<Map> reviewOwnerDetail = restTemplate.exchange(
+                "/v1/products/uk_inactive", HttpMethod.GET, authEntity(tokenA, null), Map.class);
+        assertThat(reviewOwnerDetail.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(reviewOwnerDetail.getBody().get("image_proxy_url")).isNull();
+        assertThat(((Map<String, Object>) reviewOwnerDetail.getBody().get("me")).get("has_review")).isEqualTo(true);
+
+        ResponseEntity<Map> strangerDetail = restTemplate.exchange(
+                "/v1/products/uk_inactive", HttpMethod.GET, authEntity(tokenB, null), Map.class);
+        assertThat(strangerDetail.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+
+        // 4. tasted_at Pydantic AwareDatetime formats (space separator & +0900) and blank string 422
+        ResponseEntity<Map> spaceFormat = restTemplate.exchange(
+                "/v1/users/me/products/uk_1/tasted",
+                HttpMethod.PUT,
+                authEntity(tokenA, Map.of("tasted_at", "2026-01-10 19:30:00+0900")),
+                Map.class
+        );
+        assertThat(spaceFormat.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        ResponseEntity<Map> blankTastedAt = restTemplate.exchange(
+                "/v1/users/me/products/uk_1/tasted",
+                HttpMethod.PUT,
+                authEntity(tokenA, Map.of("tasted_at", "")),
+                Map.class
+        );
+        assertThat(blankTastedAt.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+
+        // 5. tasted:batch validation order: naive tz + missing product returns 422 before 404
+        ResponseEntity<Map> naiveAndMissing = restTemplate.exchange(
+                "/v1/users/me/products/tasted:batch",
+                HttpMethod.POST,
+                authEntity(tokenA, Map.of("items", List.of(
+                        Map.of("product_id", "missing_id", "tasted_at", "2026-01-10T12:00:00")
+                ))),
+                Map.class
+        );
+        assertThat(naiveAndMissing.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+
+        // Empty batch & >100 batch -> 422
+        ResponseEntity<Map> emptyBatch = restTemplate.exchange(
+                "/v1/users/me/products/tasted:batch",
+                HttpMethod.POST,
+                authEntity(tokenA, Map.of("items", List.of())),
+                Map.class
+        );
+        assertThat(emptyBatch.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+
+        List<Map<String, Object>> overLimit = new ArrayList<>();
+        for (int i = 0; i < 101; i++) {
+            overLimit.add(Map.of("product_id", "p_" + i));
+        }
+        ResponseEntity<Map> tooLargeBatch = restTemplate.exchange(
+                "/v1/users/me/products/tasted:batch",
+                HttpMethod.POST,
+                authEntity(tokenA, Map.of("items", overLimit)),
+                Map.class
+        );
+        assertThat(tooLargeBatch.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+
+        // 6. Concurrent clearFavorite + setTasted must never leave a corrupt (false, null) row
+        restTemplate.exchange("/v1/users/me/products/jp_1/favorite", HttpMethod.PUT, authEntity(tokenA, null), Map.class);
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<ResponseEntity<Map>> f1 = pool.submit(() -> {
+                start.await();
+                return restTemplate.exchange("/v1/users/me/products/jp_1/favorite", HttpMethod.DELETE, authEntity(tokenA, null), Map.class);
+            });
+            Future<ResponseEntity<Map>> f2 = pool.submit(() -> {
+                start.await();
+                return restTemplate.exchange("/v1/users/me/products/jp_1/tasted", HttpMethod.PUT, authEntity(tokenA, null), Map.class);
+            });
+            start.countDown();
+            assertThat(f1.get().getStatusCode()).isEqualTo(HttpStatus.OK);
+            assertThat(f2.get().getStatusCode()).isEqualTo(HttpStatus.OK);
+        } finally {
+            pool.shutdownNow();
+        }
+        Long corruptRows = jdbcClient.sql("""
+                SELECT COUNT(*) FROM user_products
+                WHERE user_id = :u AND product_id = 'jp_1' AND is_favorite = false AND tasted_at IS NULL
+                """).param("u", userAId).query(Long.class).single();
+        assertThat(corruptRows).isZero();
+
+        // 7. Malformed cursors return 400 invalid_cursor across collection & scans, and FastAPI cursor cross-decodes
+        ResponseEntity<Map> badColCursor = restTemplate.exchange(
+                "/v1/users/me/products?cursor=bm90LWEtdGltZXN0YW1wfHVrXzE",
+                HttpMethod.GET, authEntity(tokenA, null), Map.class);
+        assertThat(badColCursor.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(errorCode(badColCursor)).isEqualTo("invalid_cursor");
+
+        ResponseEntity<Map> badScanCursor = restTemplate.exchange(
+                "/v1/users/me/scans?cursor=MjAyNi0wMS0xMFQxMDowMDowMFp8bm90LWEtdXVpZA",
+                HttpMethod.GET, authEntity(tokenA, null), Map.class);
+        assertThat(badScanCursor.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(errorCode(badScanCursor)).isEqualTo("invalid_cursor");
+
+        // FastAPI-encoded cursor (Python datetime.isoformat() with +00:00) decodes cleanly in Spring
+        String fastapiRaw = "2026-01-15T10:30:00+00:00|uk_1";
+        String fastapiCursor = Base64.getUrlEncoder().withoutPadding().encodeToString(fastapiRaw.getBytes(StandardCharsets.UTF_8));
+        CursorCodec.TimestampKeyCursor decoded = cursorCodec.decodeTimestampKey(fastapiCursor);
+        assertThat(decoded.key()).isEqualTo("uk_1");
+        assertThat(decoded.timestamp()).isEqualTo(OffsetDateTime.parse("2026-01-15T10:30:00Z"));
+        // Round-trip encoded cursor always includes seconds for Python fromisoformat compatibility
+        String springEncoded = cursorCodec.encodeTimestampKey(OffsetDateTime.parse("2026-01-15T10:30:00Z"), "uk_1");
+        String springDecodedRaw = new String(Base64.getUrlDecoder().decode(springEncoded), StandardCharsets.UTF_8);
+        assertThat(springDecodedRaw).startsWith("2026-01-15T10:30:00Z|");
     }
 
     private void insertScan(

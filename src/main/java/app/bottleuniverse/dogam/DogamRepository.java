@@ -41,7 +41,7 @@ public class DogamRepository {
 
     @Cacheable(cacheNames = "dogamSummary", key = "'all'")
     public List<CountryCategoryCount> findCatalogCountryCounts() {
-        return jdbcClient.sql("""
+        return List.copyOf(jdbcClient.sql("""
                 SELECT country_iso, category, COUNT(*) AS cnt
                 FROM products
                 WHERE is_active = true AND country_iso IS NOT NULL
@@ -52,7 +52,7 @@ public class DogamRepository {
                         rs.getString("category"),
                         rs.getLong("cnt")
                 ))
-                .list();
+                .list());
     }
 
     public List<CountryCategoryCount> findUserTastedCounts(String userId) {

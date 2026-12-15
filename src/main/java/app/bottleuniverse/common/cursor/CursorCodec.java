@@ -12,6 +12,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
+import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.Base64;
 import java.util.UUID;
@@ -69,7 +70,7 @@ public class CursorCodec {
     }
 
     public String encodeTimestampUuid(OffsetDateTime timestamp, UUID id) {
-        String raw = timestamp.toString() + "|" + id;
+        String raw = DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(timestamp) + "|" + id;
         return URL_ENCODER.encodeToString(raw.getBytes(StandardCharsets.UTF_8));
     }
 
@@ -94,7 +95,7 @@ public class CursorCodec {
         if (key == null || key.isEmpty()) {
             throw new IllegalArgumentException("Cursor key must not be empty");
         }
-        String raw = timestamp.toString() + "|" + key;
+        String raw = DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(timestamp) + "|" + key;
         return URL_ENCODER.encodeToString(raw.getBytes(StandardCharsets.UTF_8));
     }
 

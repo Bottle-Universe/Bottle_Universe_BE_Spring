@@ -35,6 +35,10 @@ class Phase0FoundationIntegrationTest extends PostgresRedisTestcontainersBase {
 
     @BeforeEach
     void cleanProducts() {
+        jdbcClient.sql("DELETE FROM flavor_observations").update();
+        jdbcClient.sql("DELETE FROM product_reviews").update();
+        jdbcClient.sql("DELETE FROM scan_histories").update();
+        jdbcClient.sql("DELETE FROM user_products").update();
         jdbcClient.sql("DELETE FROM products").update();
     }
 

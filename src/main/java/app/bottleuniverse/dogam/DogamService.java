@@ -8,6 +8,7 @@ import app.bottleuniverse.common.error.ErrorCode;
 import app.bottleuniverse.common.error.ErrorResponse;
 import org.springframework.stereotype.Service;
 
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -177,9 +178,9 @@ public class DogamService {
                     country.nameKo(),
                     country.nameEn(),
                     total,
-                    Map.copyOf(categories),
+                    Collections.unmodifiableMap(new LinkedHashMap<>(categories)),
                     authenticated ? tasted : null,
-                    authenticated ? Map.copyOf(tastedCategories) : null
+                    authenticated ? Collections.unmodifiableMap(new LinkedHashMap<>(tastedCategories)) : null
             );
         }
     }

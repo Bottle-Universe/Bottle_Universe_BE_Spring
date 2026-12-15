@@ -11,11 +11,15 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoField;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -29,6 +33,23 @@ public class CollectionService {
 
     private static final Duration FUTURE_SKEW = Duration.ofMinutes(5);
     private static final Set<String> VALID_FILTERS = Set.of("all", "favorite", "tasted");
+
+    /** Pydantic AwareDatetime 호환: 'T' 또는 공백 구분자, '+HH:MM'/'Z'/'±HHMM' 오프셋 허용 */
+    private static final DateTimeFormatter AWARE_DATETIME_FORMATTER = new DateTimeFormatterBuilder()
+            .append(DateTimeFormatter.ISO_LOCAL_DATE)
+            .optionalStart().appendLiteral('T').optionalEnd()
+            .optionalStart().appendLiteral(' ').optionalEnd()
+            .append(DateTimeFormatter.ISO_LOCAL_TIME)
+            .optionalStart().appendOffset("+HH:MM", "Z").optionalEnd()
+            .optionalStart().appendOffset("+HHMM", "Z").optionalEnd()
+            .toFormatter();
+
+    private static final DateTimeFormatter NAIVE_DATETIME_FORMATTER = new DateTimeFormatterBuilder()
+            .append(DateTimeFormatter.ISO_LOCAL_DATE)
+            .optionalStart().appendLiteral('T').optionalEnd()
+            .optionalStart().appendLiteral(' ').optionalEnd()
+            .append(DateTimeFormatter.ISO_LOCAL_TIME)
+            .toFormatter();
 
     private final JdbcClient jdbcClient;
     private final CursorCodec cursorCodec;
@@ -286,17 +307,23 @@ public class CollectionService {
         List<PersonalDtos.TastedBatchItemRequest> items = request.items();
         Set<String> seen = new HashSet<>();
         List<String> orderedIds = new ArrayList<>(items.size());
+        OffsetDateTime now = nowUtc();
+        List<OffsetDateTime> parsedTimes = new ArrayList<>(items.size());
+
+        // 1. Validate duplicates & tasted_at format/timezone/future BEFORE DB lookup (matches FastAPI 422-before-404)
         for (int i = 0; i < items.size(); i++) {
-            String id = items.get(i).productId();
+            PersonalDtos.TastedBatchItemRequest item = items.get(i);
+            String id = item.productId();
             if (!seen.add(id)) {
                 throw new ApiException(ErrorCode.VALIDATION_ERROR, List.of(
                         new ErrorResponse.ErrorField(List.of("body", "items", i, "product_id"), "duplicate_product_id")
                 ));
             }
             orderedIds.add(id);
+            parsedTimes.add(parseAndValidateTastedAt(item.tastedAt(), now));
         }
 
-        // Verify ALL products exist and are active before mutating anything (atomic all-or-nothing)
+        // 2. Verify ALL products exist and are active before mutating anything (atomic all-or-nothing)
         List<String> activeIds = jdbcClient.sql("""
                 SELECT id FROM products WHERE id IN (:ids) AND is_active = true
                 """)
@@ -307,27 +334,23 @@ public class CollectionService {
             throw new ApiException(ErrorCode.PRODUCT_NOT_FOUND);
         }
 
-        OffsetDateTime now = nowUtc();
-        List<OffsetDateTime> parsedTimes = new ArrayList<>(items.size());
-        for (PersonalDtos.TastedBatchItemRequest item : items) {
-            parsedTimes.add(parseAndValidateTastedAt(item.tastedAt(), now));
-        }
-
-        for (int i = 0; i < items.size(); i++) {
-            String productId = orderedIds.get(i);
-            OffsetDateTime tastedAt = parsedTimes.get(i);
-            jdbcClient.sql("""
-                    INSERT INTO user_products (user_id, product_id, is_favorite, tasted_at, created_at, updated_at)
-                    VALUES (:userId, :productId, false, :tastedAt, :now, :now)
-                    ON CONFLICT (user_id, product_id) DO UPDATE
-                    SET tasted_at = EXCLUDED.tasted_at, updated_at = :now
-                    """)
-                    .param("userId", userId)
-                    .param("productId", productId)
-                    .param("tastedAt", tastedAt)
-                    .param("now", now)
-                    .update();
-        }
+        // 3. Single bulk UPSERT via PostgreSQL unnest (1 round-trip, preserves is_favorite)
+        String[] idArray = orderedIds.toArray(String[]::new);
+        Timestamp[] tsArray = parsedTimes.stream()
+                .map(odt -> Timestamp.from(odt.toInstant()))
+                .toArray(Timestamp[]::new);
+        jdbcClient.sql("""
+                INSERT INTO user_products (user_id, product_id, is_favorite, tasted_at, created_at, updated_at)
+                SELECT :userId, u.product_id, false, u.tasted_at, :now, :now
+                FROM unnest(:productIds::text[], :tastedAts::timestamptz[]) AS u(product_id, tasted_at)
+                ON CONFLICT (user_id, product_id) DO UPDATE
+                SET tasted_at = EXCLUDED.tasted_at, updated_at = :now
+                """)
+                .param("userId", userId)
+                .param("productIds", idArray)
+                .param("tastedAts", tsArray)
+                .param("now", now)
+                .update();
 
         List<PersonalDtos.CollectionStateOut> fetched = jdbcClient.sql("""
                 SELECT product_id, is_favorite, tasted_at, updated_at
@@ -370,15 +393,27 @@ public class CollectionService {
     }
 
     private OffsetDateTime parseAndValidateTastedAt(String raw, OffsetDateTime now) {
-        if (raw == null || raw.isBlank()) {
+        if (raw == null) {
             return now;
+        }
+        String trimmed = raw.strip();
+        if (trimmed.isEmpty()) {
+            throw new ApiException(ErrorCode.VALIDATION_ERROR, List.of(
+                    new ErrorResponse.ErrorField(List.of("body", "tasted_at"), "datetime_parsing")
+            ));
         }
         OffsetDateTime parsed;
         try {
-            parsed = OffsetDateTime.parse(raw.strip());
+            var temporal = AWARE_DATETIME_FORMATTER.parse(trimmed);
+            if (!temporal.isSupported(ChronoField.OFFSET_SECONDS)) {
+                throw new ApiException(ErrorCode.TASTED_AT_TIMEZONE_REQUIRED);
+            }
+            parsed = OffsetDateTime.from(temporal);
+        } catch (ApiException ex) {
+            throw ex;
         } catch (DateTimeParseException ex) {
             try {
-                LocalDateTime.parse(raw.strip());
+                LocalDateTime.parse(trimmed, NAIVE_DATETIME_FORMATTER);
                 throw new ApiException(ErrorCode.TASTED_AT_TIMEZONE_REQUIRED);
             } catch (DateTimeParseException ignored) {
                 throw new ApiException(ErrorCode.VALIDATION_ERROR, List.of(

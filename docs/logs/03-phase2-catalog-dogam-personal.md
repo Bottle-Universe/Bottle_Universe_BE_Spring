@@ -18,7 +18,7 @@
   - `ix_products_dogam_region_trgm USING gin (region gin_trgm_ops)`
 
 ### 1.2 도감 API (2개)
-- `GET /v1/dogam/countries`: `CountryRegistry`(88개국 ISO + 별칭) + Caffeine `dogamSummary` 캐시 기반 국가별 집계, Optional Auth 지원(익명 시 `tasted*` null, 잘못된 토큰은 즉시 401).
+- `GET /v1/dogam/countries`: `CountryRegistry`(89개국 ISO + 별칭) + Caffeine `dogamSummary` 캐시(5분 TTL, 카탈로그 import/비활성화 직후 최대 5분 지연 일관성) 기반 국가별 집계, Optional Auth 지원(익명 시 `tasted*` null, 잘못된 토큰은 즉시 401).
 - `GET /v1/dogam/countries/{iso}/products`: `is_active = true AND country_iso = :iso` + 7컬럼 경량 프로젝션 + Tuple Keyset `(name, id) > (:name, :id)` + PR #20 `q` 부분 검색(`%`, `_`, `\` 이스케이프) + `tasted_only=true`(미인증 시 401 `missing_access_token`).
 
 ### 1.3 상품 상세 & 옵트인 이미지 프록시 (2개)
@@ -49,3 +49,28 @@
 
 1. **레거시 Alembic 0007 시뮬레이션 스키마에서 `V3` 백필 검증**: `Phase0FoundationIntegrationTest`의 `legacy_alembic_sim.products` 모의 테이블에 실제 Alembic 0007 컬럼(`country`, `region`, `category`, `is_active`)을 반영하여 `V1 → V2 → V3` 연속 업그레이드와 기존 `'스코틀랜드'` 행의 `country_iso = '826'` 자동 백필까지 회귀 테스트로 고정했다.
 2. **PostgreSQL `CHECK` 제약(`ck_scan_histories_status`)의 조기 검증 효과**: 테스트 픽스처에서 잘못된 상태 문자열(`NO_MATCH`)을 넣었을 때 실제 PostgreSQL 16 `CHECK` 제약이 즉시 위반을 감지해 유효 상태(`MISS`)로 교정할 수 있었다(H2/SQLite였다면 놓쳤을 계약).
+
+---
+
+## 4. V3 배포 런북 · 수동 롤백 SQL 및 교차 리뷰 반영 내역
+
+### 4.1 V3 배포 전제조건 및 무중단 가이드
+- **권한 전제조건**: `CREATE EXTENSION IF NOT EXISTS pg_trgm` 실행을 위해 마이그레이션 DB 계정에 `CREATE` / 확장 설치 권한이 필요하다(AWS RDS 등에서는 사전 설치 또는 rds_superuser 확인).
+- **락 영향**: `V3`는 단일 트랜잭션에서 백필 `UPDATE`와 인덱스 4개 생성을 수행하므로 16.8만 건 기준 수 초~수십 초 쓰기 대기가 발생한다. 운영 무중단 배포 시에는 점검 창에 적용하거나, 인덱스 생성 구문을 `-- flyway:executeInTransaction=false` + `CREATE INDEX CONCURRENTLY`로 분리해 실행한다.
+- **수동 롤백(Contract) SQL**:
+  ```sql
+  DROP TRIGGER IF EXISTS products_country_iso_sync ON products;
+  DROP FUNCTION IF EXISTS sync_product_country_iso();
+  DROP FUNCTION IF EXISTS dogam_country_iso_for(TEXT);
+  DROP INDEX IF EXISTS ix_products_dogam_iso_name;
+  DROP INDEX IF EXISTS ix_products_dogam_iso_cat_name;
+  DROP INDEX IF EXISTS ix_products_dogam_name_trgm;
+  DROP INDEX IF EXISTS ix_products_dogam_region_trgm;
+  ALTER TABLE products DROP COLUMN IF EXISTS country_iso;
+  ```
+
+### 4.2 Phase 2 교차 리뷰(코드 리뷰 봇) 반영 완료 항목
+- **P2 #1**: `JwtAuthenticationFilter.shouldNotFilter`에서 `GET /v1/products/*/image` 제외(만료/오류 Bearer 토큰이 이미지 로딩을 깨지 않도록 원본 계약 일치).
+- **P2 #2**: `ProductImageProxyService`에 전체 벽시계 마감 시간(5초), 동시 fetch 벌크헤드(`Semaphore(8)`), Caffeine 바이트 캐시(32MB / 1시간 TTL), 경로 정규화(`..`/`%2e` 차단) 및 로컬 `HttpServer` 기반 업스트림 검증 테스트 추가.
+- **P2 #3**: `V3` `btrim(raw_country, E' \t\r\n\u00a0')` 공백 정규화 일치 및 배포·수동 롤백 런북 문서화.
+- **P2 #4 / P3 #5~#11**: `tasted_at` Pydantic `AwareDatetime` 형식(공백 구분자/`+0900`) 수용 및 빈 문자열 `422` 거절, `tasted:batch` 422-before-404 검증 순서 정렬 및 단일 `unnest` 벌크 UPSERT 전환, 비활성 상품 `image_proxy_url=null`, `CursorCodec` `ISO_OFFSET_DATE_TIME` 초 포함 직렬화 및 FastAPI 교차 디코딩·동시성·89개국 SQL/Java 패리티 테스트 보강.

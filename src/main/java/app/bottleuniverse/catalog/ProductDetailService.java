@@ -138,7 +138,7 @@ public class ProductDetailService {
                 product.description(),
                 parseAttributes(product.attributesJson()),
                 product.imageUrl(),
-                imageProxyService.proxyPath(product.id(), product.imageUrl()),
+                product.isActive() ? imageProxyService.proxyPath(product.id(), product.imageUrl()) : null,
                 product.source(),
                 product.isActive(),
                 me

@@ -7,7 +7,7 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * 지구본 도감 88개국(ISO 3166-1 numeric 3자리) 및 별칭 레지스트리.
+ * 지구본 도감 89개국(ISO 3166-1 numeric 3자리) 및 별칭 레지스트리.
  * {@code Bottle_Universe_BE/bottleuniverse/dogam/countries.py}와 100% 동일하다.
  */
 public final class CountryRegistry {
@@ -129,6 +129,10 @@ public final class CountryRegistry {
     private CountryRegistry() {
     }
 
+    public static List<Country> all() {
+        return ALL;
+    }
+
     public static Optional<Country> findByIso(String iso) {
         if (iso == null) {
             return Optional.empty();
@@ -140,7 +144,7 @@ public final class CountryRegistry {
         if (rawCountry == null) {
             return null;
         }
-        String value = rawCountry.strip();
+        String value = stripUnicodeWhitespace(rawCountry);
         if (value.isEmpty()) {
             return null;
         }
@@ -149,5 +153,21 @@ public final class CountryRegistry {
             return direct;
         }
         return BY_RAW.get(value.toUpperCase(Locale.ROOT));
+    }
+
+    private static String stripUnicodeWhitespace(String s) {
+        int start = 0;
+        int end = s.length();
+        while (start < end && isUnicodeSpace(s.charAt(start))) {
+            start++;
+        }
+        while (end > start && isUnicodeSpace(s.charAt(end - 1))) {
+            end--;
+        }
+        return s.substring(start, end);
+    }
+
+    private static boolean isUnicodeSpace(char c) {
+        return Character.isWhitespace(c) || Character.isSpaceChar(c);
     }
 }

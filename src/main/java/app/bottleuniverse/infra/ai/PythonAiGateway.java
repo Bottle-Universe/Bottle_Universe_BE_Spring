@@ -54,6 +54,13 @@ public interface PythonAiGateway {
         }
     }
 
+    /** non-retryable 내용 오류(invalid_llm_output, llm_client_error) — CB 실패율에서 제외한다. */
+    class NonRetryableReviewAnalysisException extends ReviewAnalysisException {
+        public NonRetryableReviewAnalysisException(String code) {
+            super(code, false);
+        }
+    }
+
     class AiConfigUnavailableException extends RuntimeException {
         public AiConfigUnavailableException(String message) {
             super(message);

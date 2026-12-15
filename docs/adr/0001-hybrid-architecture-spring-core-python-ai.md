@@ -42,7 +42,7 @@
 ### 대안 C: Spring Boot Core(단일 진입점 · 단일 DB 소유) + Stateless Python AI Microservice 경량 분리
 - **설명**:
   - **Spring Boot Core (Java 21 + Virtual Threads)**가 39개 전체 외부 API, 인증/인가, PostgreSQL 단독 소유(Flyway), 카탈로그 하이브리드 검색(`Matcher`), 도감, 리뷰/집계, 추천(`TasteSpace`), 보관함, 비동기 큐(`FOR UPDATE SKIP LOCKED`), 캐시, **Resilience4j 장애 격리**를 전담한다.
-  - **Python AI Microservice (Python 3.10 고정, DB 무접근)**는 내부망 전용 엔드포인트 5종(`vision/extract`, `enrich/web`, `reviews/analyze`, `flavor/vectorize`, `flavor/transform`)만 제공하는 순수 Stateless 추론기로 축소한다.
+  - **Python AI Microservice (Python 3.10 고정, DB 무접근)**는 내부망 전용 엔드포인트 5종(`/internal/v1/vision/extract`, `/internal/v1/enrich`, `/internal/v1/reviews/analyze`, `/internal/v1/flavor/vectorize`, `/internal/v1/flavor/position`)만 제공하는 순수 Stateless 추론기로 축소한다.
   - 상품 3D 좌표는 DB(`product_flavors`)에 사전 계산·영속화하여 `/lookup` 시점의 런타임 AI/UMAP 의존성을 제거한다.
 
 ### 대안 비교 요약
@@ -62,7 +62,7 @@
 
 1. 외부 클라이언트(`Bottle_Universe_FE`)와 PostgreSQL 16은 오직 **Spring Boot Core**와만 통신한다.
 2. 카탈로그 후보 검색과 DF/IDF 리랭크(`matcher.py`), 주종 내 백분위 추천(`recommend/engine.py`)은 외부 AI가 아닌 결정론적 도메인 알고리즘이므로 **Java로 직접 이식**하여 내부 네트워크 홉 없이 메모리/DB에서 고속 처리한다.
-3. 순수 ML/LLM 의존 영역(Claude Vision, Claude Web Search, 긴 리뷰 Structured Output 추출 및 `ground_scores` 검증, UMAP `transform`)만 **Stateless Python 3.10 서비스**로 분리하고, 모든 호출을 Spring Core의 **Resilience4j(CircuitBreaker, TimeLimiter, Bulkhead)** 뒤에 배치한다.
+3. 순수 ML/LLM 의존 영역(Claude Vision, Claude Web Search, 긴 리뷰 Structured Output 추출, UMAP `transform`)만 **Stateless Python 3.10 서비스**로 분리하고, 모든 호출을 Spring Core의 **Resilience4j(CircuitBreaker, Bulkhead) + 동기 `RestClient` 소켓 타임아웃** 뒤에 배치한다.
 
 ---
 
@@ -78,4 +78,4 @@
 - **두 컨테이너 간 내부 계약 관리 필요** → `/internal/v1/*` 요청·응답 JSON 스키마를 OpenAPI/Contract Test로 고정하고, `docker-compose.yml` 헬스체크 및 Python 이미지 빌드 시 `embedder.transform_one()` 스모크 검증을 강제한다.
 
 ### 검증 기준 (Verification)
-- Phase 4에서 `docker stop python-ai` 상태로 k6 부하를 인가했을 때 코어 API 에러율 **0%**, `/scan_base64` 5xx 에러율 **0%**(정상 폴백 응답 반환), `/health`의 `extractor: "stub"` 상태 전이가 즉시 동작함을 검증한다.
+- Phase 4 통합 카오스 테스트(`Phase4LookupWorkerChaosIntegrationTest`: Python AI 미연결 `base-url=http://127.0.0.1:19999` 장애 주입, Testcontainers PostgreSQL 16 + Redis 7)에서 코어 API(`/health`, `/v1/dogam/countries`, `/lookup`) HTTP 200 유지, `/scan_base64` 5xx 0건 및 `aiVision` 서킷 `OPEN` 전환, `/flavor/position` 409의 `aiVision` 미오염, `/health`의 `extractor: "stub"` 상태 전이를 검증한다. (실운영 트래픽 규모 `docker stop python-ai + k6` 부하 시험은 스테이징 컷오버 단계 후속 검증 범위다.)

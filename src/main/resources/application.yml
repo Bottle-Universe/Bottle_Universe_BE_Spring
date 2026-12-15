@@ -177,6 +177,7 @@ resilience4j:
         waitDurationInOpenState: 60s
         ignoreExceptions:
           - app.bottleuniverse.infra.ai.PythonAiGateway$AiConfigUnavailableException
+          - app.bottleuniverse.infra.ai.PythonAiGateway$NonRetryableReviewAnalysisException
   bulkhead:
     instances:
       aiVision:

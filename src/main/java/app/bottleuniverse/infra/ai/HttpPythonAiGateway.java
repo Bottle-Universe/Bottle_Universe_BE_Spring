@@ -258,12 +258,12 @@ public class HttpPythonAiGateway implements PythonAiGateway {
                     .retrieve()
                     .body(MAP_TYPE);
             if (resp == null || !(resp.get("flavors") instanceof List<?> rawList)) {
-                throw new ReviewAnalysisException("invalid_llm_output", false);
+                throw new NonRetryableReviewAnalysisException("invalid_llm_output");
             }
             List<RawFlavorClaim> claims = new ArrayList<>(rawList.size());
             for (Object elem : rawList) {
                 if (!(elem instanceof Map<?, ?> rawMap)) {
-                    throw new ReviewAnalysisException("invalid_llm_output", false);
+                    throw new NonRetryableReviewAnalysisException("invalid_llm_output");
                 }
                 Map<String, Object> m = (Map<String, Object>) rawMap;
                 Object rawScore = m.get("score");
@@ -279,7 +279,7 @@ public class HttpPythonAiGateway implements PythonAiGateway {
             String modelName = str(resp.get("model_name"));
             String promptVersion = str(resp.get("prompt_version"));
             if (modelName.isBlank() || promptVersion.isBlank()) {
-                throw new ReviewAnalysisException("invalid_llm_output", false);
+                throw new NonRetryableReviewAnalysisException("invalid_llm_output");
             }
             return new ReviewAnalysisRawResponse(claims, modelName, promptVersion);
         } catch (HttpClientErrorException ex) {
@@ -290,7 +290,7 @@ public class HttpPythonAiGateway implements PythonAiGateway {
             if (status == 429) {
                 throw new ReviewAnalysisException("llm_rate_limited", true);
             }
-            throw new ReviewAnalysisException("llm_client_error", false);
+            throw new NonRetryableReviewAnalysisException("llm_client_error");
         } catch (HttpServerErrorException ex) {
             throw new ReviewAnalysisException("llm_upstream_error", true);
         } catch (ResourceAccessException ex) {

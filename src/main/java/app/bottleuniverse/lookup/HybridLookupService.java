@@ -323,6 +323,9 @@ public class HybridLookupService {
             hashPayload.put("category", category);
             hashPayload.put("variety", variety);
             hashPayload.put("abv", validAbv != null ? validAbv.doubleValue() : null);
+            hashPayload.put("price_usd", null);
+            hashPayload.put("rating", null);
+            hashPayload.put("rating_scale_max", null);
             hashPayload.put("country", country);
             hashPayload.put("region", region);
             hashPayload.put("description", description);

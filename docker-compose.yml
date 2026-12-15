@@ -39,7 +39,11 @@ services:
       PYTHON_AI_INTERNAL_TOKEN: ${PYTHON_AI_INTERNAL_TOKEN:-dev-internal-token}
       BIZROUTER_BASE_URL: ${BIZROUTER_BASE_URL:-https://api.bizrouter.ai}
       BIZROUTER_API_KEY: ${BIZROUTER_API_KEY:-}
+      WEB_ENRICH_ENABLED: ${WEB_ENRICH_ENABLED:-true}
       REVIEW_ANALYSIS_MODEL: ${REVIEW_ANALYSIS_MODEL:-anthropic/claude-opus-5.5}
+      BOTTLE_FLAVOR_MODEL_PATH: ${BOTTLE_FLAVOR_MODEL_PATH:-/models/flavor_embedder.pkl}
+    volumes:
+      - ./models:/models:ro
     expose:
       - "8081"
     healthcheck:

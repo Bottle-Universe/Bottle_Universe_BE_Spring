@@ -1,7 +1,8 @@
-# Benchmark-03: Phase 4 AI 장애 격리(Chaos) · 39개 API 종합 검증 및 무락(Lock-Free) 검색 리포트
+# Benchmark-03: Phase 4 AI 장애 격리(Chaos) · 워커 동시성 · 무락(Lock-Free) 검색 통합 검증 리포트
 
 - **측정일**: 2026-12-16
 - **관련 Phase / 브랜치**: Phase 4 / `phase/4-ai-isolation`
+- **검증 범위**: Testcontainers(PostgreSQL 16 + Redis 7) 통합·단위 테스트 범위 (실운영 168k k6 다중 VU 부하 테스트는 스테이징 컷오버 후속 과제)
 - **관련 ADR**: [ADR-0001](../adr/0001-hybrid-architecture-spring-core-python-ai.md), [ADR-0002](../adr/0002-persistence-and-flyway-migration-strategy.md)
 - **자동 검증 테스트**:
   - [Phase4LookupWorkerChaosIntegrationTest.java](../../../src/test/java/app/bottleuniverse/integration/Phase4LookupWorkerChaosIntegrationTest.java)
@@ -22,8 +23,8 @@
 | `POST /lookup` (로컬 HIT + V4 3D 좌표) | DB `product_flavors` 조인으로 무AI 3D 좌표 부착 | **200 OK (`HIT` + `coordinates`)** | 동기 LLM/UMAP 제거 검증 |
 | `POST /lookup` (로컬 MISS) | `aiEnrich` CircuitBreaker 폴백 → 500 대신 `MISS` | **200 OK (`MISS`)** | 장애 전파 0건 |
 | `POST /scan` (multipart + hint + 인증) | `aiVision` 폴백으로 힌트 추출 + `scan_histories` 저장 | **200 OK (`HIT` + `scan_id`)** | Optional Auth 401 유지 |
-| `POST /flavor/vectorize` | `aiVision` 폴백 → 로컬 `StubFlavorVectorizer` | **200 OK (`source="stub"`)** | 우아한 저하 |
-| `POST /flavor/position` | 미학습/AI 다운 시 FastAPI 계약 동일 `409` | **409 `flavor_space_not_built`** | 500 크래시 제거 |
+| `POST /flavor/vectorize` | `aiFlavor` 폴백 → 로컬 `StubFlavorVectorizer` | **200 OK (`source="stub"`)** | 우아한 저하 |
+| `POST /flavor/position` | 미학습/AI 다운 시 FastAPI 계약 동일 `409` (`aiFlavor` 격리, `aiVision` 미오염) | **409 `flavor_space_not_built`** | 500 크래시 제거 |
 
 ---
 
@@ -32,7 +33,7 @@
 1. **6종 골드 쿼리 패리티 (`LookupMatcherParityTest`)**:
    - 한글 별칭(`라프로익 10`, `맥캘란 12 셰리`), 영문(`Lagavulin 16`), OCR 오탈자(`Glenfidich 12`), 한자 사케(`男山 純米大吟醸`), 빈티지 와인(`Chateau Margaux 2015`) 6종 모두 `THETA_HIGH(0.62)` 이상 정확 매칭 및 Python `difflib.SequenceMatcher` / `normalize.py`(`TOKEN_ALIAS` → 재분할 → `NOISE_TOKENS`) 1:1 일치 검증.
 2. **읽기 무락(Lock-Free Read) 통계 갱신**:
-   - `saveWeb()` 저장 시 `CatalogTermStatsRefresher`가 고유 인덱스 `ix_product_term_stats_token`을 이용해 비동기 디바운스(500ms) `REFRESH MATERIALIZED VIEW CONCURRENTLY product_term_stats`를 수행하여 기존 동기 `ACCESS EXCLUSIVE` 블로킹을 제거.
+   - `saveWeb()` 저장 시 `CatalogTermStatsRefresher`가 고유 인덱스 `ix_product_term_stats_token`을 이용해 **30초 최소 간격 비동기 쓰로틀(`TERM_STATS_REFRESH_MIN_INTERVAL_MS=30000`)** 로 `REFRESH MATERIALIZED VIEW CONCURRENTLY product_term_stats`를 수행하여 기존 동기 `ACCESS EXCLUSIVE` 블로킹을 제거. (트레이드오프: 신규 웹 보강 상품의 전역 DF/IDF 반영은 최대 30초 지연될 수 있음.)
 
 ---
 

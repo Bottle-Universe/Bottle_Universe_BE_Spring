@@ -1,0 +1,162 @@
+package app.bottleuniverse.integration;
+
+import app.bottleuniverse.config.AiProperties;
+import app.bottleuniverse.support.PostgresRedisTestcontainersBase;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.simple.JdbcClient;
+
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class Phase0FoundationIntegrationTest extends PostgresRedisTestcontainersBase {
+
+    @Autowired
+    private JdbcClient jdbcClient;
+
+    @Autowired
+    private StringRedisTemplate redisTemplate;
+
+    @Autowired
+    private TestRestTemplate restTemplate;
+
+    @Autowired
+    private AiProperties aiProperties;
+
+    @BeforeEach
+    void cleanProducts() {
+        jdbcClient.sql("DELETE FROM products").update();
+    }
+
+    @Test
+    void flywayV1CreatesAll11TablesMaterializedViewAndSearchTrigger() {
+        List<String> tables = jdbcClient.sql("""
+                SELECT table_name
+                FROM information_schema.tables
+                WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+                ORDER BY table_name
+                """).query(String.class).list();
+
+        assertThat(tables).contains(
+                "users",
+                "social_accounts",
+                "email_verifications",
+                "refresh_sessions",
+                "products",
+                "product_sources",
+                "external_reviews",
+                "product_reviews",
+                "flavor_observations",
+                "user_products",
+                "scan_histories"
+        );
+
+        String matView = jdbcClient.sql("""
+                SELECT matviewname
+                FROM pg_matviews
+                WHERE schemaname = 'public' AND matviewname = 'product_term_stats'
+                """).query(String.class).single();
+        assertThat(matView).isEqualTo("product_term_stats");
+
+        // Verify products_search_document trigger populates search_doc tsvector automatically
+        jdbcClient.sql("""
+                INSERT INTO products (id, name, brand, category, country, source, search_text, doc_tokens, search_tokens)
+                VALUES ('whisky_t1', 'Lagavulin 16', 'Lagavulin', '위스키', '스코틀랜드', 'gold',
+                        'lagavulin 16 islay single malt', ARRAY['lagavulin','16'], ARRAY['lagavulin','16'])
+                """).update();
+
+        Boolean matched = jdbcClient.sql("""
+                SELECT search_doc @@ to_tsquery('simple', 'lagavulin & islay')
+                FROM products WHERE id = 'whisky_t1'
+                """).query(Boolean.class).single();
+        assertThat(matched).isTrue();
+
+        // Verify CHECK constraint rejects invalid category
+        assertThatThrownBy(() -> jdbcClient.sql("""
+                INSERT INTO products (id, name, category, source)
+                VALUES ('bad_cat', 'Invalid Spirit', '소주', 'gold')
+                """).update())
+                .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void flywayBaselineOnMigratePreservesExistingAlembic0007Data() {
+        String legacySchema = "legacy_alembic_sim";
+        jdbcClient.sql("DROP SCHEMA IF EXISTS " + legacySchema + " CASCADE").update();
+        jdbcClient.sql("CREATE SCHEMA " + legacySchema).update();
+        jdbcClient.sql("CREATE TABLE " + legacySchema + ".alembic_version (version_num VARCHAR(32) PRIMARY KEY)").update();
+        jdbcClient.sql("INSERT INTO " + legacySchema + ".alembic_version VALUES ('0007_products_country_name')").update();
+        jdbcClient.sql("CREATE TABLE " + legacySchema + ".products (id TEXT PRIMARY KEY, name TEXT NOT NULL)").update();
+        jdbcClient.sql("INSERT INTO " + legacySchema + ".products VALUES ('existing_1', 'Ardbeg 10')").update();
+
+        Flyway legacyFlyway = Flyway.configure()
+                .dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
+                .schemas(legacySchema)
+                .locations("classpath:db/migration")
+                .baselineOnMigrate(true)
+                .baselineVersion("1")
+                .load();
+
+        var result = legacyFlyway.migrate();
+        assertThat(result.migrationsExecuted).isZero();
+
+        String preservedName = jdbcClient.sql("SELECT name FROM " + legacySchema + ".products WHERE id = 'existing_1'")
+                .query(String.class).single();
+        assertThat(preservedName).isEqualTo("Ardbeg 10");
+
+        String alembicRev = jdbcClient.sql("SELECT version_num FROM " + legacySchema + ".alembic_version")
+                .query(String.class).single();
+        assertThat(alembicRev).isEqualTo("0007_products_country_name");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void healthEndpointMatchesFastApiContractForEmptyAndPopulatedCatalog() {
+        ResponseEntity<Map> emptyResp = restTemplate.getForEntity("/health", Map.class);
+        assertThat(emptyResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(emptyResp.getBody()).isNotNull();
+        assertThat(emptyResp.getBody().get("status")).isEqualTo("degraded");
+        assertThat(((Number) emptyResp.getBody().get("dataset_size")).longValue()).isZero();
+        assertThat(emptyResp.getBody().get("dataset_error")).isEqualTo("catalog_empty");
+        assertThat(emptyResp.getBody().get("auth")).isEqualTo("ready");
+
+        jdbcClient.sql("""
+                INSERT INTO products (id, name, category, source)
+                VALUES ('whisky_ok', 'Macallan 12', '위스키', 'gold')
+                """).update();
+
+        ResponseEntity<Map> okResp = restTemplate.getForEntity("/health", Map.class);
+        assertThat(okResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(okResp.getBody()).isNotNull();
+        assertThat(okResp.getBody().get("status")).isEqualTo("ok");
+        assertThat(((Number) okResp.getBody().get("dataset_size")).longValue()).isEqualTo(1L);
+        assertThat(okResp.getBody().get("dataset_error")).isNull();
+    }
+
+    @Test
+    void redisL2ConnectionActuatorAndBizRouterConfigAreReady() {
+        redisTemplate.opsForValue().set("bottle:phase0:ping", "pong");
+        assertThat(redisTemplate.opsForValue().get("bottle:phase0:ping")).isEqualTo("pong");
+
+        ResponseEntity<String> actuatorHealth = restTemplate.getForEntity("/actuator/health", String.class);
+        assertThat(actuatorHealth.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(actuatorHealth.getBody()).contains("\"status\":\"UP\"");
+
+        ResponseEntity<String> prometheus = restTemplate.getForEntity("/actuator/prometheus", String.class);
+        assertThat(prometheus.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(prometheus.getBody()).contains("jvm_threads_");
+
+        assertThat(aiProperties.gateway().provider()).isEqualTo("bizrouter");
+        assertThat(aiProperties.gateway().baseUrl()).contains("bizrouter");
+    }
+}

@@ -1,0 +1,120 @@
+spring:
+  application:
+    name: bottle-universe-be
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:55432/bottle_universe}
+    username: ${DB_USERNAME:bottle}
+    password: ${DB_PASSWORD:bottle}
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 5
+      connection-timeout: 5000
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: ${FLYWAY_BASELINE_ON_MIGRATE:false}
+    baseline-version: "1"
+    validate-on-migrate: true
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      timeout: 2s
+  jackson:
+    property-naming-strategy: SNAKE_CASE
+    serialization:
+      write-dates-as-timestamps: false
+    time-zone: UTC
+  mvc:
+    problemdetails:
+      enabled: false
+
+server:
+  port: ${SERVER_PORT:8000}
+  error:
+    whitelabel:
+      enabled: false
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      show-details: when_authorized
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+logging:
+  structured:
+    format:
+      console: ecs
+  level:
+    app.bottleuniverse: INFO
+
+app:
+  env: ${APP_ENV:development}
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:8081}
+  ai:
+    python-service:
+      base-url: ${PYTHON_AI_BASE_URL:http://localhost:8081}
+      internal-token: ${PYTHON_AI_INTERNAL_TOKEN:dev-internal-token}
+    gateway:
+      provider: bizrouter
+      base-url: ${BIZROUTER_BASE_URL:https://api.bizrouter.ai}
+      api-key: ${BIZROUTER_API_KEY:}
+      review-analysis-model: ${REVIEW_ANALYSIS_MODEL:anthropic/claude-opus-5.5}
+      review-analysis-effort: ${REVIEW_ANALYSIS_EFFORT:high}
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      aiVision:
+        slidingWindowSize: 10
+        minimumNumberOfCalls: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 30s
+      aiEnrich:
+        slidingWindowSize: 10
+        minimumNumberOfCalls: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 30s
+      aiReviewAnalysis:
+        slidingWindowSize: 10
+        minimumNumberOfCalls: 5
+        failureRateThreshold: 50
+        waitDurationInOpenState: 60s
+  bulkhead:
+    instances:
+      aiVision:
+        maxConcurrentCalls: 10
+        maxWaitDuration: 0ms
+      aiEnrich:
+        maxConcurrentCalls: 5
+        maxWaitDuration: 0ms
+      aiReviewAnalysis:
+        maxConcurrentCalls: 3
+        maxWaitDuration: 0ms
+  timelimiter:
+    instances:
+      aiVision:
+        timeoutDuration: 8s
+      aiEnrich:
+        timeoutDuration: 12s
+      aiReviewAnalysis:
+        timeoutDuration: 60s

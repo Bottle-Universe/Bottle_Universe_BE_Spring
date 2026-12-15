@@ -19,7 +19,10 @@ docs/
 ├── logs/                                      # As-Is 기준선 및 Phase별 구현·검증 기록
 │   ├── 00-baseline-as-is.md
 │   ├── 01-phase0-foundation.md
-│   └── 02-phase1-auth-security.md
+│   ├── 02-phase1-auth-security.md
+│   └── 03-phase2-catalog-dogam-personal.md
+├── benchmarks/                                # EXPLAIN ANALYZE · 캐시 · 장애 격리 검증 리포트
+│   └── 01-dogam-query-optimization.md
 └── troubleshooting/                           # 기술 트러블슈팅 기록
     └── 01-testcontainers-docker29-api-version.md
 ```
@@ -33,7 +36,7 @@ docs/
 | **Baseline** | 기존 FastAPI 39개 API · DB(`0001~0007`) · 실운영 병목 분석 및 이관 설계 | 완료 | [00-baseline-as-is.md](./logs/00-baseline-as-is.md) | [ADR-0001](./adr/0001-hybrid-architecture-spring-core-python-ai.md) · [ADR-0002](./adr/0002-persistence-and-flyway-migration-strategy.md) · [ADR-0003](./adr/0003-dogam-performance-optimization-strategy.md) | — |
 | **Phase 0** | Spring Boot 3.4 / Java 21 기반 구축, Flyway `V1` 승계, `422` 오류 봉투, 3종 커서, Testcontainers | 완료 | [01-phase0-foundation.md](./logs/01-phase0-foundation.md) | [ADR-0002](./adr/0002-persistence-and-flyway-migration-strategy.md) | [Testcontainers Docker 29 대응](./troubleshooting/01-testcontainers-docker29-api-version.md) |
 | **Phase 1** | 인증 9개 API 무중단 호환(Argon2id/HS256), `V2` Refresh Family 탈취 감지 · Grace Window, Redis Lua Rate Limit | 완료 | [02-phase1-auth-security.md](./logs/02-phase1-auth-security.md) | [ADR-0004](./adr/0004-refresh-token-family-and-zero-downtime-auth.md) | — |
-| **Phase 2** | 도감 `country_iso` 복합 부분 인덱스 · `pg_trgm`, 상품 상세 · 이미지 프록시, 보관함 · 스캔 이력 | 예정 | — | [ADR-0003](./adr/0003-dogam-performance-optimization-strategy.md) | — |
+| **Phase 2** | 도감 `V3` `country_iso` 복합 부분 인덱스 · `pg_trgm`, 상품 상세 · 이미지 프록시, 보관함(`tasted:batch`) · 스캔 이력 | 완료 | [03-phase2-catalog-dogam-personal.md](./logs/03-phase2-catalog-dogam-personal.md) | [ADR-0003](./adr/0003-dogam-performance-optimization-strategy.md) | [도감 쿼리 최적화 벤치마크](./benchmarks/01-dogam-query-optimization.md) |
 | **Phase 3** | 리뷰 CRUD(`StrictInt`/`content_version`), 15축 실시간 집계, 주종 백분위 추천 캐시, 취향 리포트 | 예정 | — | [ADR-0002](./adr/0002-persistence-and-flyway-migration-strategy.md) | — |
 | **Phase 4** | 하이브리드 검색(`Matcher` DF/IDF · `SequenceMatcher`), Python 3.10 AI 분리, Resilience4j 장애 격리, 긴 리뷰 워커 | 예정 | — | [ADR-0001](./adr/0001-hybrid-architecture-spring-core-python-ai.md) | — |
 
@@ -45,7 +48,7 @@ docs/
 - **배경**: 실서버에서 `GET /v1/dogam/countries/{iso}/products`가 `(country, name, id) WHERE is_active` 인덱스가 있음에도 6.6~6.9초(초회 29.1초) 지연 발생.
 - **원인**: ORM이 생성한 `WHERE is_active IS TRUE`(`BooleanTest`)가 부분 인덱스 조건 `WHERE is_active`의 플래너 함의 증명(`predtest.c`)에 실패해 168,363건 Full `Seq Scan + Sort`를 유발했고, 다중 국가 표기 `country IN (...)`이 정렬을 깨뜨림.
 - **해결**: Flyway `V3`로 `country_iso VARCHAR(3)` 정규화 컬럼·자동 동기화 트리거와 `(country_iso, [category,] name, id) WHERE is_active = true` 복합 부분 인덱스, `pg_trgm` GIN 인덱스, 7컬럼 경량 DTO 프로젝션 도입.
-- **검증**: [ADR-0003](./adr/0003-dogam-performance-optimization-strategy.md) 및 [As-Is 분석](./logs/00-baseline-as-is.md) 참고.
+- **검증**: 30,000건 시드 `EXPLAIN (ANALYZE, BUFFERS)` 기준 첫 페이지 **`4.262ms → 0.023ms` (185.3배 단축)**, `Shared Blocks 696 → 16 (-97.7%)`, `Seq Scan`/`Sort` 제거 ([벤치마크](./benchmarks/01-dogam-query-optimization.md)).
 
 ### 2. Spring Core + Stateless Python 3.10 AI 하이브리드 장애 격리
 - **배경**: 단일 FastAPI 컨테이너에 트랜잭션 API와 UMAP/Numba·LLM 추론이 결합되어 런타임 충돌(`/flavor/position` 500)과 지연 전파 위험이 상존.

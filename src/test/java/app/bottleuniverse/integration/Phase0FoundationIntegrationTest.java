@@ -96,8 +96,20 @@ class Phase0FoundationIntegrationTest extends PostgresRedisTestcontainersBase {
         jdbcClient.sql("CREATE SCHEMA " + legacySchema).update();
         jdbcClient.sql("CREATE TABLE " + legacySchema + ".alembic_version (version_num VARCHAR(32) PRIMARY KEY)").update();
         jdbcClient.sql("INSERT INTO " + legacySchema + ".alembic_version VALUES ('0007_products_country_name')").update();
-        jdbcClient.sql("CREATE TABLE " + legacySchema + ".products (id TEXT PRIMARY KEY, name TEXT NOT NULL)").update();
-        jdbcClient.sql("INSERT INTO " + legacySchema + ".products VALUES ('existing_1', 'Ardbeg 10')").update();
+        jdbcClient.sql("""
+                CREATE TABLE legacy_alembic_sim.products (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT '위스키',
+                    country TEXT NOT NULL DEFAULT '',
+                    region TEXT NOT NULL DEFAULT '',
+                    is_active BOOLEAN NOT NULL DEFAULT true
+                )
+                """).update();
+        jdbcClient.sql("""
+                INSERT INTO legacy_alembic_sim.products (id, name, category, country, region, is_active)
+                VALUES ('existing_1', 'Ardbeg 10', '위스키', '스코틀랜드', 'Islay', true)
+                """).update();
         jdbcClient.sql("""
                 CREATE TABLE legacy_alembic_sim.refresh_sessions (
                     id VARCHAR(36) PRIMARY KEY,
@@ -130,6 +142,11 @@ class Phase0FoundationIntegrationTest extends PostgresRedisTestcontainersBase {
         String preservedName = jdbcClient.sql("SELECT name FROM " + legacySchema + ".products WHERE id = 'existing_1'")
                 .query(String.class).single();
         assertThat(preservedName).isEqualTo("Ardbeg 10");
+
+        // V3 migration must backfill country_iso for legacy Alembic rows
+        String backfilledIso = jdbcClient.sql("SELECT country_iso FROM " + legacySchema + ".products WHERE id = 'existing_1'")
+                .query(String.class).single();
+        assertThat(backfilledIso).isEqualTo("826");
 
         // Recursive CTE must backfill rotated legacy chain to its root session id
         String childFamily = jdbcClient.sql("SELECT family_id FROM " + legacySchema + ".refresh_sessions WHERE id = 'sess-legacy-child'")

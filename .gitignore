@@ -1,0 +1,24 @@
+# Gradle
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.DS_Store
+
+# Secrets & Local Env
+.env
+.env.local
+*.pem
+*.key
+*.p12
+*.jks
+
+# Logs
+/logs/
+*.log

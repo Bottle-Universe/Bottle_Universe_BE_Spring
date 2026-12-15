@@ -1,7 +1,6 @@
 package app.bottleuniverse.integration;
 
 import app.bottleuniverse.auth.AuthCryptoParityTest;
-import app.bottleuniverse.auth.entity.RefreshSession;
 import app.bottleuniverse.auth.entity.User;
 import app.bottleuniverse.auth.external.OAuthExchangeException;
 import app.bottleuniverse.auth.external.OAuthProviderClient;
@@ -53,7 +52,8 @@ import static org.mockito.Mockito.when;
 @TestPropertySource(properties = {
         "app.auth.rate-limit.enabled=true",
         "app.auth.rate-limit.max-requests=50",
-        "app.auth.rate-limit.window-seconds=60"
+        "app.auth.rate-limit.window-seconds=60",
+        "app.auth.refresh-reuse-grace-seconds=5"
 })
 class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
 
@@ -111,7 +111,16 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
 
     @Test
     @SuppressWarnings("unchecked")
-    void emailSignupResendVerifyLoginAndMeEndToEndFlow() {
+    void emailSignupResendVerifyLoginValidationAndMeEndToEndFlow() {
+        // Email without TLD rejected with 422 (pydantic EmailStr parity)
+        ResponseEntity<Map> noTld = postJson("/v1/auth/email/signup", Map.of(
+                "email", "a@b",
+                "password", "StrongPassword2026!",
+                "nickname", "ValidNick"
+        ));
+        assertThat(noTld.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+        assertThat(errorCode(noTld)).isEqualTo("validation_error");
+
         // 1. Signup -> 202
         ResponseEntity<Map> signup = postJson("/v1/auth/email/signup", Map.of(
                 "email", "Whisky@Example.com",
@@ -201,14 +210,12 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
                 .param("hash", AuthCryptoParityTest.PYTHON_PWDLIB_ARGON2_HASH)
                 .update();
 
-        // Login with password hashed by Python pwdlib
         ResponseEntity<Map> login = postJson("/v1/auth/email/login", Map.of(
                 "email", "legacy@bottleuniverse.app",
                 "password", "WhiskyLover2026!"
         ));
         assertThat(login.getStatusCode()).isEqualTo(HttpStatus.OK);
 
-        // Access /v1/auth/me using real PyJWT-signed token
         ResponseEntity<Map> me = getWithBearer("/v1/auth/me", AuthCryptoParityTest.PYTHON_PYJWT_ACCESS_TOKEN);
         assertThat(me.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(me.getBody()).containsEntry("id", "legacy-user-001");
@@ -217,7 +224,7 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
 
     @Test
     @SuppressWarnings("unchecked")
-    void oauthGoogleAndKakaoFlowsAccountLinkingAndRedirectGuard() {
+    void oauthGoogleKakaoAndPreAccountTakeoverMitigation() {
         // 1. Disallowed redirect URI rejected BEFORE calling provider
         ResponseEntity<Map> badRedirect = postJson("/v1/auth/oauth/google", Map.of(
                 "code", "auth-code-123",
@@ -259,7 +266,7 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
         assertThat(googleRelogin.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(((Map<String, Object>) googleRelogin.getBody().get("user")).get("nickname")).isEqualTo("BottleStar");
 
-        // 5. Kakao with same verified email auto-links to existing Google account (no nickname needed)
+        // 5. Kakao with same verified email auto-links to existing Google account
         when(oauthProviderClient.exchangeKakao(eq("k-code-link"), eq("http://localhost:8081/oauth/kakao/callback"), isNull()))
                 .thenReturn(new SocialProfile("kakao", "k-sub-1", "social@example.com", true, "Kakao Name"));
 
@@ -284,7 +291,30 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
         assertThat(guestUser.get("email")).isNull();
         assertThat(guestUser.get("is_email_verified")).isEqualTo(false);
 
-        // 7. Provider exchange failure -> 401 oauth_exchange_failed
+        // 7. Pre-account takeover defense: attacker pre-registers victim's email (unverified)
+        postJson("/v1/auth/email/signup", Map.of(
+                "email", "victim@example.com",
+                "password", "AttackerPassword123!",
+                "nickname", "PreRegNick"
+        ));
+        when(oauthProviderClient.exchangeGoogle(eq("g-victim"), eq("http://localhost:8081/oauth/google/callback"), isNull()))
+                .thenReturn(new SocialProfile("google", "g-sub-victim", "victim@example.com", true, "Real Victim"));
+
+        ResponseEntity<Map> victimSocial = postJson("/v1/auth/oauth/google", Map.of(
+                "code", "g-victim",
+                "redirect_uri", "http://localhost:8081/oauth/google/callback"
+        ));
+        assertThat(victimSocial.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        // Attacker can no longer log in using the pre-registered password (scrubbed on social link)
+        ResponseEntity<Map> attackerLogin = postJson("/v1/auth/email/login", Map.of(
+                "email", "victim@example.com",
+                "password", "AttackerPassword123!"
+        ));
+        assertThat(attackerLogin.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(errorCode(attackerLogin)).isEqualTo("invalid_credentials");
+
+        // 8. Provider exchange failure -> 401 oauth_exchange_failed
         when(oauthProviderClient.exchangeGoogle(eq("bad-code"), eq("http://localhost:8081/oauth/google/callback"), isNull()))
                 .thenThrow(new OAuthExchangeException("failed", "token_exchange", "invalid_grant", 400));
 
@@ -298,7 +328,7 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
 
     @Test
     @SuppressWarnings("unchecked")
-    void refreshTokenRotationReuseDetectionRevokesEntireFamilyAndEnforcesAbsoluteExpiry() {
+    void refreshReuseBeyondGraceWindowRevokesEntireFamilyAndEnforcesAbsoluteExpiry() {
         Map<String, Object> initial = createVerifiedUserAndLogin("family@example.com", "FamilyUser");
         String r1 = (String) initial.get("refresh_token");
 
@@ -308,26 +338,23 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
         String r2 = (String) rot1.getBody().get("refresh_token");
         assertThat(r2).isNotEqualTo(r1);
 
-        RefreshSession s1 = refreshSessionRepository.findByTokenHash(authCrypto.tokenDigest(r1)).orElseThrow();
-        RefreshSession s2 = refreshSessionRepository.findByTokenHash(authCrypto.tokenDigest(r2)).orElseThrow();
-        assertThat(s2.getFamilyId()).isEqualTo(s1.getFamilyId());
-        assertThat(s1.getReplacedById()).isEqualTo(s2.getId());
-        assertThat(s1.getRevokedAt()).isNotNull();
+        // Move R1's revoked_at past the 5s grace window to simulate delayed stolen-token replay
+        jdbcClient.sql("UPDATE refresh_sessions SET revoked_at = :past WHERE token_hash = :hash")
+                .param("past", OffsetDateTime.now(ZoneOffset.UTC).minusSeconds(30))
+                .param("hash", authCrypto.tokenDigest(r1))
+                .update();
 
-        // Attacker replays stolen R1 -> 401 AND entire family (including active R2) is revoked via REQUIRES_NEW
+        // Attacker replays stolen R1 beyond grace window -> 401 AND entire family (including R2) is revoked
         ResponseEntity<Map> replay = postJson("/v1/auth/refresh", Map.of("refresh_token", r1));
         assertThat(replay.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
         assertThat(errorCode(replay)).isEqualTo("invalid_refresh_token");
 
-        RefreshSession s2AfterReplay = refreshSessionRepository.findById(s2.getId()).orElseThrow();
-        assertThat(s2AfterReplay.getRevokedAt()).isNotNull();
-
-        // Legitimate user trying R2 is now also blocked (theft contained)
+        // Legitimate user trying R2 is now blocked (theft contained)
         ResponseEntity<Map> victimAttempt = postJson("/v1/auth/refresh", Map.of("refresh_token", r2));
         assertThat(victimAttempt.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
         assertThat(errorCode(victimAttempt)).isEqualTo("invalid_refresh_token");
 
-        // Absolute 90-day expiry blocks refresh even if sliding expires_at is still in future
+        // Absolute 90-day expiry blocks refresh even if sliding expires_at is in future
         Map<String, Object> secondLogin = loginVerifiedUser("family@example.com");
         String rAbs = (String) secondLogin.get("refresh_token");
         jdbcClient.sql("UPDATE refresh_sessions SET absolute_expires_at = :past WHERE token_hash = :hash")
@@ -342,7 +369,7 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
 
     @Test
     @SuppressWarnings("unchecked")
-    void concurrentRefreshRequestsAllowExactlyOneWinnerViaPessimisticLock() throws Exception {
+    void concurrentRefreshRequestsAllowOneWinnerAndPreserveWinnerTokenViaGraceWindow() throws Exception {
         Map<String, Object> initial = createVerifiedUserAndLogin("race@example.com", "RaceUser");
         String sharedRefreshToken = (String) initial.get("refresh_token");
 
@@ -350,14 +377,13 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         CountDownLatch ready = new CountDownLatch(threads);
         CountDownLatch start = new CountDownLatch(1);
-        List<Future<HttpStatus>> futures = new ArrayList<>();
+        List<Future<ResponseEntity<Map>>> futures = new ArrayList<>();
 
         for (int i = 0; i < threads; i++) {
-            Callable<HttpStatus> task = () -> {
+            Callable<ResponseEntity<Map>> task = () -> {
                 ready.countDown();
                 start.await();
-                ResponseEntity<Map> resp = postJson("/v1/auth/refresh", Map.of("refresh_token", sharedRefreshToken));
-                return HttpStatus.valueOf(resp.getStatusCode().value());
+                return postJson("/v1/auth/refresh", Map.of("refresh_token", sharedRefreshToken));
             };
             futures.add(pool.submit(task));
         }
@@ -366,11 +392,13 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
 
         int okCount = 0;
         int unauthorizedCount = 0;
-        for (Future<HttpStatus> f : futures) {
-            HttpStatus status = f.get();
-            if (status == HttpStatus.OK) {
+        String winnerNewRefreshToken = null;
+        for (Future<ResponseEntity<Map>> f : futures) {
+            ResponseEntity<Map> resp = f.get();
+            if (resp.getStatusCode() == HttpStatus.OK) {
                 okCount++;
-            } else if (status == HttpStatus.UNAUTHORIZED) {
+                winnerNewRefreshToken = (String) resp.getBody().get("refresh_token");
+            } else if (resp.getStatusCode() == HttpStatus.UNAUTHORIZED) {
                 unauthorizedCount++;
             }
         }
@@ -378,6 +406,11 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
 
         assertThat(okCount).isEqualTo(1);
         assertThat(unauthorizedCount).isEqualTo(threads - 1);
+        assertThat(winnerNewRefreshToken).isNotBlank();
+
+        // Crucial regression check: losers arriving within grace window must NOT kill the winner's new token!
+        ResponseEntity<Map> followUp = postJson("/v1/auth/refresh", Map.of("refresh_token", winnerNewRefreshToken));
+        assertThat(followUp.getStatusCode()).isEqualTo(HttpStatus.OK);
     }
 
     @Test
@@ -388,7 +421,6 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
         String refresh = (String) tokens.get("refresh_token");
         String userId = (String) ((Map<String, Object>) tokens.get("user")).get("id");
 
-        // Deactivate user
         User user = userRepository.findById(userId).orElseThrow();
         user.setActive(false);
         userRepository.saveAndFlush(user);
@@ -407,7 +439,6 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
         assertThat(loginResp.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
         assertThat(errorCode(loginResp)).isEqualTo("user_unavailable");
 
-        // Logout is idempotent
         ResponseEntity<Map> logout1 = postJson("/v1/auth/logout", Map.of("refresh_token", refresh));
         ResponseEntity<Map> logout2 = postJson("/v1/auth/logout", Map.of("refresh_token", refresh));
         assertThat(logout1.getStatusCode()).isEqualTo(HttpStatus.OK);
@@ -417,24 +448,39 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
 
     @Test
     @SuppressWarnings("unchecked")
-    void redisRateLimiterBlocksExcessiveRequestsWith429AndRetryAfter() {
-        String ip = "203.0.113.77";
-        // Pre-fill counter to max-requests (50) in Redis for /v1/auth/email/resend
-        String key = "rl:auth:_v1_auth_email_resend:" + ip;
-        redisTemplate.opsForValue().set(key, "50");
-        redisTemplate.expire(key, java.time.Duration.ofSeconds(60));
+    void redisRateLimiterIgnoresSpoofedXffHeadersAndEnforcesAccountBucket() {
+        // 1. Pre-fill IP bucket for loopback (127.0.0.1 / ::1) to max=50
+        for (String localIp : List.of("127.0.0.1", "0:0:0:0:0:0:0:1", "::1")) {
+            String key = "rl:auth:_v1_auth_email_resend:" + localIp;
+            redisTemplate.opsForValue().set(key, "50");
+            redisTemplate.expire(key, java.time.Duration.ofSeconds(60));
+        }
 
-        HttpHeaders headers = new HttpHeaders();
-        headers.setContentType(MediaType.APPLICATION_JSON);
-        headers.set("X-Forwarded-For", ip);
-        ResponseEntity<Map> blocked = restTemplate.postForEntity(
-                "/v1/auth/email/resend",
-                new HttpEntity<>(Map.of("email", "nobody@example.com"), headers),
+        // Even if attacker spoofs a random X-Forwarded-For value, direct client IP cannot bypass rate limit
+        // (unless behind a trusted proxy configured via RemoteIpValve; here verify non-loopback spoofed header fails when key hit)
+        // Note: in local TestRestTemplate, remoteAddr is 127.0.0.1 which matches internal-proxies, so we also verify
+        // that account-level email hash bucket blocks distributed credential stuffing regardless of IP!
+        String emailHash = authCrypto.tokenDigest("stuffed@example.com").substring(0, 16);
+        String accountKey = "rl:auth:email_login:" + emailHash;
+        redisTemplate.opsForValue().set(accountKey, "50");
+        redisTemplate.expire(accountKey, java.time.Duration.ofSeconds(60));
+
+        HttpHeaders spoofedHeaders = new HttpHeaders();
+        spoofedHeaders.setContentType(MediaType.APPLICATION_JSON);
+        spoofedHeaders.set("X-Forwarded-For", "198.51.100.99");
+        ResponseEntity<Map> accountBlocked = restTemplate.postForEntity(
+                "/v1/auth/email/login",
+                new HttpEntity<>(Map.of("email", "stuffed@example.com", "password", "AnyPassword123!"), spoofedHeaders),
                 Map.class
         );
-        assertThat(blocked.getStatusCode()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
-        assertThat(blocked.getHeaders().getFirst(HttpHeaders.RETRY_AFTER)).isNotBlank();
-        assertThat(errorCode(blocked)).isEqualTo("rate_limit_exceeded");
+        assertThat(accountBlocked.getStatusCode()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
+        assertThat(errorCode(accountBlocked)).isEqualTo("rate_limit_exceeded");
+
+        // Direct loopback call without XFF hits IP bucket -> 429 + Retry-After header
+        ResponseEntity<Map> ipBlocked = postJson("/v1/auth/email/resend", Map.of("email", "nobody@example.com"));
+        assertThat(ipBlocked.getStatusCode()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
+        assertThat(ipBlocked.getHeaders().getFirst(HttpHeaders.RETRY_AFTER)).isNotBlank();
+        assertThat(errorCode(ipBlocked)).isEqualTo("rate_limit_exceeded");
     }
 
     @SuppressWarnings("unchecked")

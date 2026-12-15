@@ -9,7 +9,6 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.time.OffsetDateTime;
-import java.util.List;
 import java.util.Optional;
 
 public interface RefreshSessionRepository extends JpaRepository<RefreshSession, String> {
@@ -18,11 +17,13 @@ public interface RefreshSessionRepository extends JpaRepository<RefreshSession, 
     @Query("SELECT rs FROM RefreshSession rs WHERE rs.tokenHash = :tokenHash")
     Optional<RefreshSession> findForUpdateByTokenHash(@Param("tokenHash") String tokenHash);
 
-    Optional<RefreshSession> findByTokenHash(String tokenHash);
-
-    List<RefreshSession> findAllByFamilyId(String familyId);
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE RefreshSession rs SET rs.revokedAt = :now "
+            + "WHERE (rs.familyId = :familyId OR (rs.familyId IS NULL AND rs.id = :familyId)) "
+            + "AND rs.revokedAt IS NULL")
+    int revokeActiveByFamilyId(@Param("familyId") String familyId, @Param("now") OffsetDateTime now);
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
-    @Query("UPDATE RefreshSession rs SET rs.revokedAt = :now WHERE rs.familyId = :familyId AND rs.revokedAt IS NULL")
-    int revokeActiveByFamilyId(@Param("familyId") String familyId, @Param("now") OffsetDateTime now);
+    @Query("UPDATE RefreshSession rs SET rs.revokedAt = :now WHERE rs.userId = :userId AND rs.revokedAt IS NULL")
+    int revokeActiveByUserId(@Param("userId") String userId, @Param("now") OffsetDateTime now);
 }

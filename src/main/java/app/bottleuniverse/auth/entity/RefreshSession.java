@@ -19,7 +19,8 @@ public class RefreshSession {
     @Column(name = "user_id", length = 36, nullable = false)
     private String userId;
 
-    @Column(name = "family_id", length = 36, nullable = false)
+    // Nullable during expand phase for zero-downtime co-running/rollback with FastAPI.
+    @Column(name = "family_id", length = 36)
     private String familyId;
 
     @Column(name = "token_hash", length = 64, nullable = false, unique = true)
@@ -28,7 +29,8 @@ public class RefreshSession {
     @Column(name = "expires_at", nullable = false)
     private OffsetDateTime expiresAt;
 
-    @Column(name = "absolute_expires_at", nullable = false)
+    // Nullable during expand phase for zero-downtime co-running/rollback with FastAPI.
+    @Column(name = "absolute_expires_at")
     private OffsetDateTime absoluteExpiresAt;
 
     @Column(name = "revoked_at")
@@ -65,19 +67,27 @@ public class RefreshSession {
             RefreshSession previous,
             String tokenHash,
             OffsetDateTime now,
-            OffsetDateTime slidingExpiresAt
+            OffsetDateTime slidingExpiresAt,
+            int absoluteDaysFallback
     ) {
+        OffsetDateTime effectiveAbs = previous.effectiveAbsoluteExpiresAt(absoluteDaysFallback);
         RefreshSession next = new RefreshSession();
         next.id = UUID.randomUUID().toString();
-        next.familyId = previous.familyId;
+        next.familyId = previous.effectiveFamilyId();
         next.userId = previous.userId;
         next.tokenHash = tokenHash;
         next.createdAt = now;
-        next.absoluteExpiresAt = previous.absoluteExpiresAt;
-        next.expiresAt = slidingExpiresAt.isAfter(previous.absoluteExpiresAt)
-                ? previous.absoluteExpiresAt
-                : slidingExpiresAt;
+        next.absoluteExpiresAt = effectiveAbs;
+        next.expiresAt = slidingExpiresAt.isAfter(effectiveAbs) ? effectiveAbs : slidingExpiresAt;
         return next;
+    }
+
+    public String effectiveFamilyId() {
+        return familyId != null ? familyId : id;
+    }
+
+    public OffsetDateTime effectiveAbsoluteExpiresAt(int absoluteDaysFallback) {
+        return absoluteExpiresAt != null ? absoluteExpiresAt : createdAt.plusDays(absoluteDaysFallback);
     }
 
     public void revokeAndReplace(OffsetDateTime now, String replacementId) {

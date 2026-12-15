@@ -5,29 +5,33 @@ import app.bottleuniverse.auth.security.AuthenticatedUser;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 
 public final class AuthDtos {
+
+    // Requires a domain with TLD (aligned with pydantic EmailStr; rejects "a@b").
+    public static final String STRICT_EMAIL_REGEX = "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$";
 
     private AuthDtos() {
     }
 
     public record EmailSignupRequest(
-            @NotBlank @Email String email,
-            @NotBlank @Size(min = 10, max = 128) String password,
+            @NotBlank @Email(regexp = STRICT_EMAIL_REGEX) String email,
+            @NotNull @Size(min = 10, max = 128) String password,
             @NotBlank @Size(min = 2, max = 20) String nickname,
             @Size(min = 1, max = 100) String displayName
     ) {
     }
 
     public record EmailLoginRequest(
-            @NotBlank @Email String email,
-            @NotBlank @Size(min = 1, max = 128) String password
+            @NotBlank @Email(regexp = STRICT_EMAIL_REGEX) String email,
+            @NotNull @Size(min = 1, max = 128) String password
     ) {
     }
 
     public record ResendVerificationRequest(
-            @NotBlank @Email String email
+            @NotBlank @Email(regexp = STRICT_EMAIL_REGEX) String email
     ) {
     }
 

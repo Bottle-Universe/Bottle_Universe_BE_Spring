@@ -2,15 +2,25 @@ package app.bottleuniverse.auth;
 
 import app.bottleuniverse.auth.config.AuthProperties;
 import app.bottleuniverse.auth.security.AuthCrypto;
+import app.bottleuniverse.auth.security.AuthRateLimitFilter;
+import app.bottleuniverse.auth.security.AuthRateLimiter;
 import app.bottleuniverse.auth.security.JwtTokenProvider;
 import app.bottleuniverse.common.error.ApiException;
 import app.bottleuniverse.common.error.ErrorCode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.servlet.FilterChain;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
 
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * Python {@code pwdlib} Argon2id 해시 및 {@code PyJWT} HS256 토큰과의 암호학적 상호 호환성 +
@@ -31,14 +41,17 @@ public class AuthCryptoParityTest {
     private final AuthCrypto crypto = new AuthCrypto();
 
     @Test
-    void verifiesRealPythonPwdlibArgon2idHashWithoutPrefix() {
+    void verifiesRealPythonPwdlibArgon2idHashAndMatchesExactCostParameters() {
         assertThat(crypto.verifyPassword("WhiskyLover2026!", PYTHON_PWDLIB_ARGON2_HASH)).isTrue();
         assertThat(crypto.verifyPassword("WrongPassword123!", PYTHON_PWDLIB_ARGON2_HASH)).isFalse();
         assertThat(crypto.verifyPassword("Anything", null)).isFalse();
+        assertThat(crypto.verifyPassword("Anything", "corrupted-not-phc")).isFalse();
 
+        // Both Java-generated hashes and dummy hash must match Python pwdlib parameters (m=65536,t=3,p=4)
         String javaHash = crypto.hashPassword("JavaGenerated2026!");
-        assertThat(javaHash).startsWith("$argon2id$");
+        assertThat(javaHash).startsWith("$argon2id$v=19$m=65536,t=3,p=4$");
         assertThat(javaHash).doesNotStartWith("{argon2}");
+        assertThat(crypto.dummyHashForTesting()).startsWith("$argon2id$v=19$m=65536,t=3,p=4$");
         assertThat(crypto.verifyPassword("JavaGenerated2026!", javaHash)).isTrue();
     }
 
@@ -61,9 +74,9 @@ public class AuthCryptoParityTest {
     }
 
     @Test
-    void normalizesNicknameWithNfkcAndRejectsInvalidCharacters() {
-        // Full-width ASCII characters normalize via NFKC to half-width and lowercase key
-        AuthCrypto.NormalizedNickname fullWidth = crypto.normalizeNickname("　Ｂｏｔｔｌｅ_123 ");
+    void normalizesNicknameWithNfkcUnicodeStripAndRejectsInvalidCharacters() {
+        // Full-width ASCII + Unicode whitespace (U+2028) normalize via NFKC + strip()
+        AuthCrypto.NormalizedNickname fullWidth = crypto.normalizeNickname("\u2028　Ｂｏｔｔｌｅ_123 ");
         assertThat(fullWidth.value()).isEqualTo("Bottle_123");
         assertThat(fullWidth.key()).isEqualTo("bottle_123");
 
@@ -78,12 +91,21 @@ public class AuthCryptoParityTest {
     }
 
     @Test
-    void productionGuardRejectsDevSecretAndInsecureRedirectUri() {
+    void securityGuardsEnforceSecretBytesEverywhereAndSmtpInProduction() {
+        // Even in development, < 32 UTF-8 bytes secret must fail fast
+        AuthProperties shortSecretProps = new AuthProperties();
+        shortSecretProps.setJwtSecret("too-short-secret");
+        assertThatThrownBy(() -> shortSecretProps.assertSafe("development"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("32 UTF-8 bytes");
+
+        // Production rejects dev secret
         AuthProperties props = new AuthProperties();
         assertThatThrownBy(() -> props.assertSafe("production"))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("JWT_SECRET");
 
+        // Production rejects HTTP redirect URI
         props.setJwtSecret("prod-strong-random-secret-key-at-least-32-chars-0123456789");
         props.setEmailVerificationUrl("https://auth.bottleuniverse.app/verify");
         props.setGoogleClientId("google-client-id");
@@ -92,7 +114,34 @@ public class AuthCryptoParityTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("HTTPS");
 
+        // Production rejects console email backend / missing SMTP_HOST
         props.setGoogleRedirectUris(List.of("https://auth.bottleuniverse.app/oauth/google/callback"));
+        assertThatThrownBy(() -> props.assertSafe("production"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("SMTP_HOST");
+
+        props.setEmailBackend("smtp");
+        props.setSmtpHost("smtp.example.com");
         props.assertSafe("production");
+    }
+
+    @Test
+    void rateLimitFilterNeverTrustsRawXForwardedForHeaderDirectly() throws Exception {
+        AuthRateLimiter limiter = Mockito.mock(AuthRateLimiter.class);
+        when(limiter.check(eq("_v1_auth_email_login"), eq("203.0.113.10")))
+                .thenReturn(new AuthRateLimiter.RateLimitDecision(false, 0, 42));
+
+        AuthRateLimitFilter filter = new AuthRateLimitFilter(limiter, new ObjectMapper());
+        MockHttpServletRequest req = new MockHttpServletRequest("POST", "/v1/auth/email/login");
+        req.setRemoteAddr("203.0.113.10");
+        req.addHeader("X-Forwarded-For", "198.51.100.1, 198.51.100.2");
+        MockHttpServletResponse resp = new MockHttpServletResponse();
+        FilterChain chain = Mockito.mock(FilterChain.class);
+
+        filter.doFilter(req, resp, chain);
+
+        verify(limiter).check("_v1_auth_email_login", "203.0.113.10");
+        assertThat(resp.getStatus()).isEqualTo(429);
+        assertThat(resp.getHeader("Retry-After")).isEqualTo("42");
     }
 }

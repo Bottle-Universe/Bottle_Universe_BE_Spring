@@ -110,8 +110,10 @@ class Phase0FoundationIntegrationTest extends PostgresRedisTestcontainersBase {
                 )
                 """).update();
         jdbcClient.sql("""
-                INSERT INTO legacy_alembic_sim.refresh_sessions (id, user_id, token_hash, expires_at, created_at)
-                VALUES ('sess-legacy-1', 'user-1', repeat('a', 64), NOW() + INTERVAL '30 days', NOW())
+                INSERT INTO legacy_alembic_sim.refresh_sessions (id, user_id, token_hash, expires_at, revoked_at, replaced_by_id, created_at)
+                VALUES
+                    ('sess-legacy-root', 'user-1', repeat('a', 64), NOW() + INTERVAL '30 days', NOW() - INTERVAL '1 day', 'sess-legacy-child', NOW() - INTERVAL '2 days'),
+                    ('sess-legacy-child', 'user-1', repeat('b', 64), NOW() + INTERVAL '30 days', NULL, NULL, NOW() - INTERVAL '1 day')
                 """).update();
 
         Flyway legacyFlyway = Flyway.configure()
@@ -129,9 +131,19 @@ class Phase0FoundationIntegrationTest extends PostgresRedisTestcontainersBase {
                 .query(String.class).single();
         assertThat(preservedName).isEqualTo("Ardbeg 10");
 
-        String backfilledFamily = jdbcClient.sql("SELECT family_id FROM " + legacySchema + ".refresh_sessions WHERE id = 'sess-legacy-1'")
+        // Recursive CTE must backfill rotated legacy chain to its root session id
+        String childFamily = jdbcClient.sql("SELECT family_id FROM " + legacySchema + ".refresh_sessions WHERE id = 'sess-legacy-child'")
                 .query(String.class).single();
-        assertThat(backfilledFamily).isEqualTo("sess-legacy-1");
+        assertThat(childFamily).isEqualTo("sess-legacy-root");
+
+        // Expand-phase rollback compatibility: FastAPI-style INSERT omitting family_id & absolute_expires_at succeeds
+        jdbcClient.sql("""
+                INSERT INTO legacy_alembic_sim.refresh_sessions (id, user_id, token_hash, expires_at, created_at)
+                VALUES ('sess-fastapi-rollback', 'user-1', repeat('c', 64), NOW() + INTERVAL '30 days', NOW())
+                """).update();
+        Long insertedCount = jdbcClient.sql("SELECT COUNT(*) FROM " + legacySchema + ".refresh_sessions WHERE id = 'sess-fastapi-rollback'")
+                .query(Long.class).single();
+        assertThat(insertedCount).isEqualTo(1L);
 
         String alembicRev = jdbcClient.sql("SELECT version_num FROM " + legacySchema + ".alembic_version")
                 .query(String.class).single();

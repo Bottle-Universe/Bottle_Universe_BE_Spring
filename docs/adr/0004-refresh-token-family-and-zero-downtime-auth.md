@@ -29,10 +29,11 @@
 - **HS256 JWT**: `JWT_SECRET`을 Base64 디코딩하지 않고 `StandardCharsets.UTF_8` 바이트로 직접 HMAC-SHA256 키를 생성한다.
 - **Optional Auth 401 엄격 분기**: `JwtAuthenticationFilter`는 공개/토큰 발급 경로를 제외한 모든 경로에서 `Authorization` 헤더가 **없을 때만** 익명 통과시키고, 헤더가 **존재하면서 검증 실패하면 즉시 `401 invalid_access_token`**, 비활성 회원이면 **`403 user_unavailable`**을 반환한다.
 
-### 2.2 Refresh Session Family 탈취 감지 + `REQUIRES_NEW` 독립 커밋
-- Flyway `V2__refresh_session_family_and_security.sql`로 `refresh_sessions`에 `family_id VARCHAR(36)`과 `absolute_expires_at TIMESTAMPTZ`(기존 행 `id` 및 `created_at + 90 days` 자동 백필)를 추가한다.
-- `/v1/auth/refresh`는 `SELECT ... FROM refresh_sessions WHERE token_hash = :hash FOR UPDATE` 비관적 잠금으로 동일 토큰의 동시 갱신을 직렬화한다.
-- 이미 `revoked_at IS NOT NULL && replaced_by_id IS NOT NULL`인 회전 완료 토큰이 재제출되면, 별도 빈 `RefreshFamilyRevoker#revokeEntireFamily(...)`를 **`@Transactional(propagation = Propagation.REQUIRES_NEW)`**로 호출해 해당 `family_id`의 모든 활성 세션을 즉시 커밋 폐기한 뒤 `401 invalid_refresh_token`을 던진다.
+### 2.2 Refresh Session Family 탈취 감지 + Grace Window(5초) + 커넥션 1개 분리
+- Flyway `V2__refresh_session_family_and_security.sql`은 Expand/Contract 패턴으로 `family_id`, `absolute_expires_at`을 nullable 추가하고, 재귀 CTE로 기존 회전 체인의 루트 `family_id`까지 백필하여 FastAPI 롤백·병행 운영과 100% 호환되게 유지한다.
+- `/v1/auth/refresh`는 `SELECT ... FROM refresh_sessions WHERE token_hash = :hash FOR UPDATE` 비관적 잠금으로 동시 갱신을 직렬화한다.
+- 이미 회전된 토큰이 재제출되었을 때 `revoked_at`으로부터 **5초 Grace Window** 이내면 동시 탭/모바일 재시도로 간주해 패밀리를 유지한 채 `401`만 반환하고, Grace Window 초과 시에는 바깥 트랜잭션·행 잠금을 먼저 해제한 뒤 단일 커넥션으로 `RefreshFamilyRevoker#revokeEntireFamily(...)`를 커밋해 전체 패밀리를 폐기한다.
+- 미인증 이메일 계정에 검증된 소셜 계정이 자동 연결될 때는 기존 비밀번호 해시와 미사용 토큰을 즉시 제거해 Pre-Account Takeover를 차단한다.
 
 ### 2.3 외부 I/O 트랜잭션 분리 & Redis Lua Rate Limiting
 - OAuth 코드 교환(`RestClient`, 5s/10s 타임아웃)과 SMTP 메일 발송은 `TransactionTemplate` 경계 밖에서 실행하여 외부 지연이 HikariCP DB 커넥션을 점유하지 않게 한다.

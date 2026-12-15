@@ -67,7 +67,12 @@
 
 ---
 
-## 5. 예상과 달랐던 점 & 개선 기록
+## 5. 예상과 달랐던 점 & 코드 리뷰 반영(Hardening) 기록
 
-- `AuthProperties.assertSafe(env)`가 인자로 받은 `env` 대신 필드 `appEnv`를 참조해 개발 기본 Kakao HTTP URL을 production 검증에 섞는 버그를 단위 테스트(`AuthCryptoParityTest`)가 즉시 포착하여 `redirectUrisFor(provider, env)` 오버로드로 수정했다.
-- Java `record`의 `boolean emailVerified` 필드는 Jackson `SNAKE_CASE` 전략에서 `email_verified`로 직렬화되므로, FastAPI 계약 `is_email_verified`를 지키기 위해 `UserResponse`에 `@JsonProperty("is_email_verified")`를 명시했다.
+- **코드 리뷰 봇(P1 5건 · P2 4건 · P3 4건) 전수 반영**:
+  1. **V2 Expand/Contract 무중단 롤백 호환**: `family_id`/`absolute_expires_at`을 nullable로 유지(Java 폴백)하고 재귀 CTE로 레거시 회전 체인의 루트 `family_id`를 백필해, V2 적용 후에도 FastAPI 롤백·병행 INSERT가 100% 동작하도록 검증.
+  2. **동시 Refresh Grace Window(5초) + 커넥션 1개 분리**: 동시 경합에서 패배한 요청이 5초 Grace 내 도착하면 패밀리를 폐기하지 않아 승자 토큰을 보호하고, Grace 초과 탈취 재사용만 바깥 트랜잭션·행 잠금 해제 후 별도 단일 트랜잭션으로 폐기해 Hikari 커넥션 2중 점유/교착을 제거.
+  3. **Argon2id 파라미터 일치(`m=65536, t=3, p=4`) + Semaphore**: Python `pwdlib`과 동일한 비용 파라미터로 계정 열거 타이밍 오라클을 제거하고, 가상 스레드 환경 OOM 방지를 위해 동시 Argon2 실행 수를 CPU 코어 기준 `Semaphore`로 제한.
+  4. **XFF 스푸핑 차단 & 이중 Rate Limit**: Tomcat `RemoteIpValve`(`server.forward-headers-strategy=native`) + `request.getRemoteAddr()`만 신뢰하고, 로그인·재발송에 정규화 이메일 해시 버킷을 추가해 분산 크리덴셜 스터핑 방어.
+  5. **Pre-Account Takeover 차단 & SMTP/Actuator 정리**: 미인증 이메일 계정에 소셜 자동 연결 시 사전 등록된 비밀번호·토큰을 즉시 제거하고, `spring.mail.*` 10초 타임아웃·production SMTP 가드 및 `management.health.mail.enabled=false`를 반영.
+- **검증**: 누락 테스트 6건 포함 총 **27/27 테스트 통과** (`AuthCryptoParityTest` 5/5, `AuthIntegrationTest` 7/7, Phase 0 회귀 15/15).

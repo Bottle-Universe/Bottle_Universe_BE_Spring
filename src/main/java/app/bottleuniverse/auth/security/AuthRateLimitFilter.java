@@ -14,11 +14,18 @@ import org.springframework.web.filter.OncePerRequestFilter;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
- * 민감 인증 엔드포인트(로그인·가입·재발송·인증·OAuth·갱신)에 대한 Redis 기반 Rate Limit 필터.
+ * 민감 인증 엔드포인트에 대한 Redis 기반 IP Rate Limit 필터.
+ *
+ * <p>클라이언트 스푸핑 방지를 위해 {@code X-Forwarded-For}를 직접 신뢰하지 않고,
+ * Tomcat {@code RemoteIpValve}({@code server.forward-headers-strategy=native})가
+ * 신뢰 프록시 대역 검증을 마친 {@link HttpServletRequest#getRemoteAddr()}만 사용한다.
  */
 public class AuthRateLimitFilter extends OncePerRequestFilter {
+
+    private static final Pattern SAFE_IP_CHARS = Pattern.compile("^[0-9a-fA-F:.]{2,45}$");
 
     private static final Set<String> PROTECTED_PATHS = Set.of(
             "/v1/auth/email/signup",
@@ -51,7 +58,7 @@ public class AuthRateLimitFilter extends OncePerRequestFilter {
             FilterChain filterChain
     ) throws ServletException, IOException {
         String bucket = request.getRequestURI().replace('/', '_');
-        String clientIp = extractClientIp(request);
+        String clientIp = sanitizeRemoteAddr(request.getRemoteAddr());
         AuthRateLimiter.RateLimitDecision decision = rateLimiter.check(bucket, clientIp);
         if (!decision.allowed()) {
             response.setStatus(ErrorCode.RATE_LIMIT_EXCEEDED.status().value());
@@ -64,11 +71,10 @@ public class AuthRateLimitFilter extends OncePerRequestFilter {
         filterChain.doFilter(request, response);
     }
 
-    private String extractClientIp(HttpServletRequest request) {
-        String forwarded = request.getHeader("X-Forwarded-For");
-        if (forwarded != null && !forwarded.isBlank()) {
-            return forwarded.split(",")[0].trim();
+    private String sanitizeRemoteAddr(String remoteAddr) {
+        if (remoteAddr == null || !SAFE_IP_CHARS.matcher(remoteAddr).matches()) {
+            return "unknown";
         }
-        return request.getRemoteAddr() != null ? request.getRemoteAddr() : "unknown";
+        return remoteAddr;
     }
 }

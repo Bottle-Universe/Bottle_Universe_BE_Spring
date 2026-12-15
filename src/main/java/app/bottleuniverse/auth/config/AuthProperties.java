@@ -5,12 +5,14 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Set;
 
 /**
  * 인증·JWT·OAuth·이메일·Rate Limit 설정.
- * production 환경에서는 개발용 JWT secret, 비-HTTPS redirect URI 등을 기동 시점에 차단한다.
+ * 모든 환경에서 JWT secret의 UTF-8 바이트 길이(>= 32)를 기동 시 검증하며,
+ * production 환경에서는 개발 시크릿, 비-HTTPS redirect URI, console 이메일 백엔드를 차단한다.
  */
 @ConfigurationProperties(prefix = "app.auth")
 public class AuthProperties {
@@ -30,10 +32,12 @@ public class AuthProperties {
     private int accessTokenMinutes = 15;
     private int refreshTokenDays = 30;
     private int refreshAbsoluteDays = 90;
+    private int refreshReuseGraceSeconds = 5;
     private int emailVerificationHours = 24;
     private String emailVerificationUrl = "bottleuniverse://verify";
     private String emailBackend = "console";
     private String emailFrom = "no-reply@bottle-universe.local";
+    private String smtpHost = "";
     private String googleClientId = "";
     private String googleClientSecret = "";
     private List<String> googleRedirectUris = List.of();
@@ -51,9 +55,12 @@ public class AuthProperties {
     }
 
     public void assertSafe(String env) {
+        if (jwtSecret == null || jwtSecret.getBytes(StandardCharsets.UTF_8).length < 32) {
+            throw new IllegalStateException("JWT_SECRET must be at least 32 UTF-8 bytes in all environments");
+        }
         boolean production = "production".equalsIgnoreCase(env);
-        if (production && (jwtSecret == null || jwtSecret.length() < 32 || DEVELOPMENT_JWT_SECRET.equals(jwtSecret))) {
-            throw new IllegalStateException("JWT_SECRET must be a non-development secret of at least 32 characters in production");
+        if (production && DEVELOPMENT_JWT_SECRET.equals(jwtSecret)) {
+            throw new IllegalStateException("JWT_SECRET must not use the development secret in production");
         }
         if (production && hasText(googleClientId) && redirectUrisFor("google", env).isEmpty()) {
             throw new IllegalStateException("GOOGLE_REDIRECT_URIS is required in production when GOOGLE_CLIENT_ID is set");
@@ -74,6 +81,9 @@ public class AuthProperties {
         if (parsedVerify.getRawQuery() != null && !parsedVerify.getRawQuery().isEmpty()) {
             throw new IllegalArgumentException("EMAIL_VERIFICATION_URL must not include a query");
         }
+        if (production && (!"smtp".equalsIgnoreCase(emailBackend) || !hasText(smtpHost))) {
+            throw new IllegalStateException("Production email verification requires EMAIL_BACKEND=smtp and SMTP_HOST");
+        }
     }
 
     public List<String> redirectUrisFor(String provider) {
@@ -83,7 +93,7 @@ public class AuthProperties {
     public List<String> redirectUrisFor(String provider, String env) {
         List<String> configured = "google".equals(provider) ? googleRedirectUris : kakaoRedirectUris;
         List<String> cleaned = configured == null ? List.of() : configured.stream()
-                .map(String::trim)
+                .map(String::strip)
                 .filter(s -> !s.isEmpty())
                 .toList();
         if (!cleaned.isEmpty()) {
@@ -146,6 +156,14 @@ public class AuthProperties {
         this.refreshAbsoluteDays = refreshAbsoluteDays;
     }
 
+    public int getRefreshReuseGraceSeconds() {
+        return refreshReuseGraceSeconds;
+    }
+
+    public void setRefreshReuseGraceSeconds(int refreshReuseGraceSeconds) {
+        this.refreshReuseGraceSeconds = refreshReuseGraceSeconds;
+    }
+
     public int getEmailVerificationHours() {
         return emailVerificationHours;
     }
@@ -176,6 +194,14 @@ public class AuthProperties {
 
     public void setEmailFrom(String emailFrom) {
         this.emailFrom = emailFrom;
+    }
+
+    public String getSmtpHost() {
+        return smtpHost;
+    }
+
+    public void setSmtpHost(String smtpHost) {
+        this.smtpHost = smtpHost;
     }
 
     public String getGoogleClientId() {

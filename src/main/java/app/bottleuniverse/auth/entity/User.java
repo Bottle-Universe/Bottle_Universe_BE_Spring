@@ -106,6 +106,10 @@ public class User {
         return passwordHash;
     }
 
+    public void clearPasswordHash() {
+        this.passwordHash = null;
+    }
+
     public String getDisplayName() {
         return displayName;
     }

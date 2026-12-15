@@ -35,13 +35,16 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
     private static final String BEARER_PREFIX = "Bearer ";
 
-    private static final Set<String> SKIP_PREFIXES = Set.of(
+    private static final Set<String> SKIP_EXACT_PATHS = Set.of(
             "/health",
-            "/actuator/",
-            "/v1/auth/email/",
-            "/v1/auth/oauth/",
             "/v1/auth/refresh",
             "/v1/auth/logout"
+    );
+
+    private static final Set<String> SKIP_PREFIXES = Set.of(
+            "/actuator/",
+            "/v1/auth/email/",
+            "/v1/auth/oauth/"
     );
 
     private final JwtTokenProvider jwtTokenProvider;
@@ -61,8 +64,11 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String uri = request.getRequestURI();
+        if (SKIP_EXACT_PATHS.contains(uri)) {
+            return true;
+        }
         for (String prefix : SKIP_PREFIXES) {
-            if (uri.equals(prefix) || uri.startsWith(prefix)) {
+            if (uri.startsWith(prefix)) {
                 return true;
             }
         }

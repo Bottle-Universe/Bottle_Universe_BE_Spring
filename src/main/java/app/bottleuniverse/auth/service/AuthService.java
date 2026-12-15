@@ -15,6 +15,7 @@ import app.bottleuniverse.auth.repository.RefreshSessionRepository;
 import app.bottleuniverse.auth.repository.SocialAccountRepository;
 import app.bottleuniverse.auth.repository.UserRepository;
 import app.bottleuniverse.auth.security.AuthCrypto;
+import app.bottleuniverse.auth.security.AuthRateLimiter;
 import app.bottleuniverse.auth.security.JwtTokenProvider;
 import app.bottleuniverse.common.error.ApiException;
 import app.bottleuniverse.common.error.ErrorCode;
@@ -24,6 +25,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Optional;
@@ -31,8 +33,13 @@ import java.util.Optional;
 /**
  * 이메일·Google/Kakao OAuth·JWT·Refresh Session Family 인증 핵심 서비스.
  *
- * <p>외부 I/O(SMTP 메일 발송, OAuth 코드 교환)는 DB 트랜잭션 경계 밖에서 실행하여
- * 커넥션 풀 점유를 방지한다.
+ * <ul>
+ *   <li>외부 I/O(SMTP, OAuth 코드 교환)는 DB 트랜잭션 경계 밖에서 실행</li>
+ *   <li>동시 Refresh 경합은 {@code FOR UPDATE} + Grace Window(기본 5초)로 승자 토큰을 보호하고,
+ *       Grace 이후 재사용만 커넥션 1개 분리 트랜잭션으로 패밀리 전체 폐기</li>
+ *   <li>미인증 이메일 계정에 소셜 자동 연결 시 기존 비밀번호 해시를 무효화해 Pre-Account Takeover 차단</li>
+ *   <li>로그인·재발송에 정규화 이메일 해시 단위 Redis Rate Limit 이중 적용</li>
+ * </ul>
  */
 @Service
 public class AuthService {
@@ -47,6 +54,7 @@ public class AuthService {
     private final AuthCrypto authCrypto;
     private final JwtTokenProvider jwtTokenProvider;
     private final AuthProperties authProperties;
+    private final AuthRateLimiter authRateLimiter;
     private final OAuthProviderClient oauthProviderClient;
     private final VerificationMailer verificationMailer;
     private final TransactionTemplate transactionTemplate;
@@ -60,6 +68,7 @@ public class AuthService {
             AuthCrypto authCrypto,
             JwtTokenProvider jwtTokenProvider,
             AuthProperties authProperties,
+            AuthRateLimiter authRateLimiter,
             OAuthProviderClient oauthProviderClient,
             VerificationMailer verificationMailer,
             TransactionTemplate transactionTemplate
@@ -72,9 +81,16 @@ public class AuthService {
         this.authCrypto = authCrypto;
         this.jwtTokenProvider = jwtTokenProvider;
         this.authProperties = authProperties;
+        this.authRateLimiter = authRateLimiter;
         this.oauthProviderClient = oauthProviderClient;
         this.verificationMailer = verificationMailer;
         this.transactionTemplate = transactionTemplate;
+    }
+
+    private sealed interface RefreshOutcome permits RefreshOutcome.Rotated, RefreshOutcome.ReuseDetected, RefreshOutcome.Rejected {
+        record Rotated(AuthDtos.TokenResponse tokens) implements RefreshOutcome {}
+        record ReuseDetected(String familyId, String userId, OffsetDateTime detectedAt) implements RefreshOutcome {}
+        record Rejected(ErrorCode errorCode) implements RefreshOutcome {}
     }
 
     public void signupEmail(AuthDtos.EmailSignupRequest request) {
@@ -121,6 +137,8 @@ public class AuthService {
 
     public void resendVerification(AuthDtos.ResendVerificationRequest request) {
         String normalizedEmail = authCrypto.normalizeEmail(request.email());
+        enforceAccountRateLimit("email_resend", normalizedEmail);
+
         String rawToken = transactionTemplate.execute(status -> {
             User user = userRepository.findByEmail(normalizedEmail).orElse(null);
             if (user == null || !user.isActive() || user.isEmailVerified() || user.getPasswordHash() == null) {
@@ -165,9 +183,11 @@ public class AuthService {
 
     public AuthDtos.TokenResponse loginEmail(AuthDtos.EmailLoginRequest request) {
         String normalizedEmail = authCrypto.normalizeEmail(request.email());
+        enforceAccountRateLimit("email_login", normalizedEmail);
+
         User user = userRepository.findByEmail(normalizedEmail).orElse(null);
 
-        // Always execute Argon2id verification (with dummy hash if absent) to prevent timing enumeration.
+        // Always verify with identical Argon2id cost (dummy hash when absent) to prevent timing enumeration.
         boolean passwordOk = authCrypto.verifyPassword(request.password(), user != null ? user.getPasswordHash() : null);
         if (user == null || !passwordOk) {
             throw new ApiException(ErrorCode.INVALID_CREDENTIALS);
@@ -217,27 +237,32 @@ public class AuthService {
 
     public AuthDtos.TokenResponse refresh(AuthDtos.RefreshRequest request) {
         String digest = authCrypto.tokenDigest(request.refreshToken());
-        return transactionTemplate.execute(status -> {
-            RefreshSession session = refreshSessionRepository.findForUpdateByTokenHash(digest)
-                    .orElseThrow(() -> new ApiException(ErrorCode.INVALID_REFRESH_TOKEN));
+        RefreshOutcome outcome = transactionTemplate.execute(status -> {
+            RefreshSession session = refreshSessionRepository.findForUpdateByTokenHash(digest).orElse(null);
+            if (session == null) {
+                return new RefreshOutcome.Rejected(ErrorCode.INVALID_REFRESH_TOKEN);
+            }
 
             OffsetDateTime now = nowUtc();
             if (session.getRevokedAt() != null) {
                 if (session.getReplacedById() != null) {
-                    // Reuse of an already-rotated refresh token indicates potential theft:
-                    // revoke the entire session family in an independent transaction so rollback never undoes it.
-                    refreshFamilyRevoker.revokeEntireFamily(session.getFamilyId(), session.getUserId(), now);
+                    Duration elapsed = Duration.between(session.getRevokedAt(), now);
+                    if (elapsed.compareTo(Duration.ofSeconds(authProperties.getRefreshReuseGraceSeconds())) > 0) {
+                        return new RefreshOutcome.ReuseDetected(session.effectiveFamilyId(), session.getUserId(), now);
+                    }
+                    // Within concurrent-refresh / mobile-retry grace window: reject without killing winner's session.
                 }
-                throw new ApiException(ErrorCode.INVALID_REFRESH_TOKEN);
+                return new RefreshOutcome.Rejected(ErrorCode.INVALID_REFRESH_TOKEN);
             }
 
-            if (!session.getExpiresAt().isAfter(now) || !session.getAbsoluteExpiresAt().isAfter(now)) {
-                throw new ApiException(ErrorCode.INVALID_REFRESH_TOKEN);
+            OffsetDateTime effectiveAbs = session.effectiveAbsoluteExpiresAt(authProperties.getRefreshAbsoluteDays());
+            if (!session.getExpiresAt().isAfter(now) || !effectiveAbs.isAfter(now)) {
+                return new RefreshOutcome.Rejected(ErrorCode.INVALID_REFRESH_TOKEN);
             }
 
             User user = userRepository.findById(session.getUserId()).orElse(null);
             if (user == null || !user.isActive()) {
-                throw new ApiException(ErrorCode.USER_UNAVAILABLE);
+                return new RefreshOutcome.Rejected(ErrorCode.USER_UNAVAILABLE);
             }
 
             String newRawRefresh = authCrypto.generateOpaqueToken();
@@ -246,14 +271,30 @@ public class AuthService {
                     session,
                     authCrypto.tokenDigest(newRawRefresh),
                     now,
-                    slidingExpires
+                    slidingExpires,
+                    authProperties.getRefreshAbsoluteDays()
             );
             refreshSessionRepository.saveAndFlush(replacement);
             session.revokeAndReplace(now, replacement.getId());
 
             JwtTokenProvider.IssuedAccessToken issued = jwtTokenProvider.issueAccessToken(user.getId());
-            return AuthDtos.TokenResponse.bearer(issued.token(), newRawRefresh, issued.expiresInSeconds(), user);
+            return new RefreshOutcome.Rotated(
+                    AuthDtos.TokenResponse.bearer(issued.token(), newRawRefresh, issued.expiresInSeconds(), user)
+            );
         });
+
+        if (outcome instanceof RefreshOutcome.Rotated rotated) {
+            return rotated.tokens();
+        }
+        if (outcome instanceof RefreshOutcome.ReuseDetected reuse) {
+            // Outer transaction and row lock are already released; revoke family on a single connection.
+            refreshFamilyRevoker.revokeEntireFamily(reuse.familyId(), reuse.userId(), reuse.detectedAt());
+            throw new ApiException(ErrorCode.INVALID_REFRESH_TOKEN);
+        }
+        if (outcome instanceof RefreshOutcome.Rejected rejected) {
+            throw new ApiException(rejected.errorCode());
+        }
+        throw new ApiException(ErrorCode.INVALID_REFRESH_TOKEN);
     }
 
     public void logout(AuthDtos.RefreshRequest request) {
@@ -292,6 +333,15 @@ public class AuthService {
         } else {
             if (!user.isActive()) {
                 throw new ApiException(ErrorCode.USER_UNAVAILABLE);
+            }
+            // Pre-account takeover defense: if an attacker pre-registered an unverified email/password
+            // account, scrub the unverified password and any pending tokens/sessions before linking.
+            if (!user.isEmailVerified() && user.getPasswordHash() != null) {
+                OffsetDateTime now = nowUtc();
+                user.clearPasswordHash();
+                emailVerificationRepository.invalidateUnusedByUserId(user.getId(), now);
+                refreshSessionRepository.revokeActiveByUserId(user.getId(), now);
+                log.warn("security.pre_account_takeover_mitigated user_id={} provider={}", user.getId(), profile.provider());
             }
             user.setEmailVerified(true);
             if ((user.getDisplayName() == null || user.getDisplayName().isBlank()) && profile.displayName() != null) {
@@ -344,6 +394,14 @@ public class AuthService {
                 absoluteExpiresAt
         ));
         return AuthDtos.TokenResponse.bearer(issued.token(), rawRefresh, issued.expiresInSeconds(), user);
+    }
+
+    private void enforceAccountRateLimit(String bucket, String normalizedEmail) {
+        String emailHash = authCrypto.tokenDigest(normalizedEmail).substring(0, 16);
+        AuthRateLimiter.RateLimitDecision decision = authRateLimiter.check(bucket, emailHash);
+        if (!decision.allowed()) {
+            throw new ApiException(ErrorCode.RATE_LIMIT_EXCEEDED);
+        }
     }
 
     private OffsetDateTime nowUtc() {

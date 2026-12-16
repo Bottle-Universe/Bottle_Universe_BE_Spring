@@ -1,0 +1,44 @@
+name: 기능 구현 / 마이그레이션 작업
+description: 새로운 API 이관, 성능 최적화, 아키텍처 개선 작업을 등록합니다.
+title: "[Phase X] "
+labels: ["type:feat"]
+body:
+  - type: dropdown
+    id: phase
+    attributes:
+      label: 마이그레이션 단계 (Phase)
+      options:
+        - Phase 0 - 기반 구축 & Flyway
+        - Phase 1 - 인증 & 보안
+        - Phase 2 - 도감 최적화 · 상품 · 보관함 · 스캔 이력
+        - Phase 3 - 리뷰 · 15축 향미 집계 · 추천 · 취향 리포트
+        - Phase 4 - 하이브리드 검색 · AI 격리 · 비동기 워커
+        - 기타 / 인프라
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 배경 및 목표
+      description: 이 작업이 필요한 이유와 해결할 병목·제약 조건을 적습니다.
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: 구현 범위 및 완료 조건 (Acceptance Criteria)
+      description: 체크리스트 형태로 엔드포인트, 마이그레이션, 성능/보안 기준을 명시합니다.
+      value: |
+        - [ ] API 계약 패리티 검증 (상태코드·오류 봉투·필드명)
+        - [ ] Testcontainers(PostgreSQL 16 + Redis 7) 통합 테스트 통과
+        - [ ] 엔지니어링 문서(작업 일지 / ADR / 벤치마크) 갱신
+    validations:
+      required: true
+
+  - type: textarea
+    id: references
+    attributes:
+      label: 참고 문서 / ADR
+      description: 관련 ADR, 벤치마크, 원본 FastAPI 파일 경로 등을 연결합니다.

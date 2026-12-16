@@ -1,0 +1,8 @@
+# Default owner for all changes
+* @MinGyuLee2
+
+# Explicit ownership for critical migration & infrastructure boundaries
+/src/main/resources/db/migration/ @MinGyuLee2
+/.github/ @MinGyuLee2
+/docs/portfolio/ @MinGyuLee2
+/python-ai/ @MinGyuLee2

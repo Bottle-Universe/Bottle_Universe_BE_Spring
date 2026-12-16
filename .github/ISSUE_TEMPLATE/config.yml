@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 포트폴리오 허브 및 ADR 대시보드
+    url: https://github.com/Bottle-Universe/Bottle_Universe_BE_Spring/blob/main/docs/portfolio/README.md
+    about: 아키텍처 의사결정(ADR), 정량 벤치마크, 단계별 작업 일지를 먼저 확인하세요.

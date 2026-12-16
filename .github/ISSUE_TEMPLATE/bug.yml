@@ -1,0 +1,30 @@
+name: 버그 · 호환성 · 성능 이슈
+description: API 계약 불일치, 동시성 경합, 쿼리 성능 저하, 장애 전파 문제를 제보합니다.
+title: "[Bug] "
+labels: ["type:fix"]
+body:
+  - type: dropdown
+    id: severity
+    attributes:
+      label: 심각도
+      options:
+        - P0 - 컷오버 차단 / 데이터 손실 · 보안 치명
+        - P1 - 핵심 계약 불일치 · 장애 위험
+        - P2 - 기능/성능 개선 권장
+        - P3 - 경미한 정리
+    validations:
+      required: true
+
+  - type: textarea
+    id: symptom
+    attributes:
+      label: 현상 및 재현 절차
+      description: 기대 동작, 실제 동작, 에러 로그 또는 EXPLAIN 출력 결과를 적습니다.
+    validations:
+      required: true
+
+  - type: textarea
+    id: root_cause
+    attributes:
+      label: 근본 원인 분석 및 회귀 테스트 계획
+      description: 표면 증상이 아닌 근본 원인과 재발 방지 테스트 계획을 기록합니다.

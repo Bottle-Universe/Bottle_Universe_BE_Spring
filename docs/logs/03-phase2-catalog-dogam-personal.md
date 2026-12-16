@@ -56,7 +56,10 @@
 
 ### 4.1 V3 배포 전제조건 및 무중단 가이드
 - **권한 전제조건**: `CREATE EXTENSION IF NOT EXISTS pg_trgm` 실행을 위해 마이그레이션 DB 계정에 `CREATE` / 확장 설치 권한이 필요하다(AWS RDS 등에서는 사전 설치 또는 rds_superuser 확인).
-- **락 영향**: `V3`는 단일 트랜잭션에서 백필 `UPDATE`와 인덱스 4개 생성을 수행하므로 16.8만 건 기준 수 초~수십 초 쓰기 대기가 발생한다. 운영 무중단 배포 시에는 점검 창에 적용하거나, 인덱스 생성 구문을 `-- flyway:executeInTransaction=false` + `CREATE INDEX CONCURRENTLY`로 분리해 실행한다.
+- **락 영향 및 무중단 분리 절차**: `V3`는 단일 트랜잭션에서 `ALTER TABLE ADD COLUMN`, 백필 `UPDATE`, 인덱스 4개 생성을 함께 수행하므로, `ALTER TABLE`이 취득한 `ACCESS EXCLUSIVE` 락이 백필·인덱스 완료까지 유지된다(16.8만 건 기준 수 초~수십 초 쓰기·읽기 대기). 따라서 운영 적용은 **① 점검 창에 `V3` 일괄 실행**하거나, **② 완전 무중단이 필요할 경우 3단계로 분리**해 실행한다:
+  1. 짧은 트랜잭션으로 `ALTER TABLE products ADD COLUMN country_iso` + 함수/트리거만 먼저 커밋(`ACCESS EXCLUSIVE` 락 즉시 해제)
+  2. 배치 단위 `UPDATE products SET country_iso = dogam_country_iso_for(country)` 백필 수행
+  3. 비트랜잭션 마이그레이션(`-- flyway:executeInTransaction=false`)에서 4개 인덱스를 `CREATE INDEX CONCURRENTLY`로 생성 후 Spring 조회 경로로 트래픽 전환
 - **수동 롤백(Contract) SQL**:
   ```sql
   DROP TRIGGER IF EXISTS products_country_iso_sync ON products;

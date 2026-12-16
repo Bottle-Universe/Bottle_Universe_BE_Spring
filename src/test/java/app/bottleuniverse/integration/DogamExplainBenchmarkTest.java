@@ -1,5 +1,6 @@
 package app.bottleuniverse.integration;
 
+import app.bottleuniverse.dogam.DogamRepository;
 import app.bottleuniverse.support.PostgresRedisTestcontainersBase;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -10,6 +11,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -24,6 +26,9 @@ class DogamExplainBenchmarkTest extends PostgresRedisTestcontainersBase {
 
     @Autowired
     private JdbcClient jdbcClient;
+
+    @Autowired
+    private DogamRepository dogamRepository;
 
     @Autowired
     private ObjectMapper objectMapper;
@@ -71,44 +76,23 @@ class DogamExplainBenchmarkTest extends PostgresRedisTestcontainersBase {
                 LIMIT 21
                 """);
 
-        PlanStats toBeFirstPage = explainJson("""
-                SELECT id, name, brand, category, region, abv, image_url
-                FROM products
-                WHERE is_active = true
-                  AND country_iso = '826'
-                ORDER BY name ASC, id ASC
-                LIMIT 21
-                """);
+        // Verify production DogamRepository query builder directly (no separate test-only SQL drift)
+        PlanStats toBeFirstPage = explainBuilt(
+                dogamRepository.buildCountryProductsQuery("826", null, null, null, false, null, null, 21)
+        );
 
-        PlanStats toBeDeepPage = explainJson("""
-                SELECT id, name, brand, category, region, abv, image_url
-                FROM products
-                WHERE is_active = true
-                  AND country_iso = '826'
-                  AND (name, id) > ('Islay Peat Cask 015000', 'bench_015000')
-                ORDER BY name ASC, id ASC
-                LIMIT 21
-                """);
+        PlanStats toBeDeepPage = explainBuilt(
+                dogamRepository.buildCountryProductsQuery("826", null, null, null, false,
+                        "Islay Peat Cask 015000", "bench_015000", 21)
+        );
 
-        PlanStats toBeCategoryFiltered = explainJson("""
-                SELECT id, name, brand, category, region, abv, image_url
-                FROM products
-                WHERE is_active = true
-                  AND country_iso = '826'
-                  AND category = '위스키'
-                ORDER BY name ASC, id ASC
-                LIMIT 21
-                """);
+        PlanStats toBeCategoryFiltered = explainBuilt(
+                dogamRepository.buildCountryProductsQuery("826", "위스키", null, null, false, null, null, 21)
+        );
 
-        PlanStats toBeTrgmSearch = explainJson("""
-                SELECT id, name, brand, category, region, abv, image_url
-                FROM products
-                WHERE is_active = true
-                  AND country_iso = '826'
-                  AND (name ILIKE '%Peat Cask 015%' ESCAPE '\\' OR region ILIKE '%Peat Cask 015%' ESCAPE '\\')
-                ORDER BY name ASC, id ASC
-                LIMIT 21
-                """);
+        PlanStats toBeTrgmSearch = explainBuilt(
+                dogamRepository.buildCountryProductsQuery("826", null, "%Peat Cask 01512%", null, false, null, null, 21)
+        );
 
         System.out.println("=== ADR-0003 EXPLAIN BENCHMARK (30,000 rows) ===");
         System.out.println("As-Is  first page : " + asIsFirstPage);
@@ -138,10 +122,20 @@ class DogamExplainBenchmarkTest extends PostgresRedisTestcontainersBase {
         assertThat(toBeFirstPage.sharedBlocks()).isLessThan(asIsFirstPage.sharedBlocks() / 10);
     }
 
+    private PlanStats explainBuilt(DogamRepository.BuiltQuery built) throws Exception {
+        return explainJson(built.sql(), built.params());
+    }
+
     private PlanStats explainJson(String sql) throws Exception {
-        String json = jdbcClient.sql("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql)
-                .query(String.class)
-                .single();
+        return explainJson(sql, Map.of());
+    }
+
+    private PlanStats explainJson(String sql, Map<String, Object> params) throws Exception {
+        var spec = jdbcClient.sql("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql);
+        for (Map.Entry<String, Object> entry : params.entrySet()) {
+            spec = spec.param(entry.getKey(), entry.getValue());
+        }
+        String json = spec.query(String.class).single();
         JsonNode root = objectMapper.readTree(json).get(0);
         double execMs = root.get("Execution Time").asDouble();
         double planMs = root.get("Planning Time").asDouble();

@@ -26,6 +26,9 @@ public class DogamRepository {
     public record CountryCategoryCount(String iso, String category, long count) {
     }
 
+    public record BuiltQuery(String sql, Map<String, Object> params) {
+    }
+
     public record DogamProductRow(
             String id,
             String name,
@@ -55,6 +58,23 @@ public class DogamRepository {
                 .list());
     }
 
+    /** 캐시에 아직 반영되지 않은 신규 국가 ISO에 한해 활성 상품 집계를 단건 재조회한다. */
+    public List<CountryCategoryCount> findCatalogCountryCountsForIso(String iso) {
+        return List.copyOf(jdbcClient.sql("""
+                SELECT country_iso, category, COUNT(*) AS cnt
+                FROM products
+                WHERE is_active = true AND country_iso = :iso
+                GROUP BY country_iso, category
+                """)
+                .param("iso", iso)
+                .query((rs, rowNum) -> new CountryCategoryCount(
+                        rs.getString("country_iso"),
+                        rs.getString("category"),
+                        rs.getLong("cnt")
+                ))
+                .list());
+    }
+
     public List<CountryCategoryCount> findUserTastedCounts(String userId) {
         return jdbcClient.sql("""
                 SELECT p.country_iso, p.category, COUNT(*) AS cnt
@@ -75,7 +95,7 @@ public class DogamRepository {
                 .list();
     }
 
-    public List<DogamProductRow> findCountryProducts(
+    public BuiltQuery buildCountryProductsQuery(
             String iso,
             String category,
             String escapedPattern,
@@ -132,9 +152,24 @@ public class DogamRepository {
 
         sql.append(" ORDER BY p.name ASC, p.id ASC LIMIT :limitPlusOne");
         params.put("limitPlusOne", limitPlusOne);
+        return new BuiltQuery(sql.toString(), params);
+    }
 
-        var spec = jdbcClient.sql(sql.toString());
-        for (Map.Entry<String, Object> entry : params.entrySet()) {
+    public List<DogamProductRow> findCountryProducts(
+            String iso,
+            String category,
+            String escapedPattern,
+            String userId,
+            boolean tastedOnly,
+            String cursorName,
+            String cursorId,
+            int limitPlusOne
+    ) {
+        BuiltQuery built = buildCountryProductsQuery(
+                iso, category, escapedPattern, userId, tastedOnly, cursorName, cursorId, limitPlusOne
+        );
+        var spec = jdbcClient.sql(built.sql());
+        for (Map.Entry<String, Object> entry : built.params().entrySet()) {
             spec = spec.param(entry.getKey(), entry.getValue());
         }
 

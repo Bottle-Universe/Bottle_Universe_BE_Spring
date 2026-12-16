@@ -225,7 +225,7 @@ public class ProductImageProxyService {
                         }
                         out.write(buf, 0, read);
                     }
-                    if (total == 0) {
+                    if (System.nanoTime() > deadline || total == 0) {
                         throw new ApiException(ErrorCode.IMAGE_NOT_AVAILABLE);
                     }
                     return new ProxiedImage(out.toByteArray(), MediaType.parseMediaType(mime));

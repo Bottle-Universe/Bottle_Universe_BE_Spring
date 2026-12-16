@@ -19,8 +19,9 @@ LANGUAGE sql
 IMMUTABLE
 AS $$
     SELECT CASE
-        WHEN raw_country IS NULL OR btrim(raw_country, E' \t\r\n\u00a0') = '' THEN NULL
-        ELSE CASE upper(btrim(raw_country, E' \t\r\n\u00a0'))
+        WHEN raw_country IS NULL
+          OR btrim(raw_country, E' \t\r\n\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000') = '' THEN NULL
+        ELSE CASE upper(btrim(raw_country, E' \t\r\n\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000'))
             WHEN '안도라' THEN '020' WHEN 'AD' THEN '020'
             WHEN '아르헨티나' THEN '032' WHEN 'AR' THEN '032'
             WHEN '호주' THEN '036' WHEN 'AU' THEN '036'

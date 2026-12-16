@@ -631,6 +631,74 @@ class DogamCatalogPersonalIntegrationTest extends PostgresRedisTestcontainersBas
         assertThat(springDecodedRaw).startsWith("2026-01-15T10:30:00Z|");
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void codeRabbitReviewRegressionsBatchNullElementStrictDateUnicodeSpaceAndLongCursor() {
+        // 1. Batch null element {"items":[null]} must return 422 validation_error, NOT 500 NPE
+        HttpHeaders jsonHeaders = new HttpHeaders();
+        jsonHeaders.setBearerAuth(tokenA);
+        jsonHeaders.setContentType(MediaType.APPLICATION_JSON);
+        ResponseEntity<Map> nullItemResp = restTemplate.exchange(
+                "/v1/users/me/products/tasted:batch",
+                HttpMethod.POST,
+                new HttpEntity<>("{\"items\":[null]}", jsonHeaders),
+                Map.class
+        );
+        assertThat(nullItemResp.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+        assertThat(errorCode(nullItemResp)).isEqualTo("validation_error");
+
+        // 2. Non-existent calendar date (2026-02-31) must be rejected with 422 (STRICT resolver)
+        ResponseEntity<Map> invalidDate = restTemplate.exchange(
+                "/v1/users/me/products/uk_1/tasted",
+                HttpMethod.PUT,
+                authEntity(tokenA, Map.of("tasted_at", "2026-02-31T10:00:00+09:00")),
+                Map.class
+        );
+        assertThat(invalidDate.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+        assertThat(errorCode(invalidDate)).isEqualTo("validation_error");
+
+        // Valid leap day (2024-02-29) remains accepted
+        ResponseEntity<Map> leapDay = restTemplate.exchange(
+                "/v1/users/me/products/uk_1/tasted",
+                HttpMethod.PUT,
+                authEntity(tokenA, Map.of("tasted_at", "2024-02-29 19:30:00+0900")),
+                Map.class
+        );
+        assertThat(leapDay.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        // 3. Unicode EM SPACE (U+2003) around country name syncs to '410' AND fresh-country fallback avoids stale 404
+        // Warm cache BEFORE inserting new KR country product
+        assertThat(restTemplate.getForEntity("/v1/dogam/countries", Map.class).getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        String longName = "A".repeat(300);
+        jdbcClient.sql("""
+                INSERT INTO products (id, name, brand, category, country, region, abv, source, is_active)
+                VALUES ('kr_long_1', :n1, 'KBrand', '위스키', :c1, 'Seoul', 45.0, 'gold', true),
+                       ('kr_long_2', :n2, 'KBrand', '위스키', :c1, 'Seoul', 45.0, 'gold', true)
+                """)
+                .param("n1", longName + "_1")
+                .param("n2", longName + "_2")
+                .param("c1", "\u2003대한민국\u2003")
+                .update();
+
+        String syncedIso = jdbcClient.sql("SELECT country_iso FROM products WHERE id = 'kr_long_1'")
+                .query(String.class).single();
+        assertThat(syncedIso).isEqualTo("410");
+
+        // Even with warm cache missing '410', /v1/dogam/countries/410/products succeeds AND long cursor (>400 chars) works!
+        ResponseEntity<Map> krPage1 = restTemplate.getForEntity("/v1/dogam/countries/410/products?limit=1", Map.class);
+        assertThat(krPage1.getStatusCode()).isEqualTo(HttpStatus.OK);
+        String longCursor = (String) krPage1.getBody().get("next_cursor");
+        assertThat(longCursor).isNotBlank();
+        assertThat(longCursor.length()).isGreaterThan(400);
+
+        ResponseEntity<Map> krPage2 = restTemplate.getForEntity(
+                "/v1/dogam/countries/410/products?limit=1&cursor=" + longCursor, Map.class);
+        assertThat(krPage2.getStatusCode()).isEqualTo(HttpStatus.OK);
+        List<Map<String, Object>> page2Items = (List<Map<String, Object>>) krPage2.getBody().get("items");
+        assertThat(page2Items).hasSize(1);
+    }
+
     private void insertScan(
             UUID id, String userId, String status, String productId,
             Double matchScore, Double confidence, OffsetDateTime createdAt

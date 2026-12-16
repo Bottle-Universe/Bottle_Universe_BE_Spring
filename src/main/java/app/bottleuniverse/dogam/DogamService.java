@@ -61,7 +61,8 @@ public class DogamService {
         DogamDtos.CountryOut countryStat = buildCountryStats(user).stream()
                 .filter(c -> c.iso().equals(iso))
                 .findFirst()
-                .orElseThrow(() -> new ApiException(ErrorCode.COUNTRY_NOT_FOUND));
+                .orElseGet(() -> loadFreshCountryStat(iso, user)
+                        .orElseThrow(() -> new ApiException(ErrorCode.COUNTRY_NOT_FOUND)));
 
         if (tastedOnly && user == null) {
             throw new ApiException(ErrorCode.MISSING_ACCESS_TOKEN);
@@ -141,6 +142,31 @@ public class DogamService {
                         .thenComparing(a -> a.country.iso()))
                 .map(CountryAccumulator::toDto)
                 .toList();
+    }
+
+    private java.util.Optional<DogamDtos.CountryOut> loadFreshCountryStat(String iso, AuthenticatedUser user) {
+        CountryRegistry.Country country = CountryRegistry.findByIso(iso).orElse(null);
+        if (country == null) {
+            return java.util.Optional.empty();
+        }
+        List<DogamRepository.CountryCategoryCount> freshRows = dogamRepository.findCatalogCountryCountsForIso(iso);
+        if (freshRows.isEmpty()) {
+            return java.util.Optional.empty();
+        }
+        CountryAccumulator acc = new CountryAccumulator(country, user != null);
+        for (DogamRepository.CountryCategoryCount row : freshRows) {
+            acc.total += row.count();
+            acc.categories.merge(row.category(), row.count(), Long::sum);
+        }
+        if (user != null) {
+            for (DogamRepository.CountryCategoryCount row : dogamRepository.findUserTastedCounts(user.id())) {
+                if (iso.equals(row.iso())) {
+                    acc.tasted += row.count();
+                    acc.tastedCategories.merge(row.category(), row.count(), Long::sum);
+                }
+            }
+        }
+        return java.util.Optional.of(acc.toDto());
     }
 
     static String escapeIlikePattern(String rawQuery) {

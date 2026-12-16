@@ -19,6 +19,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
 import java.time.temporal.ChronoField;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -34,7 +35,7 @@ public class CollectionService {
     private static final Duration FUTURE_SKEW = Duration.ofMinutes(5);
     private static final Set<String> VALID_FILTERS = Set.of("all", "favorite", "tasted");
 
-    /** Pydantic AwareDatetime 호환: 'T' 또는 공백 구분자, '+HH:MM'/'Z'/'±HHMM' 오프셋 허용 */
+    /** Pydantic AwareDatetime 호환: 'T' 또는 공백 구분자, '+HH:MM'/'Z'/'±HHMM' 오프셋 허용 (STRICT로 존재하지 않는 날짜 거절) */
     private static final DateTimeFormatter AWARE_DATETIME_FORMATTER = new DateTimeFormatterBuilder()
             .append(DateTimeFormatter.ISO_LOCAL_DATE)
             .optionalStart().appendLiteral('T').optionalEnd()
@@ -42,14 +43,16 @@ public class CollectionService {
             .append(DateTimeFormatter.ISO_LOCAL_TIME)
             .optionalStart().appendOffset("+HH:MM", "Z").optionalEnd()
             .optionalStart().appendOffset("+HHMM", "Z").optionalEnd()
-            .toFormatter();
+            .toFormatter()
+            .withResolverStyle(ResolverStyle.STRICT);
 
     private static final DateTimeFormatter NAIVE_DATETIME_FORMATTER = new DateTimeFormatterBuilder()
             .append(DateTimeFormatter.ISO_LOCAL_DATE)
             .optionalStart().appendLiteral('T').optionalEnd()
             .optionalStart().appendLiteral(' ').optionalEnd()
             .append(DateTimeFormatter.ISO_LOCAL_TIME)
-            .toFormatter();
+            .toFormatter()
+            .withResolverStyle(ResolverStyle.STRICT);
 
     private final JdbcClient jdbcClient;
     private final CursorCodec cursorCodec;

@@ -87,9 +87,8 @@ public class AuthService {
         this.transactionTemplate = transactionTemplate;
     }
 
-    private sealed interface RefreshOutcome permits RefreshOutcome.Rotated, RefreshOutcome.ReuseDetected, RefreshOutcome.Rejected {
+    private sealed interface RefreshOutcome permits RefreshOutcome.Rotated, RefreshOutcome.Rejected {
         record Rotated(AuthDtos.TokenResponse tokens) implements RefreshOutcome {}
-        record ReuseDetected(String familyId, String userId, OffsetDateTime detectedAt) implements RefreshOutcome {}
         record Rejected(ErrorCode errorCode) implements RefreshOutcome {}
     }
 
@@ -140,7 +139,7 @@ public class AuthService {
         enforceAccountRateLimit("email_resend", normalizedEmail);
 
         String rawToken = transactionTemplate.execute(status -> {
-            User user = userRepository.findByEmail(normalizedEmail).orElse(null);
+            User user = userRepository.findForUpdateByEmail(normalizedEmail).orElse(null);
             if (user == null || !user.isActive() || user.isEmailVerified() || user.getPasswordHash() == null) {
                 return null;
             }
@@ -238,6 +237,17 @@ public class AuthService {
     public AuthDtos.TokenResponse refresh(AuthDtos.RefreshRequest request) {
         String digest = authCrypto.tokenDigest(request.refreshToken());
         RefreshOutcome outcome = transactionTemplate.execute(status -> {
+            String initialSessionId = refreshSessionRepository.findIdByTokenHash(digest).orElse(null);
+            if (initialSessionId == null) {
+                return new RefreshOutcome.Rejected(ErrorCode.INVALID_REFRESH_TOKEN);
+            }
+
+            // Acquire family-scoped advisory lock BEFORE loading the entity into Hibernate's 1st-level cache
+            // so concurrent rotation (R2->R3) and delayed ancestor reuse revocation (R1) serialize strictly.
+            String rootFamilyId = refreshSessionRepository.resolveRootFamilyId(initialSessionId)
+                    .orElse(initialSessionId);
+            refreshSessionRepository.lockFamily(rootFamilyId);
+
             RefreshSession session = refreshSessionRepository.findForUpdateByTokenHash(digest).orElse(null);
             if (session == null) {
                 return new RefreshOutcome.Rejected(ErrorCode.INVALID_REFRESH_TOKEN);
@@ -248,7 +258,8 @@ public class AuthService {
                 if (session.getReplacedById() != null) {
                     Duration elapsed = Duration.between(session.getRevokedAt(), now);
                     if (elapsed.compareTo(Duration.ofSeconds(authProperties.getRefreshReuseGraceSeconds())) > 0) {
-                        return new RefreshOutcome.ReuseDetected(session.effectiveFamilyId(), session.getUserId(), now);
+                        // Commit lineage revocation atomically inside this single transaction, then reject outside.
+                        refreshFamilyRevoker.revokeEntireFamily(session.getId(), rootFamilyId, session.getUserId(), now);
                     }
                     // Within concurrent-refresh / mobile-retry grace window: reject without killing winner's session.
                 }
@@ -269,6 +280,7 @@ public class AuthService {
             OffsetDateTime slidingExpires = now.plusDays(authProperties.getRefreshTokenDays());
             RefreshSession replacement = RefreshSession.rotateWithinFamily(
                     session,
+                    rootFamilyId,
                     authCrypto.tokenDigest(newRawRefresh),
                     now,
                     slidingExpires,
@@ -285,11 +297,6 @@ public class AuthService {
 
         if (outcome instanceof RefreshOutcome.Rotated rotated) {
             return rotated.tokens();
-        }
-        if (outcome instanceof RefreshOutcome.ReuseDetected reuse) {
-            // Outer transaction and row lock are already released; revoke family on a single connection.
-            refreshFamilyRevoker.revokeEntireFamily(reuse.familyId(), reuse.userId(), reuse.detectedAt());
-            throw new ApiException(ErrorCode.INVALID_REFRESH_TOKEN);
         }
         if (outcome instanceof RefreshOutcome.Rejected rejected) {
             throw new ApiException(rejected.errorCode());
@@ -326,9 +333,19 @@ public class AuthService {
             }
             AuthCrypto.NormalizedNickname normalized = authCrypto.normalizeNickname(requestedNickname);
             if (userRepository.existsByNicknameKey(normalized.key())) {
+                Optional<SocialAccount> raceWinner = socialAccountRepository
+                        .findByProviderAndProviderSubject(profile.provider(), profile.subject());
+                if (raceWinner.isPresent()) {
+                    User winner = userRepository.findById(raceWinner.get().getUserId()).orElse(null);
+                    if (winner == null || !winner.isActive()) {
+                        throw new ApiException(ErrorCode.USER_UNAVAILABLE);
+                    }
+                    return winner;
+                }
                 throw new ApiException(ErrorCode.NICKNAME_ALREADY_TAKEN);
             }
-            user = User.createSocialUser(trustedEmail, normalized.value(), normalized.key(), profile.displayName());
+            String safeDisplayName = truncateDisplayName(profile.displayName());
+            user = User.createSocialUser(trustedEmail, normalized.value(), normalized.key(), safeDisplayName);
             userRepository.saveAndFlush(user);
         } else {
             if (!user.isActive()) {
@@ -344,8 +361,9 @@ public class AuthService {
                 log.warn("security.pre_account_takeover_mitigated user_id={} provider={}", user.getId(), profile.provider());
             }
             user.setEmailVerified(true);
-            if ((user.getDisplayName() == null || user.getDisplayName().isBlank()) && profile.displayName() != null) {
-                user.setDisplayName(profile.displayName());
+            String safeDisplayName = truncateDisplayName(profile.displayName());
+            if ((user.getDisplayName() == null || user.getDisplayName().isBlank()) && safeDisplayName != null) {
+                user.setDisplayName(safeDisplayName);
             }
             userRepository.saveAndFlush(user);
         }
@@ -360,22 +378,30 @@ public class AuthService {
     }
 
     private AuthDtos.TokenResponse recoverSocialIntegrityConflict(SocialProfile profile, String requestedNickname) {
+        // Resolve existing provider+subject FIRST so concurrent first-time social logins
+        // authenticate the winning account instead of falsely throwing 409 nickname_already_taken.
+        Optional<AuthDtos.TokenResponse> existingLogin = transactionTemplate.execute(status -> {
+            Optional<SocialAccount> existing = socialAccountRepository
+                    .findByProviderAndProviderSubject(profile.provider(), profile.subject());
+            if (existing.isEmpty()) {
+                return Optional.empty();
+            }
+            User user = userRepository.findById(existing.get().getUserId()).orElse(null);
+            if (user == null || !user.isActive()) {
+                throw new ApiException(ErrorCode.USER_UNAVAILABLE);
+            }
+            return Optional.of(issueNewSessionTokens(user, nowUtc()));
+        });
+        if (existingLogin != null && existingLogin.isPresent()) {
+            return existingLogin.get();
+        }
         if (requestedNickname != null && !requestedNickname.isBlank()) {
             AuthCrypto.NormalizedNickname normalized = authCrypto.normalizeNickname(requestedNickname);
             if (userRepository.existsByNicknameKey(normalized.key())) {
                 throw new ApiException(ErrorCode.NICKNAME_ALREADY_TAKEN);
             }
         }
-        return transactionTemplate.execute(status -> {
-            SocialAccount existing = socialAccountRepository
-                    .findByProviderAndProviderSubject(profile.provider(), profile.subject())
-                    .orElseThrow(() -> new ApiException(ErrorCode.SOCIAL_ACCOUNT_CONFLICT));
-            User user = userRepository.findById(existing.getUserId()).orElse(null);
-            if (user == null || !user.isActive()) {
-                throw new ApiException(ErrorCode.USER_UNAVAILABLE);
-            }
-            return issueNewSessionTokens(user, nowUtc());
-        });
+        throw new ApiException(ErrorCode.SOCIAL_ACCOUNT_CONFLICT);
     }
 
     private AuthDtos.TokenResponse issueNewSessionTokens(User user, OffsetDateTime now) {
@@ -402,6 +428,21 @@ public class AuthService {
         if (!decision.allowed()) {
             throw new ApiException(ErrorCode.RATE_LIMIT_EXCEEDED);
         }
+    }
+
+    private static String truncateDisplayName(String displayName) {
+        if (displayName == null) {
+            return null;
+        }
+        String trimmed = displayName.strip();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        if (trimmed.codePointCount(0, trimmed.length()) <= 100) {
+            return trimmed;
+        }
+        int endIndex = trimmed.offsetByCodePoints(0, 100);
+        return trimmed.substring(0, endIndex);
     }
 
     private OffsetDateTime nowUtc() {

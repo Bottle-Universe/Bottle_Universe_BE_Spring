@@ -29,10 +29,10 @@
 - **HS256 JWT**: `JWT_SECRET`을 Base64 디코딩하지 않고 `StandardCharsets.UTF_8` 바이트로 직접 HMAC-SHA256 키를 생성한다.
 - **Optional Auth 401 엄격 분기**: `JwtAuthenticationFilter`는 공개/토큰 발급 경로를 제외한 모든 경로에서 `Authorization` 헤더가 **없을 때만** 익명 통과시키고, 헤더가 **존재하면서 검증 실패하면 즉시 `401 invalid_access_token`**, 비활성 회원이면 **`403 user_unavailable`**을 반환한다.
 
-### 2.2 Refresh Session Family 탈취 감지 + Grace Window(5초) + 커넥션 1개 분리
-- Flyway `V2__refresh_session_family_and_security.sql`은 Expand/Contract 패턴으로 `family_id`, `absolute_expires_at`을 nullable 추가하고, 재귀 CTE로 기존 회전 체인의 루트 `family_id`까지 백필하여 FastAPI 롤백·병행 운영과 100% 호환되게 유지한다.
-- `/v1/auth/refresh`는 `SELECT ... FROM refresh_sessions WHERE token_hash = :hash FOR UPDATE` 비관적 잠금으로 동시 갱신을 직렬화한다.
-- 이미 회전된 토큰이 재제출되었을 때 `revoked_at`으로부터 **5초 Grace Window** 이내면 동시 탭/모바일 재시도로 간주해 패밀리를 유지한 채 `401`만 반환하고, Grace Window 초과 시에는 바깥 트랜잭션·행 잠금을 먼저 해제한 뒤 단일 커넥션으로 `RefreshFamilyRevoker#revokeEntireFamily(...)`를 커밋해 전체 패밀리를 폐기한다.
+### 2.2 Refresh Session Family 탈취 감지 + 패밀리 직렬화 + Grace Window(5초)
+- Flyway `V2__refresh_session_family_and_security.sql`은 Expand/Contract 패턴으로 `family_id`, `absolute_expires_at`을 nullable 추가하고, 재귀 CTE로 기존 회전 체인의 루트 `family_id`까지 백필하여 FastAPI 롤백·병행 운영 시에도 INSERT 호환을 유지한다.
+- `/v1/auth/refresh`는 먼저 `replaced_by_id` 역추적 재귀 CTE(`resolveRootFamilyId`)로 루트 패밀리 키를 구한 뒤 PostgreSQL 트랜잭션 범위 advisory lock(`pg_advisory_xact_lock(hashtextextended('refresh_family:' || :familyId, 0))`)을 획득하고 `FOR UPDATE` 행 잠금을 수행한다. 이를 통해 동시 회전(`R2→R3`)과 지연된 선조 토큰 재사용(`R1`) 폐기가 READ COMMITTED 스냅샷 경합 없이 패밀리 단위로 직렬화된다.
+- 이미 회전된 토큰이 재제출되었을 때 `revoked_at`으로부터 **5초 Grace Window** 이내면 동시 탭/모바일 재시도로 간주해 패밀리를 유지한 채 `401`만 반환한다. Grace Window 초과 시에는 동일 트랜잭션(커넥션 1개, advisory lock 보유) 내에서 재귀 CTE(`revokeActiveLineage`)로 `family_id` 일치 행과 FastAPI 병행 중 `family_id = NULL`로 이어진 `replaced_by_id` 계보 전체를 원자적으로 폐기·커밋한 뒤 트랜잭션 밖에서 `401 invalid_refresh_token`을 반환한다.
 - 미인증 이메일 계정에 검증된 소셜 계정이 자동 연결될 때는 기존 비밀번호 해시와 미사용 토큰을 즉시 제거해 Pre-Account Takeover를 차단한다.
 
 ### 2.3 외부 I/O 트랜잭션 분리 & Redis Lua Rate Limiting
@@ -46,7 +46,7 @@
 | 항목 | 채택안 | 기각 대안 및 기각 사유 |
 |---|---|---|
 | 비밀번호 마이그레이션 | 순수 PHC `$argon2id$` 직접 검증 | 로그인 시 강제 비밀번호 재설정(UX 치명적) / `{argon2}` 접두사 일괄 UPDATE(기존 FastAPI 롤백 불가) |
-| 탈취 시 Family 폐기 트랜잭션 | 별도 빈 `REQUIRES_NEW` 커밋 후 예외 | 동일 트랜잭션 내 UPDATE 후 예외(롤백으로 폐기가 취소되는 버그 유발) / `noRollbackFor` 전역 설정(의도치 않은 부분 커밋 위험) |
+| 탈취 시 Family 폐기 트랜잭션 | 패밀리 `pg_advisory_xact_lock` + 단일 트랜잭션 내 계보 폐기 커밋 후 밖에서 예외 | 동일 트랜잭션 내 UPDATE 후 예외(롤백으로 폐기 취소) / 별도 트랜잭션 분리(탐지~폐기 사이 크래시 유실·동시 회전 경합) |
 | Rate Limit 구현 | Redis 원자적 Lua 스크립트 | JVM 인메모리 Map(멀티 인스턴스 불일치) / Redis `INCR`+`EXPIRE` 2회 왕복(중간 장애 시 영구 키 잔존) |
 
 ---
@@ -58,4 +58,4 @@
   - 탈취 토큰 재사용 시 정상 사용자의 최신 토큰까지 즉시 무효화되어 세션 하이재킹 피해 창을 최소화한다.
   - 5개 동시 갱신 요청 경합에서도 정확히 1건만 성공하고 중복 세션이 생성되지 않는다.
 - **트레이드오프 / 유의점**:
-  - 클라이언트가 네트워크 재시도로 동일 Refresh Token을 짧은 간격에 2번 보내는 경우(Grace Period 미적용) 재사용 감지로 세션 패밀리가 폐기되어 재로그인이 필요할 수 있다. 추후 모바일 네트워크 재시도 패턴을 관측해 필요 시 3~5초 Grace Window 도입을 검토한다.
+  - 동시 네트워크 재시도는 5초 Grace Window로 보호하되, 5초를 초과한 지연 재시도는 탈취 징후로 간주해 계보 전체를 폐기하므로 재로그인이 필요하다.

@@ -43,6 +43,7 @@ spring:
           auth: ${SMTP_AUTH:true}
           starttls:
             enable: ${SMTP_STARTTLS:true}
+            required: ${SMTP_STARTTLS_REQUIRED:true}
           connectiontimeout: 10000
           timeout: 10000
           writetimeout: 10000

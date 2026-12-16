@@ -18,6 +18,11 @@ import java.util.Set;
 public class AuthProperties {
 
     public static final String DEVELOPMENT_JWT_SECRET = "development-secret-change-me-32-bytes";
+    public static final String EXAMPLE_JWT_SECRET = "dev-only-change-me-to-32-plus-char-secret";
+    private static final Set<String> DISALLOWED_PRODUCTION_JWT_SECRETS = Set.of(
+            DEVELOPMENT_JWT_SECRET,
+            EXAMPLE_JWT_SECRET
+    );
     private static final Set<String> LOOPBACK_HOSTS = Set.of("localhost", "127.0.0.1", "::1");
     private static final List<String> DEV_GOOGLE_REDIRECTS = List.of(
             "http://localhost:8000/docs",
@@ -59,8 +64,8 @@ public class AuthProperties {
             throw new IllegalStateException("JWT_SECRET must be at least 32 UTF-8 bytes in all environments");
         }
         boolean production = "production".equalsIgnoreCase(env);
-        if (production && DEVELOPMENT_JWT_SECRET.equals(jwtSecret)) {
-            throw new IllegalStateException("JWT_SECRET must not use the development secret in production");
+        if (production && DISALLOWED_PRODUCTION_JWT_SECRETS.contains(jwtSecret)) {
+            throw new IllegalStateException("JWT_SECRET must not use a development or example secret in production");
         }
         if (production && hasText(googleClientId) && redirectUrisFor("google", env).isEmpty()) {
             throw new IllegalStateException("GOOGLE_REDIRECT_URIS is required in production when GOOGLE_CLIENT_ID is set");
@@ -77,8 +82,11 @@ public class AuthProperties {
         if (!"bottleuniverse://verify".equals(emailVerificationUrl) || !"development".equalsIgnoreCase(env)) {
             validateWebUrl(emailVerificationUrl, production);
         }
+        if (emailVerificationUrl == null || emailVerificationUrl.contains("?")) {
+            throw new IllegalArgumentException("EMAIL_VERIFICATION_URL must not include a query");
+        }
         URI parsedVerify = URI.create(emailVerificationUrl);
-        if (parsedVerify.getRawQuery() != null && !parsedVerify.getRawQuery().isEmpty()) {
+        if (parsedVerify.getRawQuery() != null) {
             throw new IllegalArgumentException("EMAIL_VERIFICATION_URL must not include a query");
         }
         if (production && (!"smtp".equalsIgnoreCase(emailBackend) || !hasText(smtpHost))) {

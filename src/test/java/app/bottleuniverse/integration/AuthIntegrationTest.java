@@ -26,6 +26,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -80,6 +81,9 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
 
     @Autowired
     private StringRedisTemplate redisTemplate;
+
+    @Autowired
+    private TransactionTemplate transactionTemplate;
 
     @MockitoBean
     private OAuthProviderClient oauthProviderClient;
@@ -481,6 +485,121 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
         assertThat(ipBlocked.getStatusCode()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
         assertThat(ipBlocked.getHeaders().getFirst(HttpHeaders.RETRY_AFTER)).isNotBlank();
         assertThat(errorCode(ipBlocked)).isEqualTo("rate_limit_exceeded");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void fastApiNullFamilyLineageAndConcurrentRotationRevocationRaceAreFullyContained() throws Exception {
+        Map<String, Object> initial = createVerifiedUserAndLogin("lineage@example.com", "LineageUser");
+        String userId = (String) ((Map<String, Object>) initial.get("user")).get("id");
+        String r1 = (String) initial.get("refresh_token");
+        String r1Hash = authCrypto.tokenDigest(r1);
+        String r1Id = jdbcClient.sql("SELECT id FROM refresh_sessions WHERE token_hash = :h")
+                .param("h", r1Hash).query(String.class).single();
+
+        // Simulate FastAPI co-running/rollback rotation: inserts R2 with family_id = NULL and links R1.replaced_by_id = R2.id
+        String r2Raw = authCrypto.generateOpaqueToken();
+        String r2Id = java.util.UUID.randomUUID().toString();
+        OffsetDateTime past = OffsetDateTime.now(ZoneOffset.UTC).minusSeconds(30);
+        jdbcClient.sql("""
+                INSERT INTO refresh_sessions (id, user_id, token_hash, expires_at, created_at)
+                VALUES (:id, :uid, :hash, :exp, :created)
+                """)
+                .param("id", r2Id)
+                .param("uid", userId)
+                .param("hash", authCrypto.tokenDigest(r2Raw))
+                .param("exp", OffsetDateTime.now(ZoneOffset.UTC).plusDays(30))
+                .param("created", past)
+                .update();
+        jdbcClient.sql("UPDATE refresh_sessions SET revoked_at = :past, replaced_by_id = :r2 WHERE id = :r1")
+                .param("past", past)
+                .param("r2", r2Id)
+                .param("r1", r1Id)
+                .update();
+
+        // Now simulate the READ COMMITTED interleaving:
+        // Tx1 acquires the family lock, locks R2, inserts replacement R3 (uncommitted), then waits briefly
+        // while Tx2 replays stale ancestor R1 beyond grace window.
+        String r3Raw = authCrypto.generateOpaqueToken();
+        String r3Id = java.util.UUID.randomUUID().toString();
+        CountDownLatch tx1InsertedUncommitted = new CountDownLatch(1);
+        CountDownLatch releaseTx1Commit = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+
+        Future<?> tx1Future = pool.submit(() -> transactionTemplate.executeWithoutResult(status -> {
+            String rootFamily = refreshSessionRepository.resolveRootFamilyId(r2Id).orElseThrow();
+            refreshSessionRepository.lockFamily(rootFamily);
+            jdbcClient.sql("""
+                    INSERT INTO refresh_sessions (id, user_id, family_id, token_hash, expires_at, absolute_expires_at, created_at)
+                    VALUES (:id, :uid, :fid, :hash, :exp, :abs, NOW())
+                    """)
+                    .param("id", r3Id)
+                    .param("uid", userId)
+                    .param("fid", rootFamily)
+                    .param("hash", authCrypto.tokenDigest(r3Raw))
+                    .param("exp", OffsetDateTime.now(ZoneOffset.UTC).plusDays(30))
+                    .param("abs", OffsetDateTime.now(ZoneOffset.UTC).plusDays(90))
+                    .update();
+            jdbcClient.sql("UPDATE refresh_sessions SET revoked_at = NOW(), replaced_by_id = :r3 WHERE id = :r2")
+                    .param("r3", r3Id)
+                    .param("r2", r2Id)
+                    .update();
+            tx1InsertedUncommitted.countDown();
+            try {
+                releaseTx1Commit.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }));
+
+        tx1InsertedUncommitted.await();
+        // Launch R1 replay while Tx1 has NOT committed R3 yet
+        Future<ResponseEntity<Map>> replayFuture = pool.submit(
+                () -> postJson("/v1/auth/refresh", Map.of("refresh_token", r1))
+        );
+        Thread.sleep(150);
+        // Commit Tx1 (R2->R3); Tx2's family lock now unblocks and MUST revoke R3 as well
+        releaseTx1Commit.countDown();
+
+        tx1Future.get();
+        ResponseEntity<Map> replayResp = replayFuture.get();
+        pool.shutdownNow();
+
+        assertThat(replayResp.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(errorCode(replayResp)).isEqualTo("invalid_refresh_token");
+
+        // Crucial check: R3 (descended through FastAPI NULL row and rotated concurrently) MUST NOT survive!
+        ResponseEntity<Map> r3Attempt = postJson("/v1/auth/refresh", Map.of("refresh_token", r3Raw));
+        assertThat(r3Attempt.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(errorCode(r3Attempt)).isEqualTo("invalid_refresh_token");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void nfkcLigatureNicknameAndLongKakaoDisplayNameSucceedSafely() {
+        // NFKC ligature 'ﬀ' (1 raw char) normalizes to 'ff' (2 valid chars) and must pass signup
+        ResponseEntity<Map> ligatureSignup = postJson("/v1/auth/email/signup", Map.of(
+                "email", "ligature@example.com",
+                "password", "StrongPassword2026!",
+                "nickname", "\uFB00"
+        ));
+        assertThat(ligatureSignup.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+
+        // 200-char Kakao profile nickname must be safely truncated to VARCHAR(100) without 500 error
+        String longKakaoName = "위".repeat(150) + "A".repeat(50);
+        when(oauthProviderClient.exchangeKakao(eq("k-long-name"), eq("http://localhost:8081/oauth/kakao/callback"), isNull()))
+                .thenReturn(new SocialProfile("kakao", "k-sub-long", null, false, longKakaoName));
+
+        ResponseEntity<Map> kakaoResp = postJson("/v1/auth/oauth/kakao", Map.of(
+                "code", "k-long-name",
+                "redirect_uri", "http://localhost:8081/oauth/kakao/callback",
+                "nickname", "LongNameUser"
+        ));
+        assertThat(kakaoResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        Map<String, Object> user = (Map<String, Object>) kakaoResp.getBody().get("user");
+        String storedDisplayName = (String) user.get("display_name");
+        assertThat(storedDisplayName).isNotNull();
+        assertThat(storedDisplayName.codePointCount(0, storedDisplayName.length())).isEqualTo(100);
     }
 
     @SuppressWarnings("unchecked")

@@ -10,8 +10,8 @@ import org.springframework.mail.MailException;
 import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.stereotype.Component;
+import org.springframework.web.util.UriComponentsBuilder;
 
-import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 
 @Component
@@ -32,8 +32,11 @@ public class DefaultVerificationMailer implements VerificationMailer {
 
     @Override
     public void sendVerificationEmail(String toEmail, String rawToken) {
-        String encoded = URLEncoder.encode(rawToken, StandardCharsets.UTF_8);
-        String url = authProperties.getEmailVerificationUrl() + "?token=" + encoded;
+        String url = UriComponentsBuilder.fromUriString(authProperties.getEmailVerificationUrl())
+                .replaceQuery(null)
+                .queryParam("token", rawToken)
+                .encode(StandardCharsets.UTF_8)
+                .toUriString();
 
         if ("console".equalsIgnoreCase(authProperties.getEmailBackend())) {
             log.info("[email-verification] backend=console to={} url={}", toEmail, url);

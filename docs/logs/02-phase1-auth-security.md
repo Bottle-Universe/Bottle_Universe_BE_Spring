@@ -76,3 +76,8 @@
   4. **XFF 스푸핑 차단 & 이중 Rate Limit**: Tomcat `RemoteIpValve`(`server.forward-headers-strategy=native`) + `request.getRemoteAddr()`만 신뢰하고, 로그인·재발송에 정규화 이메일 해시 버킷을 추가해 분산 크리덴셜 스터핑 방어.
   5. **Pre-Account Takeover 차단 & SMTP/Actuator 정리**: 미인증 이메일 계정에 소셜 자동 연결 시 사전 등록된 비밀번호·토큰을 즉시 제거하고, `spring.mail.*` 10초 타임아웃·production SMTP 가드 및 `management.health.mail.enabled=false`를 반영.
 - **검증**: 누락 테스트 6건 포함 총 **27/27 테스트 통과** (`AuthCryptoParityTest` 5/5, `AuthIntegrationTest` 7/7, Phase 0 회귀 15/15).
+- **2차 보안 리뷰(CodeRabbit) 9건 반영**:
+  1. `AuthRateLimitFilter`: `UrlPathHelper` 디코딩 경로를 사용해 `%73ignup` 등 URL 퍼센트 인코딩 우회 차단.
+  2. `RefreshSessionRepository` / `RefreshFamilyRevoker` / `AuthService`: `pg_advisory_xact_lock` 패밀리 단위 직렬화 + 재귀 CTE `replaced_by_id` 양방향 계보 폐기(FastAPI `family_id=NULL` 병행 후손 포함) + 단일 트랜잭션 커밋 후 예외로 READ COMMITTED 스냅샷 경합과 탐지-폐기 간 유실 창 제거.
+  3. `application.yml` `mail.smtp.starttls.required=true`, `AuthProperties` `.env.example` 개발 시크릿·빈 쿼리 `?` 차단, NFKC 정규화 후 닉네임 길이 검증, Kakao/Google `displayName` 100자 코드포인트 안전 절삭, 동시 `resendVerification` `FOR UPDATE` 행 잠금 및 동시 소셜 로그인 `provider+subject` 우선 복구 적용.
+  4. 회귀 테스트 2건 추가 포함 총 **29/29 테스트 통과** (`./gradlew check --rerun-tasks`).

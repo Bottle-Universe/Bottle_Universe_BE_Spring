@@ -19,7 +19,7 @@ public final class AuthDtos {
     public record EmailSignupRequest(
             @NotBlank @Email(regexp = STRICT_EMAIL_REGEX) String email,
             @NotNull @Size(min = 10, max = 128) String password,
-            @NotBlank @Size(min = 2, max = 20) String nickname,
+            @NotBlank @Size(max = 100) String nickname,
             @Size(min = 1, max = 100) String displayName
     ) {
     }
@@ -49,7 +49,7 @@ public final class AuthDtos {
             @NotBlank @Size(min = 2, max = 4096) String code,
             @NotBlank @Size(min = 3, max = 2048) String redirectUri,
             @Size(max = 256) String codeVerifier,
-            @Size(min = 2, max = 20) String nickname
+            @Size(max = 100) String nickname
     ) {
     }
 

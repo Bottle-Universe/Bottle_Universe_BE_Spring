@@ -10,6 +10,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.util.UrlPathHelper;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -45,10 +46,14 @@ public class AuthRateLimitFilter extends OncePerRequestFilter {
         this.objectMapper = objectMapper;
     }
 
+    private static String canonicalPath(HttpServletRequest request) {
+        return UrlPathHelper.defaultInstance.getPathWithinApplication(request);
+    }
+
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         return !"POST".equalsIgnoreCase(request.getMethod())
-                || !PROTECTED_PATHS.contains(request.getRequestURI());
+                || !PROTECTED_PATHS.contains(canonicalPath(request));
     }
 
     @Override
@@ -57,7 +62,7 @@ public class AuthRateLimitFilter extends OncePerRequestFilter {
             HttpServletResponse response,
             FilterChain filterChain
     ) throws ServletException, IOException {
-        String bucket = request.getRequestURI().replace('/', '_');
+        String bucket = canonicalPath(request).replace('/', '_');
         String clientIp = sanitizeRemoteAddr(request.getRemoteAddr());
         AuthRateLimiter.RateLimitDecision decision = rateLimiter.check(bucket, clientIp);
         if (!decision.allowed()) {

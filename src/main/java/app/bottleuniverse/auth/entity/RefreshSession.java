@@ -65,6 +65,7 @@ public class RefreshSession {
 
     public static RefreshSession rotateWithinFamily(
             RefreshSession previous,
+            String resolvedFamilyId,
             String tokenHash,
             OffsetDateTime now,
             OffsetDateTime slidingExpiresAt,
@@ -73,7 +74,9 @@ public class RefreshSession {
         OffsetDateTime effectiveAbs = previous.effectiveAbsoluteExpiresAt(absoluteDaysFallback);
         RefreshSession next = new RefreshSession();
         next.id = UUID.randomUUID().toString();
-        next.familyId = previous.effectiveFamilyId();
+        next.familyId = (resolvedFamilyId != null && !resolvedFamilyId.isBlank())
+                ? resolvedFamilyId
+                : previous.effectiveFamilyId();
         next.userId = previous.userId;
         next.tokenHash = tokenHash;
         next.createdAt = now;

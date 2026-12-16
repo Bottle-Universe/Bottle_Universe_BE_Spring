@@ -99,11 +99,24 @@ public class AuthCryptoParityTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("32 UTF-8 bytes");
 
-        // Production rejects dev secret
+        // Production rejects dev secret and .env.example secret
         AuthProperties props = new AuthProperties();
         assertThatThrownBy(() -> props.assertSafe("production"))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("JWT_SECRET");
+
+        AuthProperties exampleSecretProps = new AuthProperties();
+        exampleSecretProps.setJwtSecret(AuthProperties.EXAMPLE_JWT_SECRET);
+        assertThatThrownBy(() -> exampleSecretProps.assertSafe("production"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("JWT_SECRET");
+
+        // Reject trailing '?' empty query in EMAIL_VERIFICATION_URL
+        AuthProperties trailingQueryProps = new AuthProperties();
+        trailingQueryProps.setEmailVerificationUrl("https://auth.bottleuniverse.app/verify?");
+        assertThatThrownBy(() -> trailingQueryProps.assertSafe("development"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("query");
 
         // Production rejects HTTP redirect URI
         props.setJwtSecret("prod-strong-random-secret-key-at-least-32-chars-0123456789");
@@ -143,5 +156,15 @@ public class AuthCryptoParityTest {
         verify(limiter).check("_v1_auth_email_login", "203.0.113.10");
         assertThat(resp.getStatus()).isEqualTo(429);
         assertThat(resp.getHeader("Retry-After")).isEqualTo("42");
+
+        // Percent-encoded path (e.g., /v1/auth/email/%73ignup) must NOT bypass IP rate limit
+        when(limiter.check(eq("_v1_auth_email_signup"), eq("203.0.113.10")))
+                .thenReturn(new AuthRateLimiter.RateLimitDecision(false, 0, 30));
+        MockHttpServletRequest encodedReq = new MockHttpServletRequest("POST", "/v1/auth/email/%73ignup");
+        encodedReq.setRemoteAddr("203.0.113.10");
+        MockHttpServletResponse encodedResp = new MockHttpServletResponse();
+        filter.doFilter(encodedReq, encodedResp, chain);
+        verify(limiter).check("_v1_auth_email_signup", "203.0.113.10");
+        assertThat(encodedResp.getStatus()).isEqualTo(429);
     }
 }

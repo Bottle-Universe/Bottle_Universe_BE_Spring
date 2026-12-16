@@ -13,6 +13,9 @@ import java.util.Optional;
 
 public interface EmailVerificationRepository extends JpaRepository<EmailVerification, String> {
 
+    @Query("SELECT ev.userId FROM EmailVerification ev WHERE ev.tokenHash = :tokenHash")
+    Optional<String> findUserIdByTokenHash(@Param("tokenHash") String tokenHash);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT ev FROM EmailVerification ev WHERE ev.tokenHash = :tokenHash")
     Optional<EmailVerification> findForUpdateByTokenHash(@Param("tokenHash") String tokenHash);

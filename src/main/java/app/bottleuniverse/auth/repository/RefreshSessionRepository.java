@@ -27,6 +27,7 @@ public interface RefreshSessionRepository extends JpaRepository<RefreshSession, 
     /**
      * FastAPI 병행/롤백 중 {@code family_id = NULL}로 삽입된 후손 세션이라도
      * {@code replaced_by_id} 체인을 루트까지 역추적해 일관된 패밀리 키를 반환한다.
+     * PostgreSQL {@code CYCLE} 절로 길이 제한 없이 순환만 안전하게 차단한다.
      */
     @Query(value = """
             WITH RECURSIVE ancestors(id, family_id, depth) AS (
@@ -37,10 +38,10 @@ public interface RefreshSessionRepository extends JpaRepository<RefreshSession, 
                 SELECT p.id, p.family_id, a.depth + 1
                 FROM refresh_sessions p
                 JOIN ancestors a ON p.replaced_by_id = a.id
-                WHERE a.depth < 256
-            )
+            ) CYCLE id SET is_cycle USING path
             SELECT COALESCE(family_id, id)
             FROM ancestors
+            WHERE NOT is_cycle
             ORDER BY depth DESC
             LIMIT 1
             """, nativeQuery = true)

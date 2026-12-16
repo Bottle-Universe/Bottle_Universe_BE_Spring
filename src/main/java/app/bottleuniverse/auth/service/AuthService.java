@@ -163,6 +163,11 @@ public class AuthService {
     public AuthDtos.TokenResponse verifyEmail(AuthDtos.VerifyEmailRequest request) {
         return transactionTemplate.execute(status -> {
             String digest = authCrypto.tokenDigest(request.token());
+            String userId = emailVerificationRepository.findUserIdByTokenHash(digest)
+                    .orElseThrow(() -> new ApiException(ErrorCode.INVALID_OR_EXPIRED_VERIFICATION_TOKEN));
+
+            // Lock users BEFORE email_verifications to match resendVerification lock order and prevent deadlocks.
+            User user = userRepository.findForUpdateById(userId).orElse(null);
             EmailVerification record = emailVerificationRepository.findForUpdateByTokenHash(digest)
                     .orElseThrow(() -> new ApiException(ErrorCode.INVALID_OR_EXPIRED_VERIFICATION_TOKEN));
 
@@ -170,7 +175,6 @@ public class AuthService {
             if (record.getUsedAt() != null || !record.getExpiresAt().isAfter(now)) {
                 throw new ApiException(ErrorCode.INVALID_OR_EXPIRED_VERIFICATION_TOKEN);
             }
-            User user = userRepository.findById(record.getUserId()).orElse(null);
             if (user == null || !user.isActive()) {
                 throw new ApiException(ErrorCode.USER_UNAVAILABLE);
             }

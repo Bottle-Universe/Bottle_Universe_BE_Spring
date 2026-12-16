@@ -39,3 +39,5 @@ SET absolute_expires_at = created_at + INTERVAL '90 days'
 WHERE absolute_expires_at IS NULL;
 
 CREATE INDEX ix_refresh_sessions_family_id ON refresh_sessions (family_id);
+CREATE INDEX ix_refresh_sessions_replaced_by_id ON refresh_sessions (replaced_by_id)
+    WHERE replaced_by_id IS NOT NULL;

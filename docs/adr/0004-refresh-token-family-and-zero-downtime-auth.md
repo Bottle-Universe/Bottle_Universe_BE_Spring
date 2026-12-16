@@ -31,7 +31,7 @@
 
 ### 2.2 Refresh Session Family 탈취 감지 + 패밀리 직렬화 + Grace Window(5초)
 - Flyway `V2__refresh_session_family_and_security.sql`은 Expand/Contract 패턴으로 `family_id`, `absolute_expires_at`을 nullable 추가하고, 재귀 CTE로 기존 회전 체인의 루트 `family_id`까지 백필하여 FastAPI 롤백·병행 운영 시에도 INSERT 호환을 유지한다.
-- `/v1/auth/refresh`는 먼저 `replaced_by_id` 역추적 재귀 CTE(`resolveRootFamilyId`)로 루트 패밀리 키를 구한 뒤 PostgreSQL 트랜잭션 범위 advisory lock(`pg_advisory_xact_lock(hashtextextended('refresh_family:' || :familyId, 0))`)을 획득하고 `FOR UPDATE` 행 잠금을 수행한다. 이를 통해 동시 회전(`R2→R3`)과 지연된 선조 토큰 재사용(`R1`) 폐기가 READ COMMITTED 스냅샷 경합 없이 패밀리 단위로 직렬화된다.
+- `/v1/auth/refresh`는 먼저 `ix_refresh_sessions_replaced_by_id` 부분 인덱스를 타는 `replaced_by_id` 역추적 재귀 CTE(`resolveRootFamilyId`, PostgreSQL `CYCLE` 보호)로 루트 패밀리 키를 구한 뒤 PostgreSQL 트랜잭션 범위 advisory lock(`pg_advisory_xact_lock(hashtextextended('refresh_family:' || :familyId, 0))`)을 획득하고 `FOR UPDATE` 행 잠금을 수행한다. Spring 트래픽 내 동시 회전(`R2→R3`)과 지연된 선조 토큰 재사용(`R1`) 폐기는 READ COMMITTED 스냅샷 경합 없이 패밀리 단위로 직렬화된다. *(단, FastAPI와 동시 active-active 쓰기 시에는 FastAPI 경로가 advisory lock을 획득하지 않으므로, 쓰기 컷오버는 단일 리더 전환을 권장한다.)*
 - 이미 회전된 토큰이 재제출되었을 때 `revoked_at`으로부터 **5초 Grace Window** 이내면 동시 탭/모바일 재시도로 간주해 패밀리를 유지한 채 `401`만 반환한다. Grace Window 초과 시에는 동일 트랜잭션(커넥션 1개, advisory lock 보유) 내에서 재귀 CTE(`revokeActiveLineage`)로 `family_id` 일치 행과 FastAPI 병행 중 `family_id = NULL`로 이어진 `replaced_by_id` 계보 전체를 원자적으로 폐기·커밋한 뒤 트랜잭션 밖에서 `401 invalid_refresh_token`을 반환한다.
 - 미인증 이메일 계정에 검증된 소셜 계정이 자동 연결될 때는 기존 비밀번호 해시와 미사용 토큰을 즉시 제거해 Pre-Account Takeover를 차단한다.
 

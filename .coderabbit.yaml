@@ -1,0 +1,35 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "ko-KR"
+
+reviews:
+  profile: "chill"
+  high_level_summary: true
+  review_status: true
+  collapse_walkthrough: false
+  poem: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "main"
+  path_filters:
+    - "!docs/**"
+    - "!gradle/wrapper/**"
+    - "!gradlew"
+    - "!gradlew.bat"
+  path_instructions:
+    - path: "src/main/java/**"
+      instructions: |
+        - 사소한 스타일 지적보다 실제 버그, 보안 취약점, 동시성 경합, 성능 저하 중심으로 리뷰해 주세요.
+        - 외부 I/O(OAuth, SMTP, HTTP 프록시, Python AI 호출)가 DB 트랜잭션 안에 묶여 있지 않은지 확인해 주세요.
+        - PostgreSQL 부분 인덱스 활용을 위해 `is_active IS TRUE` 대신 `is_active = true`가 사용되는지 점검해 주세요.
+        - 인증/인가(JWT, Argon2id, Rate Limit, SSRF, Optional Auth) 및 FastAPI 하위 호환 API 계약(`422 validation_error` 봉투, `snake_case`)을 우선 검증해 주세요.
+    - path: "src/main/resources/db/migration/**"
+      instructions: |
+        - Flyway Expand/Contract 무중단 원칙(기존 FastAPI 롤백/병행 시 NOT NULL 충돌 여부)과 인덱스 락 영향, CHECK/UNIQUE 제약 정합성을 중점적으로 검토해 주세요.
+    - path: "python-ai/**"
+      instructions: |
+        - Stateless AI 마이크로서비스 경계(DB 직접 쓰기 금지), 외부 LLM 타임아웃 예산, 예외 HTTP 상태코드 매핑(401/403/404/429/502/504), 내부 인증 토큰 보안을 중심으로 검토해 주세요.
+
+chat:
+  auto_reply: true

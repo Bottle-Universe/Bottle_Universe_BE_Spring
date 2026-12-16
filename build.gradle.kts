@@ -18,7 +18,7 @@ repositories {
 }
 
 val querydslVersion = "5.1.0"
-val resilience4jVersion = "2.2.0"
+val resilience4jVersion = "2.4.0"
 
 dependencies {
     // Web & Validation

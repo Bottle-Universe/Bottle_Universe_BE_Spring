@@ -30,7 +30,7 @@ jobs:
           java-version: "21"
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Run Gradle check (unit, contract, PostgreSQL 16 + Redis 7 integration tests)
         run: ./gradlew check --no-daemon --stacktrace

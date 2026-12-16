@@ -68,6 +68,11 @@ public class SecurityConfig {
                                 "/v1/auth/oauth/kakao",
                                 "/v1/auth/refresh",
                                 "/v1/auth/logout").permitAll()
+                        .requestMatchers(HttpMethod.GET,
+                                "/v1/dogam/countries",
+                                "/v1/dogam/countries/*/products",
+                                "/v1/products/*",
+                                "/v1/products/*/image").permitAll()
                         .anyRequest().authenticated()
                 )
                 .exceptionHandling(ex -> ex

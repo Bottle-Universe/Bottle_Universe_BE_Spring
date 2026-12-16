@@ -90,7 +90,7 @@ class Phase0FoundationIntegrationTest extends PostgresRedisTestcontainersBase {
     }
 
     @Test
-    void flywayBaselineOnMigratePreservesExistingAlembic0007Data() {
+    void flywayBaselineOnMigratePreservesExistingAlembic0007DataAndAppliesV2Backfill() {
         String legacySchema = "legacy_alembic_sim";
         jdbcClient.sql("DROP SCHEMA IF EXISTS " + legacySchema + " CASCADE").update();
         jdbcClient.sql("CREATE SCHEMA " + legacySchema).update();
@@ -98,6 +98,23 @@ class Phase0FoundationIntegrationTest extends PostgresRedisTestcontainersBase {
         jdbcClient.sql("INSERT INTO " + legacySchema + ".alembic_version VALUES ('0007_products_country_name')").update();
         jdbcClient.sql("CREATE TABLE " + legacySchema + ".products (id TEXT PRIMARY KEY, name TEXT NOT NULL)").update();
         jdbcClient.sql("INSERT INTO " + legacySchema + ".products VALUES ('existing_1', 'Ardbeg 10')").update();
+        jdbcClient.sql("""
+                CREATE TABLE legacy_alembic_sim.refresh_sessions (
+                    id VARCHAR(36) PRIMARY KEY,
+                    user_id VARCHAR(36) NOT NULL,
+                    token_hash VARCHAR(64) NOT NULL UNIQUE,
+                    expires_at TIMESTAMPTZ NOT NULL,
+                    revoked_at TIMESTAMPTZ,
+                    replaced_by_id VARCHAR(36),
+                    created_at TIMESTAMPTZ NOT NULL
+                )
+                """).update();
+        jdbcClient.sql("""
+                INSERT INTO legacy_alembic_sim.refresh_sessions (id, user_id, token_hash, expires_at, revoked_at, replaced_by_id, created_at)
+                VALUES
+                    ('sess-legacy-root', 'user-1', repeat('a', 64), NOW() + INTERVAL '30 days', NOW() - INTERVAL '1 day', 'sess-legacy-child', NOW() - INTERVAL '2 days'),
+                    ('sess-legacy-child', 'user-1', repeat('b', 64), NOW() + INTERVAL '30 days', NULL, NULL, NOW() - INTERVAL '1 day')
+                """).update();
 
         Flyway legacyFlyway = Flyway.configure()
                 .dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
@@ -108,11 +125,25 @@ class Phase0FoundationIntegrationTest extends PostgresRedisTestcontainersBase {
                 .load();
 
         var result = legacyFlyway.migrate();
-        assertThat(result.migrationsExecuted).isZero();
+        assertThat(result.migrationsExecuted).isGreaterThanOrEqualTo(1);
 
         String preservedName = jdbcClient.sql("SELECT name FROM " + legacySchema + ".products WHERE id = 'existing_1'")
                 .query(String.class).single();
         assertThat(preservedName).isEqualTo("Ardbeg 10");
+
+        // Recursive CTE must backfill rotated legacy chain to its root session id
+        String childFamily = jdbcClient.sql("SELECT family_id FROM " + legacySchema + ".refresh_sessions WHERE id = 'sess-legacy-child'")
+                .query(String.class).single();
+        assertThat(childFamily).isEqualTo("sess-legacy-root");
+
+        // Expand-phase rollback compatibility: FastAPI-style INSERT omitting family_id & absolute_expires_at succeeds
+        jdbcClient.sql("""
+                INSERT INTO legacy_alembic_sim.refresh_sessions (id, user_id, token_hash, expires_at, created_at)
+                VALUES ('sess-fastapi-rollback', 'user-1', repeat('c', 64), NOW() + INTERVAL '30 days', NOW())
+                """).update();
+        Long insertedCount = jdbcClient.sql("SELECT COUNT(*) FROM " + legacySchema + ".refresh_sessions WHERE id = 'sess-fastapi-rollback'")
+                .query(Long.class).single();
+        assertThat(insertedCount).isEqualTo(1L);
 
         String alembicRev = jdbcClient.sql("SELECT version_num FROM " + legacySchema + ".alembic_version")
                 .query(String.class).single();

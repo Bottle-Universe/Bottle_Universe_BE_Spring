@@ -20,9 +20,11 @@ docs/
 │   ├── 00-baseline-as-is.md
 │   ├── 01-phase0-foundation.md
 │   ├── 02-phase1-auth-security.md
-│   └── 03-phase2-catalog-dogam-personal.md
+│   ├── 03-phase2-catalog-dogam-personal.md
+│   └── 04-phase3-reviews-flavor-recommend.md
 ├── benchmarks/                                # EXPLAIN ANALYZE · 캐시 · 장애 격리 검증 리포트
-│   └── 01-dogam-query-optimization.md
+│   ├── 01-dogam-query-optimization.md
+│   └── 02-recommendation-cache-benchmark.md
 └── troubleshooting/                           # 기술 트러블슈팅 기록
     └── 01-testcontainers-docker29-api-version.md
 ```
@@ -37,7 +39,7 @@ docs/
 | **Phase 0** | Spring Boot 3.4 / Java 21 기반 구축, Flyway `V1` 승계, `422` 오류 봉투, 3종 커서, Testcontainers | 완료 | [01-phase0-foundation.md](./logs/01-phase0-foundation.md) | [ADR-0002](./adr/0002-persistence-and-flyway-migration-strategy.md) | [Testcontainers Docker 29 대응](./troubleshooting/01-testcontainers-docker29-api-version.md) |
 | **Phase 1** | 인증 9개 API 무중단 호환(Argon2id/HS256), `V2` Refresh Family 탈취 감지 · Grace Window, Redis Lua Rate Limit | 완료 | [02-phase1-auth-security.md](./logs/02-phase1-auth-security.md) | [ADR-0004](./adr/0004-refresh-token-family-and-zero-downtime-auth.md) | — |
 | **Phase 2** | 도감 `V3` `country_iso` 복합 부분 인덱스 · `pg_trgm`, 상품 상세 · 이미지 프록시, 보관함(`tasted:batch`) · 스캔 이력 | 완료 | [03-phase2-catalog-dogam-personal.md](./logs/03-phase2-catalog-dogam-personal.md) | [ADR-0003](./adr/0003-dogam-performance-optimization-strategy.md) | [도감 쿼리 최적화 벤치마크](./benchmarks/01-dogam-query-optimization.md) |
-| **Phase 3** | 리뷰 CRUD(`StrictInt`/`content_version`), 15축 실시간 집계, 주종 백분위 추천 캐시, 취향 리포트 | 예정 | — | [ADR-0002](./adr/0002-persistence-and-flyway-migration-strategy.md) | — |
+| **Phase 3** | 리뷰 CRUD(`StrictInt`/`content_version`), 15축 실시간 집계, `TasteSpace` 백분위 추천 캐시, 취향 리포트 | 완료 | [04-phase3-reviews-flavor-recommend.md](./logs/04-phase3-reviews-flavor-recommend.md) | [ADR-0002](./adr/0002-persistence-and-flyway-migration-strategy.md) | [추천 캐시 벤치마크](./benchmarks/02-recommendation-cache-benchmark.md) |
 | **Phase 4** | 하이브리드 검색(`Matcher` DF/IDF · `SequenceMatcher`), Python 3.10 AI 분리, Resilience4j 장애 격리, 긴 리뷰 워커 | 예정 | — | [ADR-0001](./adr/0001-hybrid-architecture-spring-core-python-ai.md) | — |
 
 ---
@@ -63,7 +65,7 @@ docs/
 ### 4. 비동기 리뷰 분석 상태 머신(`SKIP LOCKED` · `content_version`) 및 추천 캐싱
 - **배경**: 긴 리뷰 LLM 분석 중 사용자가 리뷰를 수정·전환·삭제할 때 Stale Write 위험이 존재하고, 추천·취향 리포트가 매 요청마다 전체 평가 행을 실시간 집계함.
 - **해결**: `FOR UPDATE SKIP LOCKED` 임대 커밋 → 무잠금 AI 호출·원문 인용 검증 → `FOR UPDATE` + `content_version` 일치 시에만 반영하는 3단계 워커와, 세대(Generation) 키 격리 + Single-Flight Caffeine L1 `TasteSpace` 캐시(`AFTER_COMMIT` 무효화) 적용.
-- **검증**: [마스터 설계서](./migration/MIGRATION_PLAN.md) 참고.
+- **검증**: 1,000상품/3,000관측치 기준 추천 **`p50 12.117ms → 3.353ms (3.6x)`**, **`p95 17.393ms → 5.207ms (3.3x)`** ([추천 캐시 벤치마크](./benchmarks/02-recommendation-cache-benchmark.md)).
 
 ### 5. 프론트엔드 수정 없는 39개 API 계약 호환 및 인증 보안 고도화
 - **배경**: 운영 중인 Expo Web / Android 앱이 39개 API 계약, `422 validation_error` 봉투, `pwdlib` Argon2id 해시, Raw UTF-8 HS256 JWT에 결합되어 있으며, Refresh 동시 갱신 경합 및 탈취 재사용 감지가 필요함.

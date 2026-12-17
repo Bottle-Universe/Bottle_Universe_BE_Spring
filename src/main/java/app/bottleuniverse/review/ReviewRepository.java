@@ -1,0 +1,272 @@
+package app.bottleuniverse.review;
+
+import app.bottleuniverse.common.cursor.CursorCodec;
+import app.bottleuniverse.flavor.FlavorAxes;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.OffsetDateTime;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+@Repository
+public class ReviewRepository {
+
+    public static final String SOURCE_SHORT_REVIEW = "short_review";
+    public static final String SOURCE_LONG_REVIEW = "long_review_llm";
+    public static final String SOURCE_EXTERNAL_REVIEW = "external_review";
+    public static final String SOURCE_PRODUCT_AI = "product_ai";
+
+    private static final String OBS_SCORE_COLUMNS = """
+            fo.sweet, fo.acidity, fo.umami, fo.tannin, fo.body,
+            fo.carbonation, fo.alcohol, fo.finish, fo.fruity, fo.floral_herbal,
+            fo.nutty_roasted, fo.oak_vanilla, fo.spicy, fo.yeast_earthy, fo.peat_smoky
+            """;
+
+    private final JdbcClient jdbcClient;
+    private final CursorCodec cursorCodec;
+
+    public ReviewRepository(JdbcClient jdbcClient, CursorCodec cursorCodec) {
+        this.jdbcClient = jdbcClient;
+        this.cursorCodec = cursorCodec;
+    }
+
+    public record ReviewPage(List<ReviewDtos.ReviewOut> items, String nextCursor) {
+    }
+
+    public record FlavorAggregate(
+            Map<String, Long> sums,
+            Map<String, Long> counts,
+            long userReviewCount,
+            long aiEvaluationCount,
+            long appScoredReviewCount,
+            long externalScoredReviewCount,
+            long reviewCount
+    ) {
+        public Double average(String axis) {
+            long c = counts.getOrDefault(axis, 0L);
+            return c > 0 ? (double) sums.getOrDefault(axis, 0L) / c : null;
+        }
+    }
+
+    public record FlavorProfile(
+            String productId,
+            String name,
+            String brand,
+            String category,
+            Map<String, Double> averages,
+            Map<String, Long> counts,
+            long userReviewCount,
+            long aiEvaluationCount
+    ) {
+    }
+
+    public ReviewPage listProductReviews(String productId, int limit, String cursor) {
+        return fetchPage(false, "r.product_id = :key", productId, limit, cursor);
+    }
+
+    public ReviewPage listUserReviews(String userId, int limit, String cursor) {
+        return fetchPage(true, "r.user_id = :key", userId, limit, cursor);
+    }
+
+    public ReviewDtos.ReviewOut findReviewOutById(UUID reviewId, boolean includeProduct) {
+        String sql = """
+                SELECT r.id, r.product_id, r.review_type, r.body AS review_body,
+                       r.analysis_status, r.analysis_attempts, r.analysis_error_code, r.analyzed_at,
+                       r.created_at, r.updated_at,
+                       u.nickname,
+                       fo.id AS obs_id,
+                       """ + OBS_SCORE_COLUMNS + (includeProduct ? ", p.name AS p_name, p.category AS p_category, p.is_active AS p_is_active " : " ") + """
+                FROM product_reviews r
+                JOIN users u ON u.id = r.user_id
+                LEFT JOIN flavor_observations fo ON fo.review_id = r.id
+                """ + (includeProduct ? "JOIN products p ON p.id = r.product_id " : "") + """
+                WHERE r.id = :reviewId
+                """;
+        return jdbcClient.sql(sql)
+                .param("reviewId", reviewId)
+                .query((rs, rowNum) -> mapReviewRow(rs, includeProduct))
+                .optional()
+                .orElse(null);
+    }
+
+    public FlavorAggregate aggregateProductFlavor(String productId) {
+        StringBuilder selectCols = new StringBuilder();
+        for (String axis : FlavorAxes.AXES) {
+            selectCols.append("COALESCE(SUM(fo.").append(axis).append("), 0) AS sum_").append(axis)
+                    .append(", COUNT(fo.").append(axis).append(") AS cnt_").append(axis).append(", ");
+        }
+        String sql = "SELECT " + selectCols + """
+                COUNT(*) FILTER (WHERE fo.source_type IN ('short_review', 'long_review_llm', 'external_review')) AS user_review_count,
+                COUNT(*) FILTER (WHERE fo.source_type = 'product_ai') AS ai_evaluation_count,
+                COUNT(*) FILTER (WHERE fo.source_type IN ('short_review', 'long_review_llm')) AS app_scored_review_count,
+                COUNT(*) FILTER (WHERE fo.source_type = 'external_review') AS external_scored_review_count
+                FROM flavor_observations fo
+                WHERE fo.product_id = :productId
+                """;
+
+        Long reviewCount = jdbcClient.sql("SELECT COUNT(*) FROM product_reviews WHERE product_id = :productId")
+                .param("productId", productId)
+                .query(Long.class)
+                .single();
+
+        return jdbcClient.sql(sql)
+                .param("productId", productId)
+                .query((rs, rowNum) -> {
+                    Map<String, Long> sums = new LinkedHashMap<>();
+                    Map<String, Long> counts = new LinkedHashMap<>();
+                    for (String axis : FlavorAxes.AXES) {
+                        sums.put(axis, rs.getLong("sum_" + axis));
+                        counts.put(axis, rs.getLong("cnt_" + axis));
+                    }
+                    return new FlavorAggregate(
+                            Collections.unmodifiableMap(sums),
+                            Collections.unmodifiableMap(counts),
+                            rs.getLong("user_review_count"),
+                            rs.getLong("ai_evaluation_count"),
+                            rs.getLong("app_scored_review_count"),
+                            rs.getLong("external_scored_review_count"),
+                            reviewCount != null ? reviewCount : 0L
+                    );
+                })
+                .single();
+    }
+
+    public List<FlavorProfile> findActiveFlavorProfiles() {
+        StringBuilder selectCols = new StringBuilder();
+        for (String axis : FlavorAxes.AXES) {
+            selectCols.append("SUM(fo.").append(axis).append(") AS sum_").append(axis)
+                    .append(", COUNT(fo.").append(axis).append(") AS cnt_").append(axis).append(", ");
+        }
+        String sql = """
+                SELECT fo.product_id, p.name, p.brand, p.category,
+                """ + selectCols + """
+                COUNT(*) FILTER (WHERE fo.source_type IN ('short_review', 'long_review_llm', 'external_review')) AS user_review_count,
+                COUNT(*) FILTER (WHERE fo.source_type = 'product_ai') AS ai_evaluation_count
+                FROM flavor_observations fo
+                JOIN products p ON p.id = fo.product_id
+                WHERE p.is_active = true
+                GROUP BY fo.product_id, p.name, p.brand, p.category
+                """;
+
+        return List.copyOf(jdbcClient.sql(sql)
+                .query((rs, rowNum) -> {
+                    Map<String, Double> averages = new LinkedHashMap<>();
+                    Map<String, Long> counts = new LinkedHashMap<>();
+                    for (String axis : FlavorAxes.AXES) {
+                        long cnt = rs.getLong("cnt_" + axis);
+                        if (cnt > 0) {
+                            long sum = rs.getLong("sum_" + axis);
+                            averages.put(axis, (double) sum / cnt);
+                            counts.put(axis, cnt);
+                        }
+                    }
+                    String brand = rs.getString("brand");
+                    return new FlavorProfile(
+                            rs.getString("product_id"),
+                            rs.getString("name"),
+                            brand != null ? brand : "",
+                            rs.getString("category"),
+                            Collections.unmodifiableMap(averages),
+                            Collections.unmodifiableMap(counts),
+                            rs.getLong("user_review_count"),
+                            rs.getLong("ai_evaluation_count")
+                    );
+                })
+                .list());
+    }
+
+    private ReviewPage fetchPage(boolean includeProduct, String whereClause, String keyVal, int limit, String cursor) {
+        StringBuilder sql = new StringBuilder("""
+                SELECT r.id, r.product_id, r.review_type, r.body AS review_body,
+                       r.analysis_status, r.analysis_attempts, r.analysis_error_code, r.analyzed_at,
+                       r.created_at, r.updated_at,
+                       u.nickname,
+                       fo.id AS obs_id,
+                       """);
+        sql.append(OBS_SCORE_COLUMNS);
+        if (includeProduct) {
+            sql.append(", p.name AS p_name, p.category AS p_category, p.is_active AS p_is_active");
+        }
+        sql.append("""
+                 FROM product_reviews r
+                JOIN users u ON u.id = r.user_id
+                LEFT JOIN flavor_observations fo ON fo.review_id = r.id
+                """);
+        if (includeProduct) {
+            sql.append(" JOIN products p ON p.id = r.product_id");
+        }
+        sql.append(" WHERE ").append(whereClause);
+
+        Map<String, Object> params = new LinkedHashMap<>();
+        params.put("key", keyVal);
+
+        if (cursor != null && !cursor.isBlank()) {
+            CursorCodec.TimestampUuidCursor decoded = cursorCodec.decodeTimestampUuid(cursor);
+            sql.append(" AND (r.created_at, r.id) < (:cursorAt, :cursorId)");
+            params.put("cursorAt", decoded.timestamp());
+            params.put("cursorId", decoded.id());
+        }
+
+        sql.append(" ORDER BY r.created_at DESC, r.id DESC LIMIT :limitPlusOne");
+        params.put("limitPlusOne", limit + 1);
+
+        var spec = jdbcClient.sql(sql.toString());
+        for (Map.Entry<String, Object> entry : params.entrySet()) {
+            spec = spec.param(entry.getKey(), entry.getValue());
+        }
+
+        List<ReviewDtos.ReviewOut> rows = spec.query((rs, rowNum) -> mapReviewRow(rs, includeProduct)).list();
+        String nextCursor = null;
+        if (rows.size() > limit) {
+            rows = rows.subList(0, limit);
+            ReviewDtos.ReviewOut last = rows.get(rows.size() - 1);
+            nextCursor = cursorCodec.encodeTimestampUuid(last.createdAt(), last.id());
+        }
+        return new ReviewPage(rows, nextCursor);
+    }
+
+    private ReviewDtos.ReviewOut mapReviewRow(ResultSet rs, boolean includeProduct) throws SQLException {
+        boolean hasObs = rs.getObject("obs_id") != null;
+        Map<String, Integer> scores = new LinkedHashMap<>();
+        for (String axis : FlavorAxes.AXES) {
+            if (!hasObs) {
+                scores.put(axis, null);
+            } else {
+                Object raw = rs.getObject(axis);
+                scores.put(axis, raw instanceof Number n ? n.intValue() : null);
+            }
+        }
+        ReviewDtos.ReviewProductOut product = includeProduct
+                ? new ReviewDtos.ReviewProductOut(
+                        rs.getString("product_id"),
+                        rs.getString("p_name"),
+                        rs.getString("p_category"),
+                        rs.getBoolean("p_is_active")
+                )
+                : null;
+
+        return new ReviewDtos.ReviewOut(
+                rs.getObject("id", UUID.class),
+                rs.getString("product_id"),
+                rs.getString("review_type"),
+                rs.getString("review_body"),
+                scores,
+                new ReviewDtos.ReviewAnalysisOut(
+                        rs.getString("analysis_status"),
+                        rs.getInt("analysis_attempts"),
+                        rs.getString("analysis_error_code"),
+                        rs.getObject("analyzed_at", OffsetDateTime.class)
+                ),
+                new ReviewDtos.ReviewAuthorOut(rs.getString("nickname")),
+                product,
+                rs.getObject("created_at", OffsetDateTime.class),
+                rs.getObject("updated_at", OffsetDateTime.class)
+        );
+    }
+}

@@ -95,6 +95,21 @@ app:
   catalog:
     image-proxy:
       enabled: ${PRODUCT_IMAGE_PROXY_ENABLED:false}
+  review:
+    flavor-min-user-reviews: ${FLAVOR_MIN_USER_REVIEWS:3}
+    recommend-min-common-axes: ${RECOMMEND_MIN_COMMON_AXES:3}
+    recommend-min-similarity: ${RECOMMEND_MIN_SIMILARITY:0.8}
+    recommend-overlap-weight: ${RECOMMEND_OVERLAP_WEIGHT:0.2}
+    recommend-max-per-brand: ${RECOMMEND_MAX_PER_BRAND:2}
+    recommend-signature-percentile: ${RECOMMEND_SIGNATURE_PERCENTILE:0.9}
+    recommend-signature-max-gap: ${RECOMMEND_SIGNATURE_MAX_GAP:0.25}
+    recommend-cross-category-ratio: ${RECOMMEND_CROSS_CATEGORY_RATIO:0.34}
+    recommend-trust-bonus: ${RECOMMEND_TRUST_BONUS:0.05}
+    recommend-min-category-samples: ${RECOMMEND_MIN_CATEGORY_SAMPLES:30}
+    recommend-reason-max-gap: ${RECOMMEND_REASON_MAX_GAP:0.2}
+    analysis-max-attempts: ${REVIEW_ANALYSIS_MAX_ATTEMPTS:3}
+    analysis-backoff-seconds: ${REVIEW_ANALYSIS_BACKOFF_SECONDS:60}
+    analysis-lease-seconds: ${REVIEW_ANALYSIS_LEASE_SECONDS:300}
   auth:
     jwt-secret: ${JWT_SECRET:development-secret-change-me-32-bytes}
     access-token-minutes: ${ACCESS_TOKEN_MINUTES:15}

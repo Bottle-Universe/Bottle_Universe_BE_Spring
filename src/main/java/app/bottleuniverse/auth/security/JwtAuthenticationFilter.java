@@ -72,7 +72,10 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             return true;
         }
         if (HttpMethod.GET.matches(request.getMethod())
-                && PATH_MATCHER.match("/v1/products/*/image", uri)) {
+                && (PATH_MATCHER.match("/v1/products/*/image", uri)
+                || PATH_MATCHER.match("/v1/products/*/reviews", uri)
+                || PATH_MATCHER.match("/v1/products/*/flavor", uri)
+                || PATH_MATCHER.match("/v1/products/*/recommendations", uri))) {
             return true;
         }
         for (String prefix : SKIP_PREFIXES) {

@@ -171,7 +171,7 @@ public class ReviewRequestParser {
     }
 
     private static boolean isPythonSpace(int cp) {
-        return Character.isWhitespace(cp) || Character.isSpaceChar(cp);
+        return cp == 0x0085 || Character.isWhitespace(cp) || Character.isSpaceChar(cp);
     }
 
     private static ApiException validationError(List<ErrorResponse.ErrorField> fields) {

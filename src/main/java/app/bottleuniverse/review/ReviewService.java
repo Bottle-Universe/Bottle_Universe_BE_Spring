@@ -64,7 +64,11 @@ public class ReviewService {
                 .query(UUID.class)
                 .optional()
                 .orElseThrow(() -> new ApiException(ErrorCode.REVIEW_NOT_FOUND));
-        return reviewRepository.findReviewOutById(reviewId, false);
+        ReviewDtos.ReviewOut found = reviewRepository.findReviewOutById(reviewId, false);
+        if (found == null) {
+            throw new ApiException(ErrorCode.REVIEW_NOT_FOUND);
+        }
+        return found;
     }
 
     @Transactional
@@ -121,7 +125,11 @@ public class ReviewService {
             throw ex;
         }
 
-        return reviewRepository.findReviewOutById(reviewId, false);
+        ReviewDtos.ReviewOut found = reviewRepository.findReviewOutById(reviewId, false);
+        if (found == null) {
+            throw new ApiException(ErrorCode.REVIEW_NOT_FOUND);
+        }
+        return found;
     }
 
     @Transactional

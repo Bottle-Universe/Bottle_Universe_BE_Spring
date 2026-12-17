@@ -80,6 +80,7 @@ class ReviewRequestParserTest {
             "{\"type\":\"short\",\"scores\":{\"sweet\":5},\"body\":\"extra\"}",
             "{\"type\":\"long\",\"body\":\"충분히 긴 리뷰 본문입니다.\",\"scores\":{\"sweet\":5}}",
             "{\"type\":\"long\",\"body\":\"   짧은글   \"}",
+            "{\"type\":\"long\",\"body\":\"\\u0085123456789\\u0085\"}",
             "{\"type\":\"long\",\"body\":12345678901}",
             "{\"type\":\"medium\",\"body\":\"충분히 긴 리뷰 본문입니다.\"}"
     })

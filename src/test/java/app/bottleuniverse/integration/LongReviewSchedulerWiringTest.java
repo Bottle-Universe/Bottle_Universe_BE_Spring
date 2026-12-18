@@ -8,6 +8,7 @@ import app.bottleuniverse.support.PostgresRedisTestcontainersBase;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
@@ -24,6 +25,7 @@ import static org.mockito.Mockito.when;
  * P0-1 검증: {@code app.review.worker.enabled=true}일 때 {@link LongReviewAnalysisScheduler} 빈이
  * 자동 등록되어 {@code pending} 긴 리뷰를 실제로 분석·완료 처리함을 증명한다.
  */
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @TestPropertySource(properties = {
         "app.review.worker.enabled=true",
         "app.review.worker.poll-interval-ms=200"

@@ -110,6 +110,13 @@ app:
     analysis-max-attempts: ${REVIEW_ANALYSIS_MAX_ATTEMPTS:3}
     analysis-backoff-seconds: ${REVIEW_ANALYSIS_BACKOFF_SECONDS:60}
     analysis-lease-seconds: ${REVIEW_ANALYSIS_LEASE_SECONDS:300}
+    worker:
+      enabled: ${REVIEW_ANALYSIS_WORKER_ENABLED:true}
+      poll-interval-ms: ${REVIEW_ANALYSIS_POLL_INTERVAL_MS:5000}
+      batch-size: ${REVIEW_ANALYSIS_BATCH_SIZE:3}
+      config-backoff-seconds: ${REVIEW_ANALYSIS_CONFIG_BACKOFF_SECONDS:60}
+  lookup:
+    term-stats-min-interval-ms: ${TERM_STATS_REFRESH_MIN_INTERVAL_MS:30000}
   auth:
     jwt-secret: ${JWT_SECRET:development-secret-change-me-32-bytes}
     access-token-minutes: ${ACCESS_TOKEN_MINUTES:15}
@@ -142,6 +149,7 @@ app:
       review-analysis-model: ${REVIEW_ANALYSIS_MODEL:anthropic/claude-opus-5.5}
       review-analysis-effort: ${REVIEW_ANALYSIS_EFFORT:high}
 
+# Synchronous RestClient enforces connect/read timeouts directly (aiVision 8s, aiEnrich 45s > python 38s deadline, aiReviewAnalysis 50s).
 resilience4j:
   circuitbreaker:
     instances:
@@ -155,11 +163,21 @@ resilience4j:
         minimumNumberOfCalls: 10
         failureRateThreshold: 50
         waitDurationInOpenState: 30s
+      aiFlavor:
+        slidingWindowSize: 10
+        minimumNumberOfCalls: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 30s
+        ignoreExceptions:
+          - app.bottleuniverse.common.error.ApiException
       aiReviewAnalysis:
         slidingWindowSize: 10
         minimumNumberOfCalls: 5
         failureRateThreshold: 50
         waitDurationInOpenState: 60s
+        ignoreExceptions:
+          - app.bottleuniverse.infra.ai.PythonAiGateway$AiConfigUnavailableException
+          - app.bottleuniverse.infra.ai.PythonAiGateway$NonRetryableReviewAnalysisException
   bulkhead:
     instances:
       aiVision:
@@ -168,14 +186,9 @@ resilience4j:
       aiEnrich:
         maxConcurrentCalls: 5
         maxWaitDuration: 0ms
+      aiFlavor:
+        maxConcurrentCalls: 10
+        maxWaitDuration: 0ms
       aiReviewAnalysis:
         maxConcurrentCalls: 3
         maxWaitDuration: 0ms
-  timelimiter:
-    instances:
-      aiVision:
-        timeoutDuration: 8s
-      aiEnrich:
-        timeoutDuration: 12s
-      aiReviewAnalysis:
-        timeoutDuration: 60s

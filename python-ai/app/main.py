@@ -1,0 +1,495 @@
+"""Stateless Python 3.10 AI Microservice (ADR-0001).
+
+Spring Boot Core handles 100% of external client contracts, authentication, and PostgreSQL
+transactions. This service executes isolated Vision extraction, Claude Web Search Enrich
+(`web_search_20250305` + `pause_turn` + `emit_product`), Flavor vectorization/UMAP 3D
+positioning (`FlavorEmbedder`), and Long-Review BizRouter LLM analysis behind `X-Internal-Token`.
+"""
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import os
+import re
+import time
+from contextlib import asynccontextmanager
+from typing import Any, Optional
+
+import anthropic
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from app.embedder import FlavorEmbedder
+
+logger = logging.getLogger("python_ai")
+
+APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
+INTERNAL_TOKEN = os.getenv("PYTHON_AI_INTERNAL_TOKEN", "dev-internal-token")
+BIZROUTER_BASE_URL = os.getenv("BIZROUTER_BASE_URL", "https://api.bizrouter.ai")
+BIZROUTER_API_KEY = os.getenv("BIZROUTER_API_KEY", "").strip()
+WEB_ENRICH_ENABLED = os.getenv("WEB_ENRICH_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+ENRICH_TOTAL_DEADLINE_SECONDS = float(os.getenv("ENRICH_TOTAL_DEADLINE_SECONDS", "38.0"))
+VISION_MODEL = os.getenv("VISION_MODEL", "anthropic/claude-sonnet-4-5")
+ENRICH_MODEL = os.getenv("ENRICH_MODEL", "anthropic/claude-sonnet-4-5")
+FLAVOR_MODEL = os.getenv("FLAVOR_MODEL", "anthropic/claude-haiku-4-5")
+REVIEW_ANALYSIS_MODEL = os.getenv("REVIEW_ANALYSIS_MODEL", "anthropic/claude-opus-5.5")
+FLAVOR_MODEL_PATH = os.getenv("BOTTLE_FLAVOR_MODEL_PATH", "")
+PROMPT_VERSION = "review-flavor-v2"
+
+WEB_SEARCH_TOOL = {"type": "web_search_20250305", "name": "web_search", "max_uses": 4}
+EMIT_PRODUCT_TOOL = {
+    "name": "emit_product",
+    "description": "웹 조사로 확인한 술 정보를 구조화해 반환. 확인 불가면 found=false.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "found": {"type": "boolean"},
+            "name": {"type": ["string", "null"]},
+            "producer": {"type": ["string", "null"]},
+            "category": {"type": ["string", "null"], "enum": ["위스키", "와인", "맥주", "사케", "기타", None]},
+            "country": {"type": ["string", "null"]},
+            "region": {"type": ["string", "null"]},
+            "abv": {"type": ["number", "null"]},
+            "age": {"type": ["integer", "null"]},
+            "vintage": {"type": ["integer", "null"]},
+            "price_usd": {"type": ["number", "null"]},
+            "rarity": {"type": ["string", "null"]},
+            "description": {"type": ["string", "null"]},
+            "confidence": {"type": "number"},
+        },
+        "required": ["found", "name", "producer", "category", "abv", "age", "vintage", "confidence"],
+    },
+}
+
+AXES = [
+    "sweet", "acidity", "umami", "tannin", "body",
+    "carbonation", "alcohol", "finish", "fruity", "floral_herbal",
+    "nutty_roasted", "oak_vanilla", "spicy", "yeast_earthy", "peat_smoky",
+]
+
+LABELS = {
+    "sweet": "단맛", "acidity": "산미", "umami": "감칠맛", "tannin": "탄닌",
+    "body": "바디", "carbonation": "탄산", "alcohol": "알코올 감",
+    "finish": "피니시(여운)", "fruity": "과일향", "floral_herbal": "꽃·허브향",
+    "nutty_roasted": "견과·로스팅", "oak_vanilla": "오크·바닐라", "spicy": "스파이시",
+    "yeast_earthy": "효모·흙내음", "peat_smoky": "피트·스모키",
+}
+
+BASELINES = {
+    "whisky": [3, 1, 1, 1, 6, 0, 7, 7, 4, 2, 4, 6, 4, 1, 2],
+    "wine": [3, 6, 2, 5, 5, 0, 3, 5, 6, 4, 1, 3, 2, 2, 0],
+    "beer": [3, 2, 2, 1, 4, 7, 2, 4, 3, 3, 3, 1, 2, 5, 0],
+    "sake": [4, 3, 5, 0, 4, 1, 3, 4, 5, 4, 1, 1, 1, 4, 0],
+}
+
+CATEGORY_ALIASES = {
+    "위스키": "whisky", "증류주": "whisky", "whisky": "whisky", "whiskey": "whisky",
+    "와인": "wine", "wine": "wine",
+    "맥주": "beer", "beer": "beer",
+    "사케": "sake", "sake": "sake", "청주": "sake",
+}
+
+_EMBEDDER: Optional[FlavorEmbedder] = None
+
+
+def _load_embedder() -> Optional[FlavorEmbedder]:
+    if not FLAVOR_MODEL_PATH or not os.path.exists(FLAVOR_MODEL_PATH):
+        return None
+    try:
+        emb = FlavorEmbedder.load(FLAVOR_MODEL_PATH)
+        if not emb.is_fitted:
+            return None
+        # Warmup smoke verification: guarantees Numba/UMAP transform actually works before reporting fitted=True
+        emb.transform_one([3.0] * len(AXES))
+        return emb
+    except Exception as exc:
+        logger.warning("Embedder load/warmup failed from %s (%s); reporting flavor_space_fitted=False", FLAVOR_MODEL_PATH, exc)
+        return None
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global _EMBEDDER
+    if APP_ENV == "production" and (not INTERNAL_TOKEN or INTERNAL_TOKEN == "dev-internal-token"):
+        raise RuntimeError("PYTHON_AI_INTERNAL_TOKEN must be set to a strong non-default value in production")
+    _EMBEDDER = _load_embedder()
+    yield
+    _EMBEDDER = None
+
+
+app = FastAPI(title="Bottle Universe Python 3.10 AI Service", version="0.3.0", lifespan=lifespan)
+
+
+# ── Anthropic SDK Exception Handlers (P1-C: exact HTTP status mapping for Spring CB/Cooldown) ──
+@app.exception_handler(anthropic.AuthenticationError)
+async def _handle_auth_error(_req: Request, _exc: anthropic.AuthenticationError):
+    return JSONResponse(status_code=401, content={"error": {"code": "llm_auth_error"}})
+
+
+@app.exception_handler(anthropic.PermissionDeniedError)
+async def _handle_perm_error(_req: Request, _exc: anthropic.PermissionDeniedError):
+    return JSONResponse(status_code=403, content={"error": {"code": "llm_permission_denied"}})
+
+
+@app.exception_handler(anthropic.NotFoundError)
+async def _handle_not_found(_req: Request, _exc: anthropic.NotFoundError):
+    return JSONResponse(status_code=404, content={"error": {"code": "llm_model_not_found"}})
+
+
+@app.exception_handler(anthropic.RateLimitError)
+async def _handle_rate_limit(_req: Request, _exc: anthropic.RateLimitError):
+    return JSONResponse(status_code=429, content={"error": {"code": "llm_rate_limited"}})
+
+
+@app.exception_handler(anthropic.APITimeoutError)
+async def _handle_timeout(_req: Request, _exc: anthropic.APITimeoutError):
+    return JSONResponse(status_code=504, content={"error": {"code": "llm_timeout"}})
+
+
+@app.exception_handler(anthropic.APIConnectionError)
+async def _handle_conn_error(_req: Request, _exc: anthropic.APIConnectionError):
+    return JSONResponse(status_code=502, content={"error": {"code": "llm_connection_error"}})
+
+
+@app.exception_handler(anthropic.APIStatusError)
+async def _handle_status_error(_req: Request, exc: anthropic.APIStatusError):
+    status = exc.status_code if 400 <= exc.status_code < 500 else 502
+    return JSONResponse(status_code=status, content={"error": {"code": "llm_upstream_error"}})
+
+
+def require_internal_token(x_internal_token: Optional[str] = Header(default=None)) -> None:
+    if not x_internal_token or not hmac.compare_digest(x_internal_token, INTERNAL_TOKEN):
+        raise HTTPException(status_code=401, detail={"code": "unauthorized_internal_call"})
+
+
+def _bizrouter_client(title: str, timeout: float = 45.0) -> anthropic.Anthropic:
+    return anthropic.Anthropic(
+        api_key=BIZROUTER_API_KEY,
+        base_url=BIZROUTER_BASE_URL,
+        timeout=timeout,
+        max_retries=0,
+        default_headers={"X-Title": title},
+    )
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    start, end = raw_text.find("{"), raw_text.rfind("}")
+    if start == -1 or end <= start:
+        raise HTTPException(status_code=502, detail={"code": "invalid_llm_output"})
+    try:
+        parsed = json.loads(raw_text[start : end + 1])
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=502, detail={"code": "invalid_llm_output"}) from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=502, detail={"code": "invalid_llm_output"})
+    return parsed
+
+
+def _norm_age(val: Any) -> Optional[int]:
+    if val is None or val == "":
+        return None
+    m = re.search(r"\d+", str(val))
+    return int(m.group()) if m else None
+
+
+def _stub_vectorize(text: str, category: Optional[str]) -> dict[str, Any]:
+    scores: dict[str, Optional[int]] = {axis: None for axis in AXES}
+    lower = (text or "").lower()
+    if any(k in lower for k in ("피트", "스모키", "peat", "smoky")):
+        scores["peat_smoky"] = 8
+    if any(k in lower for k in ("바닐라", "오크", "vanilla", "oak")):
+        scores["oak_vanilla"] = 7
+    if any(k in lower for k in ("달콤", "단맛", "sweet", "honey")):
+        scores["sweet"] = 6
+    known = [ax for ax in AXES if scores[ax] is not None]
+    canon = CATEGORY_ALIASES.get((category or "").strip().lower()) or CATEGORY_ALIASES.get((category or "").strip())
+    return {
+        "scores": scores,
+        "labels": LABELS,
+        "known": known,
+        "coverage": round(len(known) / len(AXES), 3),
+        "category": canon,
+        "source": "stub",
+    }
+
+
+class VisionExtractIn(BaseModel):
+    image_base64: Optional[str] = Field(default=None, max_length=15_000_000)
+    mime: Optional[str] = Field(default=None, max_length=64)
+    hint: Optional[dict[str, Any]] = None
+
+
+class EnrichIn(BaseModel):
+    producer: Optional[str] = None
+    brand: Optional[str] = None
+    expression: Optional[str] = None
+    age: Optional[str] = None
+    abv: Optional[float] = None
+    cask: Optional[str] = None
+    vintage: Optional[str] = None
+    category: Optional[str] = None
+    country: Optional[str] = None
+    confidence: Optional[float] = None
+
+
+class FlavorVectorizeIn(BaseModel):
+    text: str = Field(max_length=6000)
+    category: Optional[str] = None
+
+
+class FlavorPositionIn(BaseModel):
+    text: Optional[str] = Field(default=None, max_length=6000)
+    scores: Optional[dict[str, Optional[int]]] = None
+    category: Optional[str] = None
+
+
+class ReviewAnalyzeIn(BaseModel):
+    body: str = Field(min_length=1, max_length=6000)
+    category: Optional[str] = None
+
+
+@app.get("/internal/live")
+def internal_live():
+    """Unauthenticated minimal liveness probe for container healthchecks."""
+    return {"status": "alive"}
+
+
+@app.get("/internal/health", dependencies=[Depends(require_internal_token)])
+def internal_health():
+    has_key = bool(BIZROUTER_API_KEY)
+    enrich_ready = has_key and WEB_ENRICH_ENABLED
+    fitted = _EMBEDDER is not None and _EMBEDDER.is_fitted
+    return {
+        "status": "ok",
+        "gateway": "bizrouter",
+        "model": REVIEW_ANALYSIS_MODEL,
+        "extractor": "claude_vision" if has_key else "stub",
+        "enricher": "web-search" if enrich_ready else "disabled",
+        "vectorizer": "llm" if has_key else "stub",
+        "flavor_space_fitted": fitted,
+        "flavor_dims": _EMBEDDER.n_components if fitted else 3,
+    }
+
+
+@app.post("/internal/v1/vision/extract", dependencies=[Depends(require_internal_token)])
+def extract_label(body: VisionExtractIn):
+    hint = body.hint or {}
+    if not BIZROUTER_API_KEY or not body.image_base64:
+        return {
+            "producer": hint.get("producer"),
+            "brand": hint.get("brand"),
+            "expression": hint.get("expression"),
+            "age": hint.get("age"),
+            "abv": hint.get("abv"),
+            "cask": hint.get("cask"),
+            "vintage": hint.get("vintage"),
+            "category": hint.get("category"),
+            "country": hint.get("country"),
+            "confidence": hint.get("confidence", 0.9 if hint else None),
+        }
+
+    mime = body.mime if body.mime in ("image/jpeg", "image/png", "image/webp", "image/gif") else "image/jpeg"
+    client = _bizrouter_client("bottle-universe-vision", timeout=7.0)
+    prompt = (
+        "Read the bottle label in this image and return ONLY a single JSON object with keys: "
+        "producer, brand, expression, age, abv (number or null), cask, vintage, category "
+        "(one of 위스키, 와인, 맥주, 사케 or null), country, confidence (0..1 float). "
+        "Use null for unknown fields."
+    )
+    resp = client.messages.create(
+        model=VISION_MODEL,
+        max_tokens=512,
+        messages=[{
+            "role": "user",
+            "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": mime, "data": body.image_base64}},
+                {"type": "text", "text": prompt},
+            ],
+        }],
+    )
+    text = "\n".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
+    parsed = _extract_json_object(text)
+    return {
+        "producer": parsed.get("producer") or hint.get("producer"),
+        "brand": parsed.get("brand") or hint.get("brand"),
+        "expression": parsed.get("expression") or hint.get("expression"),
+        "age": str(parsed["age"]) if parsed.get("age") is not None else hint.get("age"),
+        "abv": parsed.get("abv") if parsed.get("abv") is not None else hint.get("abv"),
+        "cask": parsed.get("cask") or hint.get("cask"),
+        "vintage": str(parsed["vintage"]) if parsed.get("vintage") is not None else hint.get("vintage"),
+        "category": parsed.get("category") or hint.get("category"),
+        "country": parsed.get("country") or hint.get("country"),
+        "confidence": parsed.get("confidence", 0.8),
+    }
+
+
+@app.post("/internal/v1/enrich", dependencies=[Depends(require_internal_token)])
+def enrich_product(body: EnrichIn):
+    """Port of Bottle_Universe_BE WebEnricher: web_search_20250305 + pause_turn loop + emit_product."""
+    if not BIZROUTER_API_KEY or not WEB_ENRICH_ENABLED:
+        return {"product": None}
+
+    age_num = _norm_age(body.age)
+    vint_num = _norm_age(body.vintage)
+    bits = [
+        body.producer,
+        body.expression,
+        f"{age_num}년" if age_num else None,
+        str(vint_num) if vint_num else None,
+        f"{body.abv}%" if body.abv else None,
+    ]
+    label = " ".join(b for b in bits if b) or "(정보 부족)"
+    query = (
+        f"다음 술병 라벨 정보를 웹에서 조사해줘: '{label}'. "
+        "생산자·주종·원산지·도수·숙성년수/빈티지·대략 시세·희소가치를 확인하고, "
+        "마지막에 반드시 emit_product 도구로 구조화해 반환해. "
+        "실제로 확인되지 않으면 found=false로."
+    )
+
+    deadline = time.monotonic() + ENRICH_TOTAL_DEADLINE_SECONDS
+    messages: list[dict[str, Any]] = [{"role": "user", "content": query}]
+    for _ in range(6):
+        remaining = deadline - time.monotonic()
+        if remaining <= 1.0:
+            logger.warning("web_search enrich exceeded total deadline (%.1fs); returning MISS", ENRICH_TOTAL_DEADLINE_SECONDS)
+            break
+        client = _bizrouter_client("bottle-universe-enrich", timeout=min(15.0, remaining))
+        resp = client.messages.create(
+            model=ENRICH_MODEL,
+            max_tokens=1200,
+            tools=[WEB_SEARCH_TOOL, EMIT_PRODUCT_TOOL],
+            messages=messages,
+        )
+        emit = next(
+            (
+                b.input
+                for b in resp.content
+                if getattr(b, "type", None) == "tool_use" and getattr(b, "name", None) == "emit_product"
+            ),
+            None,
+        )
+        if isinstance(emit, dict):
+            if not emit.get("found"):
+                return {"product": None}
+            name = emit.get("name") or " ".join(x for x in [body.producer, body.expression] if x) or "(미상)"
+            producer = emit.get("producer") or body.producer
+            attrs = {
+                "producer": producer,
+                "age": emit.get("age"),
+                "vintage": emit.get("vintage"),
+                "abv": emit.get("abv"),
+                "cask": body.cask,
+                "price_usd": emit.get("price_usd"),
+                "rarity": emit.get("rarity"),
+                "web_confidence": emit.get("confidence"),
+            }
+            return {
+                "product": {
+                    "id": "",
+                    "name": name,
+                    "brand": producer or "",
+                    "category": emit.get("category") or "기타",
+                    "variety": "",
+                    "abv": emit.get("abv"),
+                    "country": emit.get("country") or "",
+                    "region": emit.get("region") or "",
+                    "description": emit.get("description") or "(web-derived)",
+                    "attributes": attrs,
+                    "source": "web_ondemand",
+                }
+            }
+        if getattr(resp, "stop_reason", None) == "pause_turn":
+            messages.append({"role": "assistant", "content": resp.content})
+            continue
+        break
+    return {"product": None}
+
+
+@app.post("/internal/v1/flavor/vectorize", dependencies=[Depends(require_internal_token)])
+def vectorize_flavor(body: FlavorVectorizeIn):
+    if not BIZROUTER_API_KEY:
+        return _stub_vectorize(body.text, body.category)
+    client = _bizrouter_client("bottle-universe-flavor-vec", timeout=7.0)
+    prompt = (
+        f"Score only the flavor axes explicitly mentioned in this tasting note on an integer 0..10 scale "
+        f"(null if not mentioned). Allowed keys: {', '.join(AXES)}. Return ONLY JSON {{\"scores\": {{...}}}}.\n"
+        f"Category: {body.category or 'unknown'}\nText: {body.text}"
+    )
+    resp = client.messages.create(
+        model=FLAVOR_MODEL,
+        max_tokens=512,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    text = "\n".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
+    parsed = _extract_json_object(text)
+    raw_scores = parsed.get("scores") if isinstance(parsed.get("scores"), dict) else {}
+    scores: dict[str, Optional[int]] = {}
+    for ax in AXES:
+        val = raw_scores.get(ax)
+        scores[ax] = max(0, min(10, int(val))) if isinstance(val, int) and not isinstance(val, bool) else None
+    known = [ax for ax in AXES if scores[ax] is not None]
+    canon = CATEGORY_ALIASES.get((body.category or "").strip().lower()) or CATEGORY_ALIASES.get((body.category or "").strip())
+    return {
+        "scores": scores,
+        "labels": LABELS,
+        "known": known,
+        "coverage": round(len(known) / len(AXES), 3),
+        "category": canon,
+        "source": "llm",
+    }
+
+
+@app.post("/internal/v1/flavor/position", dependencies=[Depends(require_internal_token)])
+def position_flavor(body: FlavorPositionIn):
+    if not body.text and not body.scores:
+        raise HTTPException(status_code=400, detail={"code": "text_or_scores_required"})
+    if _EMBEDDER is None or not _EMBEDDER.is_fitted:
+        raise HTTPException(status_code=409, detail={"code": "flavor_space_not_built"})
+    if body.scores is not None:
+        scores = {ax: body.scores.get(ax) for ax in AXES}
+        known = [ax for ax in AXES if scores[ax] is not None]
+        canon = CATEGORY_ALIASES.get((body.category or "").strip().lower()) or CATEGORY_ALIASES.get((body.category or "").strip())
+        flavor = {
+            "scores": scores,
+            "labels": LABELS,
+            "known": known,
+            "coverage": round(len(known) / len(AXES), 3),
+            "category": canon,
+            "source": "input",
+        }
+    else:
+        flavor = vectorize_flavor(FlavorVectorizeIn(text=body.text or "", category=body.category))
+        scores = flavor["scores"]
+        canon = flavor["category"]
+    baseline = BASELINES.get(canon or "", [3, 3, 2, 2, 5, 2, 4, 5, 4, 3, 2, 3, 2, 3, 0])
+    vec = [float(scores[ax] if scores[ax] is not None else baseline[i]) for i, ax in enumerate(AXES)]
+    coords = _EMBEDDER.transform_one(vec)
+    return {"coordinates": coords, "flavor": flavor}
+
+
+@app.post("/internal/v1/reviews/analyze", dependencies=[Depends(require_internal_token)])
+def analyze_review(body: ReviewAnalyzeIn):
+    if not BIZROUTER_API_KEY:
+        raise HTTPException(status_code=401, detail={"code": "bizrouter_api_key_missing"})
+
+    client = _bizrouter_client("bottle-universe-review-analysis", timeout=45.0)
+    prompt = (
+        "Extract only flavor axes explicitly supported by verbatim quotes in <review>. "
+        'Return strict JSON: {"flavors": [{"axis": ..., "score": 0-10 int, "evidence": "verbatim quote"}]}.\n'
+        f"Category: {body.category or 'unknown'}\n"
+        f"<review>\n{body.body}\n</review>"
+    )
+    resp = client.messages.create(
+        model=REVIEW_ANALYSIS_MODEL,
+        max_tokens=1024,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    text_parts = [block.text for block in resp.content if getattr(block, "type", None) == "text"]
+    parsed = _extract_json_object("\n".join(text_parts).strip())
+    return {
+        "flavors": parsed.get("flavors", []),
+        "model_name": REVIEW_ANALYSIS_MODEL,
+        "prompt_version": PROMPT_VERSION,
+    }

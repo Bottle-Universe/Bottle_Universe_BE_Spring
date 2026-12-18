@@ -42,14 +42,14 @@
 ### 대안 C: Spring Boot Core(단일 진입점 · 단일 DB 소유) + Stateless Python AI Microservice 경량 분리
 - **설명**:
   - **Spring Boot Core (Java 21 + Virtual Threads)**가 39개 전체 외부 API, 인증/인가, PostgreSQL 단독 소유(Flyway), 카탈로그 하이브리드 검색(`Matcher`), 도감, 리뷰/집계, 추천(`TasteSpace`), 보관함, 비동기 큐(`FOR UPDATE SKIP LOCKED`), 캐시, **Resilience4j 장애 격리**를 전담한다.
-  - **Python AI Microservice (Python 3.10 고정, DB 무접근)**는 내부망 전용 엔드포인트 5종(`vision/extract`, `enrich/web`, `reviews/analyze`, `flavor/vectorize`, `flavor/transform`)만 제공하는 순수 Stateless 추론기로 축소한다.
+  - **Python AI Microservice (Python 3.10 고정, DB 무접근)**는 내부망 전용 엔드포인트 5종(`/internal/v1/vision/extract`, `/internal/v1/enrich`, `/internal/v1/reviews/analyze`, `/internal/v1/flavor/vectorize`, `/internal/v1/flavor/position`)만 제공하는 순수 Stateless 추론기로 축소한다.
   - 상품 3D 좌표는 DB(`product_flavors`)에 사전 계산·영속화하여 `/lookup` 시점의 런타임 AI/UMAP 의존성을 제거한다.
 
 ### 대안 비교 요약
 
 | 평가 기준 | 대안 A (100% Java 단일) | 대안 B (프록시 분기 + DB 공유) | 대안 C (Spring Core + Stateless Python AI) |
 |---|---|---|---|
-| 기존 UMAP 3D 좌표계(`flavor_embedder.pkl`) 호환성 | 불가 (재설계·좌표 왜곡) | 완전 호환 | **완전 호환** (Python 3.10 격리 유지) |
+| UMAP 3D 좌표계(`FlavorEmbedder`) 재현·운영성 | 불가 (재설계·좌표 왜곡) | 호환 가능 | **Python 3.10 격리 + 신규 버전 백필(`backfill_product_flavors.py`)로 안정 재현** |
 | DB 트랜잭션·스키마 단일 소유권 | 단일 소유 (양호) | 이중 소유 (스키마 드리프트 위험) | **Spring Core 단독 소유** (명확한 경계) |
 | AI 장애·지연 시 코어 서비스 생존성 | 스레드 풀/서킷 격리 필요 | 스캔·조회 경로 동반 502 장애 | **프로세스 + Resilience4j 이중 격리 (코어 100% 생존)** |
 | 배포·운영 복잡도 | 낮음 (컨테이너 1개) | 높음 (양쪽 DB/인증 동기화) | 중간 (내부 Stateless 컨테이너 1개 추가) |
@@ -62,7 +62,7 @@
 
 1. 외부 클라이언트(`Bottle_Universe_FE`)와 PostgreSQL 16은 오직 **Spring Boot Core**와만 통신한다.
 2. 카탈로그 후보 검색과 DF/IDF 리랭크(`matcher.py`), 주종 내 백분위 추천(`recommend/engine.py`)은 외부 AI가 아닌 결정론적 도메인 알고리즘이므로 **Java로 직접 이식**하여 내부 네트워크 홉 없이 메모리/DB에서 고속 처리한다.
-3. 순수 ML/LLM 의존 영역(Claude Vision, Claude Web Search, 긴 리뷰 Structured Output 추출 및 `ground_scores` 검증, UMAP `transform`)만 **Stateless Python 3.10 서비스**로 분리하고, 모든 호출을 Spring Core의 **Resilience4j(CircuitBreaker, TimeLimiter, Bulkhead)** 뒤에 배치한다.
+3. 순수 ML/LLM 의존 영역(Claude Vision, Claude Web Search, 긴 리뷰 Structured Output 추출, UMAP `transform`)만 **Stateless Python 3.10 서비스**로 분리하고, 모든 호출을 Spring Core의 **Resilience4j(CircuitBreaker, Bulkhead) + 동기 `RestClient` 소켓 타임아웃** 뒤에 배치한다.
 
 ---
 
@@ -70,7 +70,7 @@
 
 ### 긍정적 효과 (Positive)
 - **완벽한 장애 격리**: Python AI 컨테이너가 OOM으로 재시작되거나 Anthropic API가 30초 이상 지연되어도, Spring Core의 인증·도감·상품 상세·로컬 `/lookup`·리뷰·보관함 API는 영향 없이 동작하며 `/scan_base64` 역시 500/502 대신 서킷 브레이커 폴백(`LOW_CONFIDENCE`/`MISS` → 수동 검색 유도)으로 우아하게 저하(Graceful Degradation)된다.
-- **런타임 독립성 확보**: Java 21 LTS와 Python 3.10(Numba/UMAP 호환 버전)을 각자의 최적 런타임으로 독립 업그레이드·스케일링할 수 있다.
+- **런타임 독립성 및 워밍업 가드 확보**: Java 21 LTS와 Python 3.10을 독립 배포·스케일링할 수 있다. 특히 Numba/pynndescent 버전 차이에 따른 레거시 피클 직렬화 오류(실물 371KB pkl `KeyError: 78` 재현 확인)를 방어하기 위해 `_load_embedder()` 기동 시 `transform_one` 워밍업 검증을 강제하고, 운영 컷오버 시 `scripts/backfill_product_flavors.py`로 현재 Python 3.10 런타임에 맞는 새 `flavor_models.version` 피클·DB 좌표를 일괄 생성하는 정책을 채택했다.
 - **조회 성능 극대화**: `pipeline.py`의 조회 시점 실시간 `flavor.position()` 호출을 제거하고 DB 영속 좌표(`product_flavors`)로 전환하여 `/lookup` 지연을 수백 ms~수 초에서 수십 ms로 단축한다.
 
 ### 감수하는 비용 및 완화책 (Negative & Mitigations)
@@ -78,4 +78,4 @@
 - **두 컨테이너 간 내부 계약 관리 필요** → `/internal/v1/*` 요청·응답 JSON 스키마를 OpenAPI/Contract Test로 고정하고, `docker-compose.yml` 헬스체크 및 Python 이미지 빌드 시 `embedder.transform_one()` 스모크 검증을 강제한다.
 
 ### 검증 기준 (Verification)
-- Phase 4에서 `docker stop python-ai` 상태로 k6 부하를 인가했을 때 코어 API 에러율 **0%**, `/scan_base64` 5xx 에러율 **0%**(정상 폴백 응답 반환), `/health`의 `extractor: "stub"` 상태 전이가 즉시 동작함을 검증한다.
+- Phase 4 통합 카오스 테스트(`Phase4LookupWorkerChaosIntegrationTest`: Python AI 미연결 `base-url=http://127.0.0.1:19999` 장애 주입, Testcontainers PostgreSQL 16 + Redis 7)에서 코어 API(`/health`, `/v1/dogam/countries`, `/lookup`) HTTP 200 유지, `/scan_base64` 5xx 0건 및 `aiVision` 서킷 `OPEN` 전환, `/flavor/position` 409의 `aiVision` 미오염, `/health`의 `extractor: "stub"` 상태 전이를 검증한다. (실운영 트래픽 규모 `docker stop python-ai + k6` 부하 시험은 스테이징 컷오버 단계 후속 검증 범위다.)

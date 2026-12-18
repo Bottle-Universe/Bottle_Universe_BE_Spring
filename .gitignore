@@ -14,6 +14,10 @@ build/
 # Secrets & Local Env
 .env
 .env.local
+.env.prod
+backups/
+models/
+*.pkl
 *.pem
 *.key
 *.p12

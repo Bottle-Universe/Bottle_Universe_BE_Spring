@@ -1,0 +1,101 @@
+name: Deploy to OCI (ARM64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+
+concurrency:
+  group: deploy-oci-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push-arm64:
+    name: Build & Push ARM64 Images (GHCR)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push spring-core (linux/arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: |
+            ghcr.io/bottle-universe/bottle_universe_be_spring-core:latest
+            ghcr.io/bottle-universe/bottle_universe_be_spring-core:${{ github.sha }}
+          cache-from: type=gha,scope=spring-core-arm64
+          cache-to: type=gha,mode=max,scope=spring-core-arm64
+
+      - name: Build and push python-ai (linux/arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./python-ai
+          file: ./python-ai/Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: |
+            ghcr.io/bottle-universe/bottle_universe_be_spring-ai:latest
+            ghcr.io/bottle-universe/bottle_universe_be_spring-ai:${{ github.sha }}
+          cache-from: type=gha,scope=python-ai-arm64
+          cache-to: type=gha,mode=max,scope=python-ai-arm64
+
+  deploy-oci:
+    name: Deploy via SSH to OCI VM
+    needs: build-and-push-arm64
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check OCI deploy secrets
+        id: check_secrets
+        env:
+          OCI_HOST: ${{ secrets.OCI_HOST }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
+        run: |
+          if [ -n "$OCI_HOST" ] && [ -n "$OCI_USER" ] && [ -n "$OCI_SSH_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "OCI deploy secrets not configured yet; skipping remote SSH deploy."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Pull images and restart services on OCI
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          OCI_HOST: ${{ secrets.OCI_HOST }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
+          OCI_APP_DIR: ${{ secrets.OCI_APP_DIR }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$OCI_SSH_KEY" > ~/.ssh/oci_deploy
+          chmod 600 ~/.ssh/oci_deploy
+          ssh-keyscan -H "$OCI_HOST" >> ~/.ssh/known_hosts
+          APP_DIR="${OCI_APP_DIR:-/opt/bottle-universe}"
+          ssh -i ~/.ssh/oci_deploy -o StrictHostKeyChecking=yes "${OCI_USER}@${OCI_HOST}" \
+            "set -euo pipefail; cd \"$APP_DIR\" && git pull --ff-only origin main && docker compose --env-file .env.prod -f docker-compose.prod.yml pull spring-core python-ai && docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --remove-orphans && docker image prune -f"

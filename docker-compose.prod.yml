@@ -1,0 +1,184 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: bottle-universe-postgres
+    restart: unless-stopped
+    shm_size: 512mb
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=512MB"
+      - "-c"
+      - "effective_cache_size=2GB"
+      - "-c"
+      - "work_mem=16MB"
+      - "-c"
+      - "maintenance_work_mem=256MB"
+      - "-c"
+      - "max_connections=100"
+    environment:
+      POSTGRES_DB: ${DB_NAME:-bottle_universe}
+      POSTGRES_USER: ${DB_USERNAME:-bottle}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set}
+    expose:
+      - "5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./backups:/backups
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME:-bottle} -d ${DB_NAME:-bottle_universe}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - internal
+
+  redis:
+    image: redis:7-alpine
+    container_name: bottle-universe-redis
+    restart: unless-stopped
+    command:
+      - "redis-server"
+      - "--appendonly"
+      - "yes"
+      - "--maxmemory"
+      - "256mb"
+      - "--maxmemory-policy"
+      - "allkeys-lru"
+      - "--requirepass"
+      - "${REDIS_PASSWORD:?REDIS_PASSWORD must be set}"
+    expose:
+      - "6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    networks:
+      - internal
+
+  python-ai:
+    image: ${PYTHON_AI_IMAGE:-ghcr.io/bottle-universe/bottle_universe_be_spring-ai:latest}
+    build:
+      context: ./python-ai
+    container_name: bottle-universe-python-ai
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      PYTHON_AI_INTERNAL_TOKEN: ${PYTHON_AI_INTERNAL_TOKEN:?PYTHON_AI_INTERNAL_TOKEN must be set}
+      BIZROUTER_BASE_URL: ${BIZROUTER_BASE_URL:-https://api.bizrouter.ai}
+      BIZROUTER_API_KEY: ${BIZROUTER_API_KEY:-}
+      WEB_ENRICH_ENABLED: ${WEB_ENRICH_ENABLED:-false}
+      ENRICH_TOTAL_DEADLINE_SECONDS: ${ENRICH_TOTAL_DEADLINE_SECONDS:-38.0}
+      REVIEW_ANALYSIS_MODEL: ${REVIEW_ANALYSIS_MODEL:-anthropic/claude-opus-5.5}
+      BOTTLE_FLAVOR_MODEL_PATH: /models/flavor_embedder.pkl
+    volumes:
+      - ./models:/models:ro
+    expose:
+      - "8081"
+    mem_limit: 1536m
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/internal/live', timeout=2)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - internal
+
+  spring-core:
+    image: ${SPRING_CORE_IMAGE:-ghcr.io/bottle-universe/bottle_universe_be_spring-core:latest}
+    build:
+      context: .
+    container_name: bottle-universe-spring-core
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      APP_ENV: production
+      SERVER_PORT: 8000
+      DB_URL: jdbc:postgresql://postgres:5432/${DB_NAME:-bottle_universe}
+      DB_USERNAME: ${DB_USERNAME:-bottle}
+      DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set}
+      FLYWAY_BASELINE_ON_MIGRATE: ${FLYWAY_BASELINE_ON_MIGRATE:-true}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:?CORS_ALLOWED_ORIGINS must be set}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set}
+      ACCESS_TOKEN_MINUTES: ${ACCESS_TOKEN_MINUTES:-15}
+      REFRESH_TOKEN_DAYS: ${REFRESH_TOKEN_DAYS:-30}
+      REFRESH_ABSOLUTE_DAYS: ${REFRESH_ABSOLUTE_DAYS:-90}
+      REFRESH_REUSE_GRACE_SECONDS: ${REFRESH_REUSE_GRACE_SECONDS:-5}
+      EMAIL_BACKEND: smtp
+      EMAIL_FROM: ${EMAIL_FROM:?EMAIL_FROM must be set}
+      EMAIL_VERIFICATION_URL: ${EMAIL_VERIFICATION_URL:?EMAIL_VERIFICATION_URL must be set}
+      SMTP_HOST: ${SMTP_HOST:?SMTP_HOST must be set}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_AUTH: ${SMTP_AUTH:-true}
+      SMTP_STARTTLS: ${SMTP_STARTTLS:-true}
+      SMTP_STARTTLS_REQUIRED: ${SMTP_STARTTLS_REQUIRED:-true}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_REDIRECT_URIS: ${GOOGLE_REDIRECT_URIS:-}
+      KAKAO_CLIENT_ID: ${KAKAO_CLIENT_ID:-}
+      KAKAO_CLIENT_SECRET: ${KAKAO_CLIENT_SECRET:-}
+      KAKAO_REDIRECT_URIS: ${KAKAO_REDIRECT_URIS:-}
+      PRODUCT_IMAGE_PROXY_ENABLED: ${PRODUCT_IMAGE_PROXY_ENABLED:-false}
+      PYTHON_AI_BASE_URL: http://python-ai:8081
+      PYTHON_AI_INTERNAL_TOKEN: ${PYTHON_AI_INTERNAL_TOKEN:?PYTHON_AI_INTERNAL_TOKEN must be set}
+      BIZROUTER_BASE_URL: ${BIZROUTER_BASE_URL:-https://api.bizrouter.ai}
+      BIZROUTER_API_KEY: ${BIZROUTER_API_KEY:-}
+      REVIEW_ANALYSIS_MODEL: ${REVIEW_ANALYSIS_MODEL:-anthropic/claude-opus-5.5}
+      REVIEW_ANALYSIS_EFFORT: ${REVIEW_ANALYSIS_EFFORT:-high}
+      REVIEW_WORKER_ENABLED: ${REVIEW_WORKER_ENABLED:-true}
+      JAVA_OPTS: ${JAVA_OPTS:--XX:MaxRAMPercentage=70.0 -XX:+UseG1GC}
+    expose:
+      - "8000"
+    mem_limit: 2048m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health > /dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 45s
+      retries: 5
+    networks:
+      - internal
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: bottle-universe-caddy
+    restart: unless-stopped
+    depends_on:
+      spring-core:
+        condition: service_healthy
+    environment:
+      API_DOMAIN: ${API_DOMAIN:?API_DOMAIN must be set}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - internal
+
+volumes:
+  pg_data:
+  redis_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  internal:
+    driver: bridge

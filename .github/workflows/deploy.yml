@@ -99,12 +99,14 @@ jobs:
         run: |
           COMMAND_JSON=$(jq -n --arg sha "$DEPLOY_SHA" '{
             commands: [
+              "#!/bin/bash",
               "set -euo pipefail",
               "cd /opt/bottle-universe",
               "sudo -u ubuntu git fetch --depth=1 origin " + $sha,
               "sudo -u ubuntu git checkout --detach " + $sha,
               "IMAGE_TAG=" + $sha + " docker compose --env-file .env.prod -f docker-compose.prod.yml pull spring-core python-ai",
               "IMAGE_TAG=" + $sha + " docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --remove-orphans",
+              "docker compose --env-file .env.prod -f docker-compose.prod.yml exec -T caddy caddy reload --config /etc/caddy/Caddyfile",
               "for i in $(seq 1 30); do if docker compose --env-file .env.prod -f docker-compose.prod.yml exec -T spring-core curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1; then echo HEALTH_OK; exit 0; fi; sleep 3; done; echo HEALTH_FAILED; exit 1"
             ]
           }')

@@ -32,13 +32,16 @@ fi
 # 4. Ensure SSM Agent is active (zero-SSH Session Manager & CD)
 systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service || true
 
-# 5. Prepare application workspace
-mkdir -p /opt/bottle-universe/models /opt/bottle-universe/backups
-chown -R ubuntu:ubuntu /opt/bottle-universe
+# 5. Prepare application workspace (clone first into empty dir, then create runtime subdirs)
+mkdir -p /opt/bottle-universe
+chown ubuntu:ubuntu /opt/bottle-universe
 
 if [ ! -d /opt/bottle-universe/.git ]; then
   sudo -u ubuntu git clone "https://github.com/${github_repo}.git" /opt/bottle-universe
 fi
+
+mkdir -p /opt/bottle-universe/models /opt/bottle-universe/backups
+chown -R ubuntu:ubuntu /opt/bottle-universe/models /opt/bottle-universe/backups
 
 cat >/opt/bottle-universe/.aws-infra.env <<EOF
 AWS_REGION=${aws_region}

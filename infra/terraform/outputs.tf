@@ -28,6 +28,11 @@ output "github_deploy_role_arn" {
   value       = aws_iam_role.github_deploy.arn
 }
 
+output "ecr_repository_prefix" {
+  description = "GitHub Actions variable AWS_ECR_REPOSITORY_PREFIX"
+  value       = local.name_prefix
+}
+
 output "ssm_connect_command" {
   description = "Zero-SSH shell command to connect to the EC2 host via AWS SSM Session Manager"
   value       = "aws ssm start-session --region ${var.aws_region} --target ${aws_instance.app.id}"

@@ -4,8 +4,9 @@ resource "aws_db_parameter_group" "postgres16" {
   description = "PostgreSQL 16 production parameters (TLS enforced, slow query logging)"
 
   parameter {
-    name  = "rds.force_ssl"
-    value = "1"
+    name         = "rds.force_ssl"
+    value        = "1"
+    apply_method = "pending-reboot"
   }
 
   parameter {

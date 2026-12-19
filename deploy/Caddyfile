@@ -1,4 +1,8 @@
+{$CADDY_GLOBAL_OPTIONS}
+
 {$API_DOMAIN} {
+	{$CADDY_SITE_TLS}
+
 	encode zstd gzip
 
 	header {

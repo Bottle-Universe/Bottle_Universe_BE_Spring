@@ -101,7 +101,7 @@ resource "aws_security_group" "ec2" {
   vpc_id      = aws_vpc.main.id
 
   ingress {
-    description      = "HTTP for Let's Encrypt ACME and HTTPS redirect"
+    description      = "HTTP for ACME validation and HTTPS redirects"
     from_port        = 80
     to_port          = 80
     protocol         = "tcp"

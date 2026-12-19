@@ -99,6 +99,12 @@ variable "github_repo" {
   default     = "Bottle-Universe/Bottle_Universe_BE_Spring"
 }
 
+variable "github_oidc_subject" {
+  description = "Exact GitHub Actions OIDC subject for main, including immutable repository IDs when applicable"
+  type        = string
+  default     = null
+}
+
 variable "create_github_oidc_provider" {
   description = "Set false if your AWS account already has an OIDC provider for token.actions.githubusercontent.com"
   type        = bool

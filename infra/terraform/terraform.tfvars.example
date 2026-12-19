@@ -10,6 +10,7 @@ db_name                      = "bottle_universe"
 db_username                  = "bottle"
 # db_password                = "SET_VIA_TF_VAR_db_password_OR_LOCAL_TFVARS"
 github_repo                  = "Bottle-Universe/Bottle_Universe_BE_Spring"
+github_oidc_subject          = "repo:Bottle-Universe@319667926/Bottle_Universe_BE_Spring@1498031107:ref:refs/heads/main"
 create_github_oidc_provider  = true
 monthly_budget_usd           = 70
 alert_email                  = "you@example.com"

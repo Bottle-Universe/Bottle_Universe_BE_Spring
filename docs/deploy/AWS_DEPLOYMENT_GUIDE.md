@@ -33,7 +33,8 @@ flowchart LR
 
     EC2 -->|"IAM Instance Profile"| S3[("S3 Encrypted Backups<br/>30d Lifecycle")]
     EC2 -.->|"Metrics & Alarms"| CW["CloudWatch + SNS + Budgets"]
-    GHA["GitHub Actions<br/>(ARM64 Build + OIDC)"] -->|"GHCR Push"| GHCR["GitHub Container Registry"]
+    GHA["GitHub Actions<br/>(ARM64 Build + OIDC)"] -->|"Push"| ECR["Private Amazon ECR"]
+    EC2 -->|"Pull"| ECR
     GHA -->|"OIDC AssumeRole<br/>ssm:SendCommand"| EC2
     PyAI --> BizRouter["BizRouter AI Gateway"]
 ```
@@ -42,7 +43,7 @@ flowchart LR
 - **네트워크 격리**: RDS PostgreSQL 16은 퍼블릭 IP가 없는 Private Subnet에 배치하고, Security Group에서 **EC2 SG의 5432 포트만 허용**합니다.
 - **Zero-SSH 운영**: EC2에 22번 포트를 열지 않고 **AWS SSM Session Manager**로 접속하며, CD 파이프라인도 **GitHub OIDC + SSM**으로 동작해 정적 AWS 키나 SSH 개인키가 필요 없습니다.
 - **비용 최적화 (월 약 7~9만원 / AWS 크레딧 100만원으로 1년 이상 운영)**:
-  - ARM64 Graviton(`t4g.medium` + `db.t4g.micro`) 채택, NAT Gateway($35/월) 및 ALB($20/월) 제거(Caddy 자동 HTTPS 대체), GHCR 무료 이미지 저장소 활용, AWS Budgets 월 상한 알람 기본 포함.
+  - ARM64 Graviton(`t4g.medium` + `db.t4g.micro`) 채택, NAT Gateway($35/월) 및 ALB($20/월) 제거(Caddy 자동 HTTPS 대체), AWS Budgets 월 상한 알람 기본 포함.
 
 ---
 
@@ -76,12 +77,13 @@ terraform plan
 terraform apply
 ```
 
-`terraform apply`가 끝나면 출력되는 아래 6개 값을 확인합니다:
+`terraform apply`가 끝나면 배포에 필요한 출력값을 확인합니다.
 - `ec2_public_ip`: 도메인 `A` 레코드 연결 IP
 - `ec2_instance_id`: GitHub Secret `AWS_EC2_INSTANCE_ID`
 - `rds_endpoint`: `.env.prod`의 `DB_HOST`
 - `s3_backup_bucket`: DB 덤프 이관 및 일일 백업용 S3 버킷
 - `github_deploy_role_arn`: GitHub Secret `AWS_DEPLOY_ROLE_ARN`
+- `ecr_repository_prefix`: GitHub Actions 변수 `AWS_ECR_REPOSITORY_PREFIX`
 - `ssm_connect_command`: EC2 Zero-SSH 접속 명령어
 
 > **DNS 설정**: 도메인 DNS에 `A` 레코드 `api.your-domain.com → <ec2_public_ip>`를 등록합니다.
@@ -141,7 +143,7 @@ PGPASSWORD="${DB_PASSWORD}" PGSSLMODE=require psql \
 ```bash
 cd /opt/bottle-universe
 
-# 1. 전체 스택 기동 (초기 1회 --build 또는 GHCR 이미지 Pull)
+# 1. 전체 스택 기동 (초기 로컬 이미지 빌드)
 docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
 
 # 2. Flyway V1 베이스라인 마킹 및 V2~V4 적용 로그 확인
@@ -166,12 +168,17 @@ curl -fsS "https://${API_DOMAIN}/v1/dogam/countries" | jq '.country_count, .prod
 
 ## 6. GitHub Actions OIDC 자동 배포 및 일일 S3 백업 설정
 
-### 6.1 GitHub Secrets 등록 (`Settings → Secrets and variables → Actions`)
-- `AWS_DEPLOY_ROLE_ARN`: Terraform 출력 `github_deploy_role_arn`
-- `AWS_EC2_INSTANCE_ID`: Terraform 출력 `ec2_instance_id`
-- *(GitHub Packages에서 `bottle_universe_be_spring-core`, `bottle_universe_be_spring-ai` Visibility를 **Public**으로 설정)*
+### 6.1 GitHub Actions 배포 설정 (`Settings → Secrets and variables → Actions`)
 
-이제 `main`에 머지될 때마다 `.github/workflows/deploy.yml`이 **ARM64 이미지 빌드(GHCR) → GitHub OIDC 인증 → SSM으로 동일 커밋 SHA 코드·이미지 배포 → `/health` 검증**까지 자동 수행합니다.
+- GitHub Secret `AWS_DEPLOY_ROLE_ARN`에는 Terraform 출력 `github_deploy_role_arn`을 등록합니다.
+- GitHub Secret `AWS_EC2_INSTANCE_ID`에는 Terraform 출력 `ec2_instance_id`를 등록합니다.
+- GitHub Actions 변수 `AWS_ECR_REPOSITORY_PREFIX`에는 Terraform 출력 `ecr_repository_prefix`를 등록합니다.
+- GitHub Actions 변수 `AWS_REGION`에는 AWS 리전을 등록합니다. 기본값은 `ap-northeast-2`입니다.
+- GitHub Actions 변수 `AWS_DEPLOY_HEALTH_URL`에는 EC2의 공개 HTTPS `/health` 주소를 등록합니다.
+
+`main`에 코드가 머지되면 GitHub Actions가 OIDC로 AWS에 인증하고 ARM64 이미지 두 개를 커밋 SHA 태그로 비공개 ECR에 올립니다. EC2는 인스턴스 역할로 이미지를 내려받고, 워크플로는 SSM 배포와 공개 HTTPS `/health`를 확인합니다. 빈 카탈로그에서는 `catalog_empty`가 표시될 수 있습니다.
+
+EC2에서 배포된 이미지 설정을 재사용하려면 Compose에 `--env-file .env.prod --env-file /etc/bottle-universe/release.env`를 지정합니다. 고정 IP에서 HTTPS를 제공하는 호스트에서는 `-f docker-compose.prod.yml -f /etc/bottle-universe/compose.ip.yml`도 함께 지정합니다.
 
 ### 6.2 EC2 일일 RDS 논리 백업 → S3 자동 업로드 (crontab)
 ```bash

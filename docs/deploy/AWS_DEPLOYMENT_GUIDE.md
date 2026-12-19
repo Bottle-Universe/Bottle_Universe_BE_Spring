@@ -1,0 +1,193 @@
+# AWS 프로덕션 배포 및 DB 무중단 승계 가이드 (EC2 Graviton + RDS PG16 + Terraform)
+
+이 문서는 **Bottle Universe Spring Boot Core + Python 3.10 AI + Redis 7 + Caddy(자동 HTTPS) + AWS RDS PostgreSQL 16**을 **AWS 서울 리전(`ap-northeast-2`)**에 **Terraform(IaC)**과 **GitHub Actions OIDC + AWS SSM(Zero-SSH)**으로 배포하는 절차를 정리합니다.
+
+---
+
+## 1. AWS 프로덕션 아키텍처
+
+```mermaid
+flowchart LR
+    Client["Expo Web / Android Client"] -->|HTTPS 443| DNS["DNS (Route 53 / Cloudflare)"]
+    DNS --> EIP["Elastic IP"]
+
+    subgraph VPC["AWS VPC (10.20.0.0/16 · ap-northeast-2)"]
+        subgraph Pub["Public Subnet (No Port 22 SSH)"]
+            subgraph EC2["EC2 t4g.medium (ARM64 Graviton · 2vCPU/4GB)"]
+                Caddy["Caddy 2<br/>Auto TLS · /actuator 403"]
+                Spring["Spring Boot 3.4 Core<br/>Java 21 Virtual Threads"]
+                PyAI["Python 3.10 AI<br/>Vision · Search · UMAP · Review LLM"]
+                Redis[("Redis 7<br/>Rate Limit · L2 Cache")]
+                Caddy --> Spring
+                Spring --> Redis
+                Spring --> PyAI
+            end
+        end
+
+        subgraph Priv["Private Isolated Subnets (2 AZs · No Public IP)"]
+            RDS[("RDS PostgreSQL 16<br/>db.t4g.micro · gp3 Encrypted<br/>TLS Required · SG Isolated")]
+        end
+
+        Spring -->|"TCP 5432 (TLS)<br/>EC2 SG only"| RDS
+    end
+
+    EC2 -->|"IAM Instance Profile"| S3[("S3 Encrypted Backups<br/>30d Lifecycle")]
+    EC2 -.->|"Metrics & Alarms"| CW["CloudWatch + SNS + Budgets"]
+    GHA["GitHub Actions<br/>(ARM64 Build + OIDC)"] -->|"GHCR Push"| GHCR["GitHub Container Registry"]
+    GHA -->|"OIDC AssumeRole<br/>ssm:SendCommand"| EC2
+    PyAI --> BizRouter["BizRouter AI Gateway"]
+```
+
+### 설계 핵심 포인트
+- **네트워크 격리**: RDS PostgreSQL 16은 퍼블릭 IP가 없는 Private Subnet에 배치하고, Security Group에서 **EC2 SG의 5432 포트만 허용**합니다.
+- **Zero-SSH 운영**: EC2에 22번 포트를 열지 않고 **AWS SSM Session Manager**로 접속하며, CD 파이프라인도 **GitHub OIDC + SSM**으로 동작해 정적 AWS 키나 SSH 개인키가 필요 없습니다.
+- **비용 최적화 (월 약 7~9만원 / AWS 크레딧 100만원으로 1년 이상 운영)**:
+  - ARM64 Graviton(`t4g.medium` + `db.t4g.micro`) 채택, NAT Gateway($35/월) 및 ALB($20/월) 제거(Caddy 자동 HTTPS 대체), GHCR 무료 이미지 저장소 활용, AWS Budgets 월 상한 알람 기본 포함.
+
+---
+
+## 2. 사전 준비 (로컬 머신)
+
+```bash
+# 1. AWS CLI 자격 증명 설정 (IAM User 또는 aws sso login)
+aws configure
+aws sts get-caller-identity
+
+# 2. Terraform 설치 (macOS Homebrew 기준)
+brew tap hashicorp/tap && brew install hashicorp/tap/terraform
+# Session Manager 플러그인 (Zero-SSH 접속용)
+brew install --cask session-manager-plugin
+```
+
+---
+
+## 3. Terraform으로 AWS 인프라 생성 (`infra/terraform/`)
+
+```bash
+cd infra/terraform
+cp terraform.tfvars.example terraform.tfvars
+# terraform.tfvars에서 alert_email 등을 수정 (db_password는 환경변수 권장)
+
+export TF_VAR_db_password="$(openssl rand -hex 20)"
+echo "RDS DB_PASSWORD=${TF_VAR_db_password}"   # 안전한 비밀번호 관리자에 저장
+
+terraform init
+terraform plan
+terraform apply
+```
+
+`terraform apply`가 끝나면 출력되는 아래 6개 값을 확인합니다:
+- `ec2_public_ip`: 도메인 `A` 레코드 연결 IP
+- `ec2_instance_id`: GitHub Secret `AWS_EC2_INSTANCE_ID`
+- `rds_endpoint`: `.env.prod`의 `DB_HOST`
+- `s3_backup_bucket`: DB 덤프 이관 및 일일 백업용 S3 버킷
+- `github_deploy_role_arn`: GitHub Secret `AWS_DEPLOY_ROLE_ARN`
+- `ssm_connect_command`: EC2 Zero-SSH 접속 명령어
+
+> **DNS 설정**: 도메인 DNS에 `A` 레코드 `api.your-domain.com → <ec2_public_ip>`를 등록합니다.
+
+---
+
+## 4. 기존 FastAPI 운영 DB(16.8만 건) 무중단 승계
+
+Private Subnet의 RDS에 직접 접근하지 않고 **S3 암호화 버킷 → EC2(SSM) → RDS** 경로로 안전하게 복원합니다.
+
+### 4.1 기존 FastAPI 서버에서 덤프 생성 후 S3 업로드
+```bash
+pg_dump --format=custom --no-owner --no-privileges \
+  "$OLD_DATABASE_URL" -f bottle_universe_as_is.dump
+
+aws s3 cp bottle_universe_as_is.dump \
+  "s3://<s3_backup_bucket>/migration/bottle_universe_as_is.dump" --sse AES256
+```
+
+### 4.2 EC2에 SSM 접속 후 `.env.prod` 작성 및 RDS 복원
+```bash
+# 로컬에서 Zero-SSH 접속 (terraform output ssm_connect_command)
+aws ssm start-session --region ap-northeast-2 --target <ec2_instance_id>
+
+# EC2 내부 (ubuntu 사용자로 전환)
+sudo su - ubuntu
+cd /opt/bottle-universe
+
+# 운영 환경변수 작성
+cp deploy/env.prod.example .env.prod
+chmod 600 .env.prod
+vi .env.prod   # API_DOMAIN, DB_HOST(rds_endpoint), DB_PASSWORD, 기존 JWT_SECRET, SMTP/SES, OAuth, BizRouter 입력
+
+# S3에서 덤프 다운로드 및 RDS 복원
+source .env.prod && source .aws-infra.env
+aws s3 cp "s3://${S3_BACKUP_BUCKET}/migration/bottle_universe_as_is.dump" ./backups/
+
+PGPASSWORD="${DB_PASSWORD}" PGSSLMODE=require psql \
+  -h "${DB_HOST}" -p "${DB_PORT}" -U "${DB_USERNAME}" -d "${DB_NAME}" \
+  -c "CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_trgm;"
+
+PGPASSWORD="${DB_PASSWORD}" PGSSLMODE=require pg_restore \
+  --no-owner --no-privileges --clean --if-exists \
+  -h "${DB_HOST}" -p "${DB_PORT}" -U "${DB_USERNAME}" -d "${DB_NAME}" \
+  ./backups/bottle_universe_as_is.dump
+
+# 복원 건수 확인 (약 168,363건)
+PGPASSWORD="${DB_PASSWORD}" PGSSLMODE=require psql \
+  -h "${DB_HOST}" -p "${DB_PORT}" -U "${DB_USERNAME}" -d "${DB_NAME}" \
+  -c "SELECT COUNT(*) AS active_products FROM products WHERE is_active = true;"
+```
+
+---
+
+## 5. 애플리케이션 기동 (Flyway `V1→V4` 자동 승계) 및 3D 모델 백필
+
+```bash
+cd /opt/bottle-universe
+
+# 1. 전체 스택 기동 (초기 1회 --build 또는 GHCR 이미지 Pull)
+docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
+
+# 2. Flyway V1 베이스라인 마킹 및 V2~V4 적용 로그 확인
+docker compose --env-file .env.prod -f docker-compose.prod.yml logs -f spring-core
+
+# 3. 3D 향미 좌표 모델 백필 (RDS TLS 연결)
+source .env.prod
+docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm \
+  -v "$(pwd)/models:/models" \
+  -e "DATABASE_URL=postgresql://${DB_USERNAME}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}/${DB_NAME}?sslmode=require" \
+  python-ai python -m scripts.backfill_product_flavors \
+  --version umap-v1 --model-out /models/flavor_embedder.pkl
+
+docker compose --env-file .env.prod -f docker-compose.prod.yml restart python-ai
+
+# 4. 외부 HTTPS 스모크 체크 (Caddy 자동 Let's Encrypt 인증서 발급)
+curl -fsS "https://${API_DOMAIN}/health" | jq .
+curl -fsS "https://${API_DOMAIN}/v1/dogam/countries" | jq '.country_count, .product_total'
+```
+
+---
+
+## 6. GitHub Actions OIDC 자동 배포 및 일일 S3 백업 설정
+
+### 6.1 GitHub Secrets 등록 (`Settings → Secrets and variables → Actions`)
+- `AWS_DEPLOY_ROLE_ARN`: Terraform 출력 `github_deploy_role_arn`
+- `AWS_EC2_INSTANCE_ID`: Terraform 출력 `ec2_instance_id`
+- *(GitHub Packages에서 `bottle_universe_be_spring-core`, `bottle_universe_be_spring-ai` Visibility를 **Public**으로 설정)*
+
+이제 `main`에 머지될 때마다 `.github/workflows/deploy.yml`이 **ARM64 이미지 빌드(GHCR) → GitHub OIDC 인증 → SSM으로 동일 커밋 SHA 코드·이미지 배포 → `/health` 검증**까지 자동 수행합니다.
+
+### 6.2 EC2 일일 RDS 논리 백업 → S3 자동 업로드 (crontab)
+```bash
+chmod +x /opt/bottle-universe/deploy/backup-rds-to-s3.sh
+crontab -e
+# 매일 03:30 UTC (12:30 KST) S3 암호화 백업 (30일 후 S3 Lifecycle 자동 만료)
+30 3 * * * /opt/bottle-universe/deploy/backup-rds-to-s3.sh >> /opt/bottle-universe/backups/cron.log 2>&1
+```
+
+---
+
+## 7. 리소스 정리 (크레딧 종료 시)
+
+```bash
+cd infra/terraform
+# RDS 삭제 보호 해제 후 전체 정리
+terraform apply -var="rds_deletion_protection=false"
+terraform destroy -var="rds_deletion_protection=false"
+```

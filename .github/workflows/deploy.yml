@@ -1,0 +1,134 @@
+name: Deploy to AWS (ARM64 + OIDC/SSM)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+
+concurrency:
+  group: deploy-aws-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  build-and-push-arm64:
+    name: Build & Push ARM64 Images (GHCR)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push spring-core (linux/arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: |
+            ghcr.io/bottle-universe/bottle_universe_be_spring-core:latest
+            ghcr.io/bottle-universe/bottle_universe_be_spring-core:${{ github.sha }}
+          cache-from: type=gha,scope=spring-core-arm64
+          cache-to: type=gha,mode=max,scope=spring-core-arm64
+
+      - name: Build and push python-ai (linux/arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./python-ai
+          file: ./python-ai/Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: |
+            ghcr.io/bottle-universe/bottle_universe_be_spring-ai:latest
+            ghcr.io/bottle-universe/bottle_universe_be_spring-ai:${{ github.sha }}
+          cache-from: type=gha,scope=python-ai-arm64
+          cache-to: type=gha,mode=max,scope=python-ai-arm64
+
+  deploy-aws-ssm:
+    name: Deploy to EC2 via AWS OIDC + SSM
+    needs: build-and-push-arm64
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check AWS OIDC deploy secrets
+        id: check_secrets
+        env:
+          AWS_DEPLOY_ROLE_ARN: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          AWS_EC2_INSTANCE_ID: ${{ secrets.AWS_EC2_INSTANCE_ID }}
+        run: |
+          if [ -n "$AWS_DEPLOY_ROLE_ARN" ] && [ -n "$AWS_EC2_INSTANCE_ID" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "AWS_DEPLOY_ROLE_ARN / AWS_EC2_INSTANCE_ID not configured yet; skipping remote SSM deploy."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure AWS credentials via GitHub OIDC (no static keys)
+        if: steps.check_secrets.outputs.configured == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'ap-northeast-2' }}
+
+      - name: Trigger pinned-SHA deployment via AWS SSM SendCommand
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          INSTANCE_ID: ${{ secrets.AWS_EC2_INSTANCE_ID }}
+          DEPLOY_SHA: ${{ github.sha }}
+          AWS_REGION: ${{ vars.AWS_REGION || 'ap-northeast-2' }}
+        run: |
+          COMMAND_JSON=$(jq -n --arg sha "$DEPLOY_SHA" '{
+            commands: [
+              "#!/bin/bash",
+              "set -euo pipefail",
+              "cd /opt/bottle-universe",
+              "sudo -u ubuntu git fetch --depth=1 origin " + $sha,
+              "sudo -u ubuntu git checkout --detach " + $sha,
+              "IMAGE_TAG=" + $sha + " docker compose --env-file .env.prod -f docker-compose.prod.yml pull spring-core python-ai",
+              "IMAGE_TAG=" + $sha + " docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --remove-orphans",
+              "docker compose --env-file .env.prod -f docker-compose.prod.yml exec -T caddy caddy reload --config /etc/caddy/Caddyfile",
+              "for i in $(seq 1 30); do if docker compose --env-file .env.prod -f docker-compose.prod.yml exec -T spring-core curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1; then echo HEALTH_OK; exit 0; fi; sleep 3; done; echo HEALTH_FAILED; exit 1"
+            ]
+          }')
+
+          CMD_ID=$(aws ssm send-command \
+            --region "$AWS_REGION" \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Deploy Bottle Universe ${DEPLOY_SHA:0:7}" \
+            --parameters "$COMMAND_JSON" \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "Waiting for SSM command $CMD_ID..."
+          aws ssm wait command-executed \
+            --region "$AWS_REGION" \
+            --command-id "$CMD_ID" \
+            --instance-id "$INSTANCE_ID"
+
+          aws ssm get-command-invocation \
+            --region "$AWS_REGION" \
+            --command-id "$CMD_ID" \
+            --instance-id "$INSTANCE_ID" \
+            --query "{Status:Status,Stdout:StandardOutputContent,Stderr:StandardErrorContent}" \
+            --output json

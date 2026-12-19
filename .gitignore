@@ -14,7 +14,19 @@ build/
 # Secrets & Local Env
 .env
 .env.local
+.env.prod
+backups/
+models/
+*.pkl
 *.pem
+
+# Terraform
+infra/terraform/.terraform/
+infra/terraform/*.tfstate
+infra/terraform/*.tfstate.*
+infra/terraform/terraform.tfvars
+infra/terraform/*.tfvars.json
+infra/terraform/crash.log
 *.key
 *.p12
 *.jks

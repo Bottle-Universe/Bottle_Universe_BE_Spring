@@ -134,6 +134,7 @@ app:
     kakao-client-id: ${KAKAO_CLIENT_ID:}
     kakao-client-secret: ${KAKAO_CLIENT_SECRET:}
     kakao-redirect-uris: ${KAKAO_REDIRECT_URIS:}
+    allow-local-web-callbacks: ${OAUTH_ALLOW_LOCAL_WEB_CALLBACKS:false}
     rate-limit:
       enabled: ${AUTH_RATE_LIMIT_ENABLED:true}
       max-requests: ${AUTH_RATE_LIMIT_MAX_REQUESTS:20}

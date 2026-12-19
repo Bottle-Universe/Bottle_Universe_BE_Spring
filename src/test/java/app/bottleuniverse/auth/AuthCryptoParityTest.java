@@ -139,6 +139,30 @@ public class AuthCryptoParityTest {
     }
 
     @Test
+    void productionLocalWebOptInAllowsOnlyTheMatchingProvidersCallback() {
+        AuthProperties props = new AuthProperties();
+        props.setJwtSecret("prod-strong-random-secret-key-at-least-32-chars-0123456789");
+        props.setEmailVerificationUrl("https://auth.bottleuniverse.app/verify");
+        props.setEmailBackend("smtp");
+        props.setSmtpHost("smtp.example.com");
+        props.setAllowLocalWebCallbacks(true);
+        props.setGoogleRedirectUris(List.of("http://localhost:8081/oauth/google/callback"));
+        props.setKakaoRedirectUris(List.of("http://localhost:8081/oauth/kakao/callback"));
+        props.assertSafe("production");
+
+        props.setGoogleRedirectUris(List.of("http://localhost:8081/oauth/kakao/callback"));
+        assertThatThrownBy(() -> props.assertSafe("production"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("HTTPS");
+
+        props.setGoogleRedirectUris(List.of("http://localhost:8081/oauth/google/callback"));
+        props.setEmailVerificationUrl("http://localhost:8081/auth/verify-email");
+        assertThatThrownBy(() -> props.assertSafe("production"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("HTTPS");
+    }
+
+    @Test
     void rateLimitFilterNeverTrustsRawXForwardedForHeaderDirectly() throws Exception {
         AuthRateLimiter limiter = Mockito.mock(AuthRateLimiter.class);
         when(limiter.check(eq("_v1_auth_email_login"), eq("203.0.113.10")))

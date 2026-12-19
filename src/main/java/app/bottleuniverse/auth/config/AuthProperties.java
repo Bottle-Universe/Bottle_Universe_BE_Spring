@@ -13,6 +13,7 @@ import java.util.Set;
  * 인증·JWT·OAuth·이메일·Rate Limit 설정.
  * 모든 환경에서 JWT secret의 UTF-8 바이트 길이(>= 32)를 기동 시 검증하며,
  * production 환경에서는 개발 시크릿, 비-HTTPS redirect URI, console 이메일 백엔드를 차단한다.
+ * 명시적으로 활성화하면 Expo Web의 제공자별 localhost 콜백을 허용한다.
  */
 @ConfigurationProperties(prefix = "app.auth")
 public class AuthProperties {
@@ -24,13 +25,15 @@ public class AuthProperties {
             EXAMPLE_JWT_SECRET
     );
     private static final Set<String> LOOPBACK_HOSTS = Set.of("localhost", "127.0.0.1", "::1");
+    private static final String GOOGLE_LOCAL_WEB_CALLBACK = "http://localhost:8081/oauth/google/callback";
+    private static final String KAKAO_LOCAL_WEB_CALLBACK = "http://localhost:8081/oauth/kakao/callback";
     private static final List<String> DEV_GOOGLE_REDIRECTS = List.of(
             "http://localhost:8000/docs",
-            "http://localhost:8081/oauth/google/callback"
+            GOOGLE_LOCAL_WEB_CALLBACK
     );
     private static final List<String> DEV_KAKAO_REDIRECTS = List.of(
             "http://localhost:8000/docs",
-            "http://localhost:8081/oauth/kakao/callback"
+            KAKAO_LOCAL_WEB_CALLBACK
     );
 
     private String jwtSecret = DEVELOPMENT_JWT_SECRET;
@@ -49,6 +52,7 @@ public class AuthProperties {
     private String kakaoClientId = "";
     private String kakaoClientSecret = "";
     private List<String> kakaoRedirectUris = List.of();
+    private boolean allowLocalWebCallbacks;
     private RateLimit rateLimit = new RateLimit();
 
     @Value("${app.env:development}")
@@ -74,10 +78,10 @@ public class AuthProperties {
             throw new IllegalStateException("KAKAO_REDIRECT_URIS is required in production when KAKAO_CLIENT_ID is set");
         }
         for (String uri : redirectUrisFor("google", env)) {
-            validateWebUrl(uri, production);
+            validateWebUrl(uri, production && !(allowLocalWebCallbacks && GOOGLE_LOCAL_WEB_CALLBACK.equals(uri)));
         }
         for (String uri : redirectUrisFor("kakao", env)) {
-            validateWebUrl(uri, production);
+            validateWebUrl(uri, production && !(allowLocalWebCallbacks && KAKAO_LOCAL_WEB_CALLBACK.equals(uri)));
         }
         if (!"bottleuniverse://verify".equals(emailVerificationUrl) || !"development".equalsIgnoreCase(env)) {
             validateWebUrl(emailVerificationUrl, production);
@@ -130,6 +134,14 @@ public class AuthProperties {
 
     private static boolean hasText(String s) {
         return s != null && !s.isBlank();
+    }
+
+    public boolean isAllowLocalWebCallbacks() {
+        return allowLocalWebCallbacks;
+    }
+
+    public void setAllowLocalWebCallbacks(boolean allowLocalWebCallbacks) {
+        this.allowLocalWebCallbacks = allowLocalWebCallbacks;
     }
 
     public String getJwtSecret() {

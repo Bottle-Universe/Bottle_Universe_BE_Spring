@@ -1,0 +1,14 @@
+.git
+.github
+.gradle
+.idea
+build
+docs
+infra
+python-ai
+models
+deploy
+.env
+.env.*
+docker-compose*.yml
+*.md

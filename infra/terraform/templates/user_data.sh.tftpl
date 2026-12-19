@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export DEBIAN_FRONTEND=noninteractive
+
+# 1. Configure 2GB swap buffer for smooth UMAP backfill / container restarts on 4GB RAM
+if [ ! -f /swapfile ]; then
+  fallocate -l 2G /swapfile
+  chmod 600 /swapfile
+  mkswap /swapfile
+  swapon /swapfile
+  echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+
+# 2. Install base tools, PostgreSQL 16 client (pg_dump/pg_restore/psql), and Docker Engine
+apt-get update
+apt-get install -y --no-install-recommends \
+  ca-certificates curl git jq gnupg lsb-release unzip postgresql-client
+
+curl -fsSL https://get.docker.com | sh
+usermod -aG docker ubuntu || true
+systemctl enable --now docker
+
+# 3. Install AWS CLI v2 (ARM64) for S3 backup/restore
+if ! command -v aws >/dev/null 2>&1; then
+  curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip" -o /tmp/awscliv2.zip
+  unzip -q /tmp/awscliv2.zip -d /tmp
+  /tmp/aws/install
+  rm -rf /tmp/aws /tmp/awscliv2.zip
+fi
+
+# 4. Ensure SSM Agent is active (zero-SSH Session Manager & CD)
+systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service || true
+
+# 5. Prepare application workspace
+mkdir -p /opt/bottle-universe/models /opt/bottle-universe/backups
+chown -R ubuntu:ubuntu /opt/bottle-universe
+
+if [ ! -d /opt/bottle-universe/.git ]; then
+  sudo -u ubuntu git clone "https://github.com/${github_repo}.git" /opt/bottle-universe
+fi
+
+cat >/opt/bottle-universe/.aws-infra.env <<EOF
+AWS_REGION=${aws_region}
+S3_BACKUP_BUCKET=${backup_bucket}
+EOF
+chown ubuntu:ubuntu /opt/bottle-universe/.aws-infra.env

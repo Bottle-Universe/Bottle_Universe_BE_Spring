@@ -9,6 +9,7 @@ import io.jsonwebtoken.Jwts;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.util.LinkedMultiValueMap;
@@ -17,7 +18,9 @@ import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 
+import java.io.IOException;
 import java.math.BigInteger;
+import java.net.HttpURLConnection;
 import java.net.SocketTimeoutException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -79,7 +82,7 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
     private final Object jwksLock = new Object();
     private volatile Map<String, PublicKey> cachedAppleKeys = Map.of();
     private volatile Instant appleKeysExpiresAt = Instant.EPOCH;
-    private volatile Instant lastAppleJwksFetchAt = Instant.EPOCH;
+    private volatile Instant lastAppleJwksAttemptAt = Instant.EPOCH;
 
     @Autowired
     public HttpOAuthProviderClient(AuthProperties authProperties, ObjectMapper objectMapper) {
@@ -103,10 +106,18 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
     }
 
     private static RestClient defaultRestClient() {
-        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        SimpleClientHttpRequestFactory factory = new NoRedirectClientHttpRequestFactory();
         factory.setConnectTimeout(Duration.ofSeconds(5));
         factory.setReadTimeout(Duration.ofSeconds(10));
         return RestClient.builder().requestFactory(factory).build();
+    }
+
+    private static final class NoRedirectClientHttpRequestFactory extends SimpleClientHttpRequestFactory {
+        @Override
+        protected void prepareConnection(HttpURLConnection connection, String httpMethod) throws IOException {
+            super.prepareConnection(connection, httpMethod);
+            connection.setInstanceFollowRedirects(false);
+        }
     }
 
     @Override
@@ -253,12 +264,24 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
         form.add("token_type_hint", "refresh_token");
 
         try {
-            restClient.post()
+            ResponseEntity<Void> response = restClient.post()
                     .uri(APPLE_REVOKE_URL)
                     .contentType(MediaType.APPLICATION_FORM_URLENCODED)
                     .body(encodeFormUrlEncoded(form))
                     .retrieve()
                     .toBodilessEntity();
+            int status = response.getStatusCode().value();
+            if (status != 200) {
+                throw new ProviderRevokeException(
+                        "Apple token revocation returned unexpected status",
+                        "apple",
+                        "unexpected_status",
+                        status,
+                        false
+                );
+            }
+        } catch (ProviderRevokeException ex) {
+            throw ex;
         } catch (RestClientResponseException ex) {
             int status = ex.getStatusCode().value();
             String reason = extractSafeErrorReason(ex);
@@ -288,13 +311,25 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
         form.add("target_id", providerSubject);
 
         try {
-            restClient.post()
+            ResponseEntity<Void> response = restClient.post()
                     .uri(KAKAO_UNLINK_URL)
                     .header(HttpHeaders.AUTHORIZATION, "KakaoAK " + authProperties.getKakaoAdminKey().strip())
                     .contentType(MediaType.APPLICATION_FORM_URLENCODED)
                     .body(encodeFormUrlEncoded(form))
                     .retrieve()
                     .toBodilessEntity();
+            int status = response.getStatusCode().value();
+            if (status != 200) {
+                throw new ProviderRevokeException(
+                        "Kakao unlink returned unexpected status",
+                        "kakao",
+                        "unexpected_status",
+                        status,
+                        false
+                );
+            }
+        } catch (ProviderRevokeException ex) {
+            throw ex;
         } catch (RestClientResponseException ex) {
             int status = ex.getStatusCode().value();
             Integer kakaoCode = extractKakaoErrorCode(ex);
@@ -303,7 +338,7 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
                 return;
             }
             String reason = kakaoCode != null ? "kakao_" + kakaoCode : extractSafeErrorReason(ex);
-            boolean permanent = status >= 400 && status < 500 && status != 429;
+            boolean permanent = isPermanentRevokeFailure(status, reason);
             throw new ProviderRevokeException("Kakao unlink failed", "kakao", reason, status, permanent);
         } catch (ResourceAccessException ex) {
             String reason = ex.getCause() instanceof SocketTimeoutException ? "timeout" : "network_error";
@@ -387,10 +422,11 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
             if (cached != null) {
                 return cached;
             }
-            // Enforce minimum cooldown between JWKS cache-miss refreshes to prevent arbitrary-kid lock/HTTP storms.
-            if (!cachedAppleKeys.isEmpty() && now.isBefore(lastAppleJwksFetchAt.plus(APPLE_JWKS_MIN_REFRESH_INTERVAL))) {
-                throw new OAuthExchangeException("Unknown Apple signing key id", stage, "unknown_kid", null);
-            }
+        }
+        // Enforce minimum cooldown between JWKS fetch attempts even when the previous fetch failed or cache is empty.
+        if (now.isBefore(lastAppleJwksAttemptAt.plus(APPLE_JWKS_MIN_REFRESH_INTERVAL))) {
+            String reason = cachedAppleKeys.isEmpty() ? "jwks_unavailable" : "unknown_kid";
+            throw new OAuthExchangeException("Apple JWKS refresh cooldown active", stage, reason, null);
         }
         synchronized (jwksLock) {
             Instant lockedNow = clock.instant();
@@ -399,15 +435,20 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
                 if (cached != null) {
                     return cached;
                 }
-                if (!cachedAppleKeys.isEmpty()
-                        && lockedNow.isBefore(lastAppleJwksFetchAt.plus(APPLE_JWKS_MIN_REFRESH_INTERVAL))) {
-                    throw new OAuthExchangeException("Unknown Apple signing key id", stage, "unknown_kid", null);
-                }
             }
-            Map<String, PublicKey> refreshed = fetchAppleJwks(stage);
-            Instant fetchedAt = clock.instant();
+            if (lockedNow.isBefore(lastAppleJwksAttemptAt.plus(APPLE_JWKS_MIN_REFRESH_INTERVAL))) {
+                String reason = cachedAppleKeys.isEmpty() ? "jwks_unavailable" : "unknown_kid";
+                throw new OAuthExchangeException("Apple JWKS refresh cooldown active", stage, reason, null);
+            }
+            lastAppleJwksAttemptAt = lockedNow;
+            Map<String, PublicKey> refreshed;
+            try {
+                refreshed = fetchAppleJwks(stage);
+            } finally {
+                lastAppleJwksAttemptAt = clock.instant();
+            }
+            Instant fetchedAt = lastAppleJwksAttemptAt;
             cachedAppleKeys = refreshed;
-            lastAppleJwksFetchAt = fetchedAt;
             appleKeysExpiresAt = fetchedAt.plus(APPLE_JWKS_TTL);
             PublicKey key = refreshed.get(kid);
             if (key == null) {
@@ -550,7 +591,7 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
         if ("temporarily_unavailable".equals(reason) || "server_error".equals(reason)) {
             return false;
         }
-        return status >= 400 && status < 500 && status != 429;
+        return status >= 400 && status < 500 && status != 408 && status != 429;
     }
 
     private static byte[] encodeFormUrlEncoded(MultiValueMap<String, String> form) {

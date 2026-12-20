@@ -147,6 +147,15 @@ app:
       enabled: ${AUTH_RATE_LIMIT_ENABLED:true}
       max-requests: ${AUTH_RATE_LIMIT_MAX_REQUESTS:20}
       window-seconds: ${AUTH_RATE_LIMIT_WINDOW_SECONDS:60}
+    account-deletion:
+      max-concurrent: ${ACCOUNT_DELETION_MAX_CONCURRENT:3}
+      budget-ms: ${ACCOUNT_DELETION_BUDGET_MS:20000}
+      lock-timeout-ms: ${ACCOUNT_DELETION_LOCK_TIMEOUT_MS:5000}
+    cleanup:
+      enabled: ${AUTH_CLEANUP_ENABLED:true}
+      poll-interval-ms: ${AUTH_CLEANUP_POLL_INTERVAL_MS:60000}
+      batch-size: ${AUTH_CLEANUP_BATCH_SIZE:20}
+      lease-seconds: ${AUTH_CLEANUP_LEASE_SECONDS:120}
   ai:
     python-service:
       base-url: ${PYTHON_AI_BASE_URL:http://localhost:8081}

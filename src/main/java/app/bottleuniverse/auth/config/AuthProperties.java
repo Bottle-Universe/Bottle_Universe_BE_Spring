@@ -80,6 +80,8 @@ public class AuthProperties {
     private String applePrivateKey = "";
     private boolean allowLocalWebCallbacks;
     private RateLimit rateLimit = new RateLimit();
+    private AccountDeletion accountDeletion = new AccountDeletion();
+    private Cleanup cleanup = new Cleanup();
 
     @Value("${app.env:development}")
     private String appEnv = "development";
@@ -402,6 +404,91 @@ public class AuthProperties {
 
     public void setRateLimit(RateLimit rateLimit) {
         this.rateLimit = rateLimit;
+    }
+
+    public AccountDeletion getAccountDeletion() {
+        return accountDeletion;
+    }
+
+    public void setAccountDeletion(AccountDeletion accountDeletion) {
+        this.accountDeletion = accountDeletion;
+    }
+
+    public Cleanup getCleanup() {
+        return cleanup;
+    }
+
+    public void setCleanup(Cleanup cleanup) {
+        this.cleanup = cleanup;
+    }
+
+    public static class AccountDeletion {
+        private int maxConcurrent = 3;
+        private long budgetMs = 20_000;
+        private int lockTimeoutMs = 5_000;
+
+        public int getMaxConcurrent() {
+            return maxConcurrent;
+        }
+
+        public void setMaxConcurrent(int maxConcurrent) {
+            this.maxConcurrent = maxConcurrent;
+        }
+
+        public long getBudgetMs() {
+            return budgetMs;
+        }
+
+        public void setBudgetMs(long budgetMs) {
+            this.budgetMs = budgetMs;
+        }
+
+        public int getLockTimeoutMs() {
+            return lockTimeoutMs;
+        }
+
+        public void setLockTimeoutMs(int lockTimeoutMs) {
+            this.lockTimeoutMs = lockTimeoutMs;
+        }
+    }
+
+    public static class Cleanup {
+        private boolean enabled = true;
+        private long pollIntervalMs = 60_000;
+        private int batchSize = 20;
+        private int leaseSeconds = 120;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public long getPollIntervalMs() {
+            return pollIntervalMs;
+        }
+
+        public void setPollIntervalMs(long pollIntervalMs) {
+            this.pollIntervalMs = pollIntervalMs;
+        }
+
+        public int getBatchSize() {
+            return batchSize;
+        }
+
+        public void setBatchSize(int batchSize) {
+            this.batchSize = batchSize;
+        }
+
+        public int getLeaseSeconds() {
+            return leaseSeconds;
+        }
+
+        public void setLeaseSeconds(int leaseSeconds) {
+            this.leaseSeconds = leaseSeconds;
+        }
     }
 
     public static class RateLimit {

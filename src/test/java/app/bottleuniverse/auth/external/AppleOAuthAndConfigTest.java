@@ -256,6 +256,153 @@ class AppleOAuthAndConfigTest {
     }
 
     @Test
+    void jwksFailureAndEmptyCacheAlsoEnforce30SecondCooldown() throws Exception {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.now());
+        Clock mutableClock = new Clock() {
+            @Override
+            public ZoneId getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return nowRef.get();
+            }
+        };
+
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        // 1st attempt fails (500, cache stays empty), 2nd attempt at +31s returns empty keys, 3rd at +62s succeeds
+        server.expect(requestTo(HttpOAuthProviderClient.APPLE_JWKS_URL))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withStatus(HttpStatus.INTERNAL_SERVER_ERROR));
+        server.expect(requestTo(HttpOAuthProviderClient.APPLE_JWKS_URL))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess("{\"keys\":[]}", MediaType.APPLICATION_JSON));
+        server.expect(requestTo(HttpOAuthProviderClient.APPLE_JWKS_URL))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess(jwksJson, MediaType.APPLICATION_JSON));
+
+        HttpOAuthProviderClient client = new HttpOAuthProviderClient(
+                configuredAppleProps(), objectMapper, builder.build(), mutableClock
+        );
+
+        String validToken = signAppleIdToken("apple-kid-1", "sub-fail-cooldown", "com.bottleuniverse.app",
+                HttpOAuthProviderClient.APPLE_ISSUER, "raw-nonce-fail-000001", null, null, 600);
+
+        // Initial attempt fails -> engages 30s cooldown even though cache is empty
+        assertThatThrownBy(() -> client.verifyAppleIdentityToken(validToken, "raw-nonce-fail-000001", null))
+                .isInstanceOf(OAuthExchangeException.class);
+
+        // Retry at +5s and +25s MUST NOT hit Apple JWKS
+        nowRef.set(nowRef.get().plusSeconds(5));
+        assertThatThrownBy(() -> client.verifyAppleIdentityToken(validToken, "raw-nonce-fail-000001", null))
+                .isInstanceOf(OAuthExchangeException.class);
+        nowRef.set(nowRef.get().plusSeconds(20));
+        assertThatThrownBy(() -> client.verifyAppleIdentityToken(validToken, "raw-nonce-fail-000001", null))
+                .isInstanceOf(OAuthExchangeException.class);
+
+        // At +31s, retry hits Apple JWKS -> empty keys -> still enforces 30s cooldown
+        nowRef.set(nowRef.get().plusSeconds(6));
+        assertThatThrownBy(() -> client.verifyAppleIdentityToken(validToken, "raw-nonce-fail-000001", null))
+                .isInstanceOf(OAuthExchangeException.class);
+
+        nowRef.set(nowRef.get().plusSeconds(10));
+        assertThatThrownBy(() -> client.verifyAppleIdentityToken(validToken, "raw-nonce-fail-000001", null))
+                .isInstanceOf(OAuthExchangeException.class);
+
+        // At +31s after empty response, retry fetches valid JWKS and succeeds
+        nowRef.set(nowRef.get().plusSeconds(21));
+        SocialProfile verified = client.verifyAppleIdentityToken(validToken, "raw-nonce-fail-000001", null);
+        assertThat(verified.subject()).isEqualTo("sub-fail-cooldown");
+
+        server.verify();
+    }
+
+    @Test
+    void revokeAndUnlinkReject3xxAndNon200AndClassifyHttp408AsTransient() {
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+
+        // Apple revoke: 302 (fail, transient), 204 (fail, transient), 408 (fail, transient)
+        server.expect(requestTo(HttpOAuthProviderClient.APPLE_REVOKE_URL))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withStatus(HttpStatus.FOUND));
+        server.expect(requestTo(HttpOAuthProviderClient.APPLE_REVOKE_URL))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withStatus(HttpStatus.NO_CONTENT));
+        server.expect(requestTo(HttpOAuthProviderClient.APPLE_REVOKE_URL))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withStatus(HttpStatus.REQUEST_TIMEOUT));
+
+        // Kakao unlink: 302 (fail, transient), 204 (fail, transient), 408 (fail, transient)
+        server.expect(requestTo(HttpOAuthProviderClient.KAKAO_UNLINK_URL))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withStatus(HttpStatus.FOUND));
+        server.expect(requestTo(HttpOAuthProviderClient.KAKAO_UNLINK_URL))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withStatus(HttpStatus.NO_CONTENT));
+        server.expect(requestTo(HttpOAuthProviderClient.KAKAO_UNLINK_URL))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withStatus(HttpStatus.REQUEST_TIMEOUT));
+
+        HttpOAuthProviderClient client = new HttpOAuthProviderClient(configuredAppleProps(), objectMapper, builder.build());
+
+        assertThatThrownBy(() -> client.revokeAppleToken("rt-302"))
+                .isInstanceOf(ProviderRevokeException.class)
+                .satisfies(ex -> {
+                    ProviderRevokeException pre = (ProviderRevokeException) ex;
+                    assertThat(pre.httpStatus()).isEqualTo(302);
+                    assertThat(pre.reason()).isEqualTo("unexpected_status");
+                    assertThat(pre.permanent()).isFalse();
+                });
+        assertThatThrownBy(() -> client.revokeAppleToken("rt-204"))
+                .isInstanceOf(ProviderRevokeException.class)
+                .satisfies(ex -> {
+                    ProviderRevokeException pre = (ProviderRevokeException) ex;
+                    assertThat(pre.httpStatus()).isEqualTo(204);
+                    assertThat(pre.permanent()).isFalse();
+                });
+        assertThatThrownBy(() -> client.revokeAppleToken("rt-408"))
+                .isInstanceOf(ProviderRevokeException.class)
+                .satisfies(ex -> {
+                    ProviderRevokeException pre = (ProviderRevokeException) ex;
+                    assertThat(pre.httpStatus()).isEqualTo(408);
+                    assertThat(pre.permanent()).isFalse();
+                });
+
+        assertThatThrownBy(() -> client.unlinkKakaoUser("kakao-302"))
+                .isInstanceOf(ProviderRevokeException.class)
+                .satisfies(ex -> {
+                    ProviderRevokeException pre = (ProviderRevokeException) ex;
+                    assertThat(pre.httpStatus()).isEqualTo(302);
+                    assertThat(pre.reason()).isEqualTo("unexpected_status");
+                    assertThat(pre.permanent()).isFalse();
+                });
+        assertThatThrownBy(() -> client.unlinkKakaoUser("kakao-204"))
+                .isInstanceOf(ProviderRevokeException.class)
+                .satisfies(ex -> {
+                    ProviderRevokeException pre = (ProviderRevokeException) ex;
+                    assertThat(pre.httpStatus()).isEqualTo(204);
+                    assertThat(pre.permanent()).isFalse();
+                });
+        assertThatThrownBy(() -> client.unlinkKakaoUser("kakao-408"))
+                .isInstanceOf(ProviderRevokeException.class)
+                .satisfies(ex -> {
+                    ProviderRevokeException pre = (ProviderRevokeException) ex;
+                    assertThat(pre.httpStatus()).isEqualTo(408);
+                    assertThat(pre.permanent()).isFalse();
+                });
+
+        server.verify();
+    }
+
+    @Test
     void appleRevokeAndKakaoUnlinkDistinguishPermanentTransientAndAlreadyUnlinkedAndNeverLogSecrets() throws Exception {
         RestClient.Builder builder = RestClient.builder();
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();

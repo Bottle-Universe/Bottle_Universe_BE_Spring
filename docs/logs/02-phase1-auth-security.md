@@ -99,7 +99,7 @@ HTTP 400 `invalid_or_expired_signup_token`을 반환한다.
 ## Apple 로그인 및 계정 삭제 (`DELETE /v1/auth/me`) 운영·API 명세
 
 - **외부 연동 해지 계약(Apple·Kakao 공통)**:
-  - `DELETE /v1/auth/me`는 `users` 행을 `FOR UPDATE`로 먼저 잠근 뒤 정렬된 `(provider, provider_subject)` 단위 `pg_advisory_xact_lock`으로 동일 소셜 계정의 `pending_social_signups`를 모두 무효화하고(대기 행의 Apple refresh token은 `provider_revoke_outbox`로 이관), Apple `/auth/revoke`와 Kakao `/v1/user/unlink`를 모두 성공시켜야 로컬 계정 삭제를 커밋한다.
+  - `DELETE /v1/auth/me`, 소셜 로그인/대기 토큰 저장, `/v1/auth/oauth/complete`는 모두 동일한 전역 잠금 순서(**Level 1**: 정렬된 `(provider, provider_subject)` 단위 `pg_advisory_xact_lock` → **Level 2**: `users(id) FOR UPDATE` → **Level 3**: `refresh_family` → **Level 4**: 자식 테이블)를 따른다. `deleteAccount`는 사용자 행 잠금 뒤 소셜 연결 목록이 늘어나지 않았는지 재확인하고(변경 시 잠금 해제 후 재시도), 동일 소셜 계정의 `pending_social_signups`를 모두 무효화(대기 행의 Apple refresh token은 `provider_revoke_outbox`로 이관)한 뒤 Apple `/auth/revoke`와 Kakao `/v1/user/unlink`를 모두 성공시켜야 로컬 계정 삭제를 커밋한다.
   - Apple revoke는 HTTP `200`, Kakao unlink는 HTTP `200` 또는 문서화된 `400`(`code = -101`, 이미 연결 해제)만 성공으로 처리하며, 3xx 리다이렉트(비활성화) 및 기타 상태 코드는 실패로 처리한다.
   - 일시적 장애(타임아웃·네트워크·408·429·5xx·시간 예산 초과·동시 처리 상한 초과·DB lock timeout) 시 HTTP `503` (`error.code = provider_revoke_failed`)을 반환하며 로컬 계정을 보존한다(앱에서 잠시 후 재시도 안내).
   - 서버 설정 오류(자격 증명 누락, Apple `invalid_client` 등 영구 4xx, Kakao Admin Key 오류 등) 시 서버 `ERROR` 로그(`ops.account_deletion_failed`, `ops.provider_revoke_misconfigured`)를 기록하고 HTTP `500` (`error.code = provider_revoke_misconfigured`)을 반환하며 로컬 계정을 보존한다(앱에서 고객센터 문의 안내).
@@ -127,11 +127,71 @@ HTTP 400 `invalid_or_expired_signup_token`을 반환한다.
      - 미완료 외부 공급자 해지:
        - **Kakao 미해지 시** (`kakao_unlinked=0/1`): EC2에서 `.env.prod`의 `KAKAO_ADMIN_KEY`로 `POST https://kapi.kakao.com/v1/user/unlink` (`target_id_type=user_id&target_id=<KAKAO_SUBJECT>`)를 호출해 HTTP `200` 또는 `400/-101`을 확인한다.
        - **Apple 미해지 시** (`apple_revoked=0/1`): 설정 복구 후 `provider_revoke_outbox`에 해당 토큰을 이관하고 `AuthCleanupScheduler`가 정상 `200`으로 소진하는지 확인한다(`SELECT id, provider, attempts, last_error_reason, next_attempt_at FROM provider_revoke_outbox;`).
-     - 로컬 계정 삭제 커밋:
-       ```bash
-       # 1) 동일 provider+subject의 pending_social_signups 제거(Apple 토큰은 필요 시 outbox 이관)
-       # 2) users 행 삭제(ON DELETE CASCADE로 social_accounts, refresh_sessions, user_products, scan_histories, product_reviews, flavor_observations 일괄 삭제)
-       psql "$DATABASE_URL" -c "BEGIN; DELETE FROM pending_social_signups p USING social_accounts s WHERE s.user_id = '<USER_ID>' AND p.provider = s.provider AND p.provider_subject = s.provider_subject; DELETE FROM users WHERE id = '<USER_ID>'; COMMIT;"
+     - 로컬 계정 삭제 커밋 (재시도가 불가능해 DB에서 직접 마무리하는 경우에만 사용 — `AuthService.deleteAccount`와 동일한 **Level 1 `social_identity` 정렬 잠금 → Level 2 `users FOR UPDATE` → 연결 목록 재확인 → 원자적 Outbox CTE 이관** 순서 준수):
+       ```sql
+       -- <USER_ID>를 대상 ID로 치환해 실행한다.
+       -- Step 1에서 확인된 소셜 연결 수와 Step 3에서 잠금 뒤 조회한 수가 다르면 ROLLBACK 후 처음부터 재실행한다.
+       BEGIN;
+       SET LOCAL lock_timeout = '5000ms';
+
+       -- 1) Level 1: 정렬된 (provider, provider_subject) 단위 advisory lock 획득
+       SELECT pg_advisory_xact_lock(hashtextextended('social_identity:' || provider || ':' || provider_subject, 0))
+       FROM (
+           SELECT DISTINCT provider, provider_subject
+           FROM social_accounts
+           WHERE user_id = '<USER_ID>'
+           ORDER BY provider ASC, provider_subject ASC
+       ) locked_identities;
+
+       -- 2) Level 2: users 행 배타 잠금
+       SELECT id FROM users WHERE id = '<USER_ID>' FOR UPDATE;
+
+       -- 3) 잠금 확보 후 연결 목록 재확인(사전 조회 목록과 불일치하면 ROLLBACK 후 재실행)
+       SELECT provider, provider_subject
+       FROM social_accounts
+       WHERE user_id = '<USER_ID>'
+       ORDER BY provider ASC, provider_subject ASC;
+
+       -- 4) 대기 가입 행 삭제 + 미폐기 Apple 토큰을 단일 원자 CTE로 provider_revoke_outbox에 이관
+       WITH target_socials AS (
+           SELECT provider, provider_subject, provider_refresh_token
+           FROM social_accounts
+           WHERE user_id = '<USER_ID>'
+       ),
+       deleted_pending AS (
+           DELETE FROM pending_social_signups p
+           USING target_socials s
+           WHERE p.provider = s.provider
+             AND p.provider_subject = s.provider_subject
+           RETURNING p.provider, p.provider_refresh_token
+       ),
+       apple_tokens AS (
+           SELECT DISTINCT btrim(provider_refresh_token) AS token_value
+           FROM deleted_pending
+           WHERE provider = 'apple'
+             AND provider_refresh_token IS NOT NULL
+             AND btrim(provider_refresh_token) <> ''
+           UNION
+           -- 아직 Apple revoke(200)가 완료되지 않은 경우 아래 SELECT를 유지하고, 이미 200 완료됐다면 제외해도 무방(멱등)
+           SELECT DISTINCT btrim(provider_refresh_token) AS token_value
+           FROM target_socials
+           WHERE provider = 'apple'
+             AND provider_refresh_token IS NOT NULL
+             AND btrim(provider_refresh_token) <> ''
+       ),
+       enqueued AS (
+           INSERT INTO provider_revoke_outbox (provider, token_value)
+           SELECT 'apple', token_value
+           FROM apple_tokens
+           RETURNING id
+       )
+       SELECT (SELECT count(*) FROM deleted_pending) AS deleted_pending_count,
+              (SELECT count(*) FROM enqueued) AS enqueued_outbox_count;
+
+       -- 5) users 행 삭제 (ON DELETE CASCADE로 연관 데이터 일괄 삭제)
+       DELETE FROM users WHERE id = '<USER_ID>';
+       COMMIT;
        ```
+       커밋 후 `AuthCleanupScheduler`가 `provider_revoke_outbox`의 토큰을 `200`으로 소진하는지 `SELECT id, provider, attempts, last_error_reason, next_attempt_at FROM provider_revoke_outbox;`로 확인한다.
 - **기존 Apple 연결 중 `provider_refresh_token`이 없는 계정 수동 철회 안내**:
   - `V5` 마이그레이션 이전 또는 수동 복구/다운그레이드 등으로 `social_accounts.provider_refresh_token`이 비어 있는 Apple 연결 계정은 서버가 Apple `/auth/revoke`를 호출할 수 없다. 해당 사용자는 탈퇴 후 iPhone `설정 → Apple 계정 → Apple로 로그인 → Bottle Universe → Apple 계정 사용 중단`에서 직접 연결을 철회하도록 운영·고객지원 가이드로 안내한다.

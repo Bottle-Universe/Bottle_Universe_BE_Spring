@@ -1135,6 +1135,148 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
 
     @Test
     @SuppressWarnings("unchecked")
+    void concurrentCompleteSocialSignupAndDeleteAccountNeverDeadlock() throws Exception {
+        for (int i = 0; i < 5; i++) {
+            String sub = "apple-compdel-sub-" + i;
+            String idToken = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImNk" + i + "In0.payload.signature";
+            String nonce = "raw-nonce-compdel-0000" + i;
+            when(oauthProviderClient.verifyAppleIdentityToken(eq(idToken), eq(nonce), isNull()))
+                    .thenReturn(new SocialProfile("apple", sub, "compdel" + i + "@example.com", true, null));
+            when(oauthProviderClient.exchangeAppleCode(eq("cd-code-pending-" + i), eq(sub)))
+                    .thenReturn("apple-cd-pending-rt-" + i);
+            when(oauthProviderClient.exchangeAppleCode(eq("cd-code-active-" + i), eq(sub)))
+                    .thenReturn("apple-cd-active-rt-" + i);
+
+            String pendingToken = signupToken(postJson("/v1/auth/oauth/apple", Map.of(
+                    "identity_token", idToken,
+                    "authorization_code", "cd-code-pending-" + i,
+                    "nonce", nonce
+            )));
+            ResponseEntity<Map> created = postJson("/v1/auth/oauth/apple", Map.of(
+                    "identity_token", idToken,
+                    "authorization_code", "cd-code-active-" + i,
+                    "nonce", nonce,
+                    "nickname", "CompDel_" + i
+            ));
+            assertThat(created.getStatusCode()).isEqualTo(HttpStatus.OK);
+            String userId = (String) ((Map<String, Object>) created.getBody().get("user")).get("id");
+            String accessToken = (String) created.getBody().get("access_token");
+
+            String zombieNickname = "ZombieCompDel_" + i;
+            try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+                CountDownLatch start = new CountDownLatch(1);
+                Future<ResponseEntity<Void>> delFuture = pool.submit(() -> {
+                    start.await();
+                    return deleteWithBearerNoBody("/v1/auth/me", accessToken);
+                });
+                Future<ResponseEntity<Map>> completeFuture = pool.submit(() -> {
+                    start.await();
+                    return completeSignup(pendingToken, zombieNickname);
+                });
+                start.countDown();
+                ResponseEntity<Void> delResp = delFuture.get(10, TimeUnit.SECONDS);
+                ResponseEntity<Map> compResp = completeFuture.get(10, TimeUnit.SECONDS);
+
+                assertThat(delResp.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
+                assertThat(compResp.getStatusCode()).isIn(HttpStatus.OK, HttpStatus.BAD_REQUEST);
+                if (compResp.getStatusCode() == HttpStatus.BAD_REQUEST) {
+                    assertInvalidSignupToken(compResp);
+                }
+            }
+
+            assertThat(userRepository.findById(userId)).isEmpty();
+            assertThat(jdbcClient.sql("SELECT count(*) FROM pending_social_signups WHERE provider = 'apple' AND provider_subject = :s")
+                    .param("s", sub).query(Long.class).single()).isZero();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void appleLoginDuringConcurrentAccountDeletionRefusesPendingSignupAndEnqueuesOutbox() {
+        String idToken = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImRlbHJhY2UifQ.payload.signature";
+        String nonce = "raw-nonce-delrace-00001";
+        when(oauthProviderClient.verifyAppleIdentityToken(eq(idToken), eq(nonce), isNull()))
+                .thenReturn(new SocialProfile("apple", "apple-delrace-sub", "delrace@example.com", true, null));
+        when(oauthProviderClient.exchangeAppleCode(eq("delrace-code-1"), eq("apple-delrace-sub")))
+                .thenReturn("apple-delrace-rt-1");
+
+        ResponseEntity<Map> created = postJson("/v1/auth/oauth/apple", Map.of(
+                "identity_token", idToken,
+                "authorization_code", "delrace-code-1",
+                "nonce", nonce,
+                "nickname", "DelRaceUser"
+        ));
+        assertThat(created.getStatusCode()).isEqualTo(HttpStatus.OK);
+        String accessToken = (String) created.getBody().get("access_token");
+
+        // Concurrent deletion commits WHILE Apple code exchange is in flight, and immediate revoke of new token fails transiently
+        when(oauthProviderClient.exchangeAppleCode(eq("delrace-code-2"), eq("apple-delrace-sub")))
+                .thenAnswer(inv -> {
+                    ResponseEntity<Void> del = deleteWithBearerNoBody("/v1/auth/me", accessToken);
+                    assertThat(del.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
+                    return "apple-delrace-rt-2";
+                });
+        doThrow(new ProviderRevokeException("apple temp down", "apple", "http_error", 503, false))
+                .when(oauthProviderClient).revokeAppleToken("apple-delrace-rt-2");
+
+        ResponseEntity<Map> relogin = postJson("/v1/auth/oauth/apple", Map.of(
+                "identity_token", idToken,
+                "authorization_code", "delrace-code-2",
+                "nonce", nonce
+        ));
+        assertThat(relogin.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(errorCode(relogin)).isEqualTo("user_unavailable");
+        assertThat(jdbcClient.sql("SELECT count(*) FROM pending_social_signups").query(Long.class).single()).isZero();
+        assertThat(jdbcClient.sql("SELECT count(*) FROM provider_revoke_outbox WHERE token_value = 'apple-delrace-rt-2'")
+                .query(Long.class).single()).isEqualTo(1L);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void concurrentSocialAutoLinkAndDeleteAccountNeverDeadlockAndUnlinksIfLinkedFirst() throws Exception {
+        String redirect = "http://localhost:8081/oauth/kakao/callback";
+        for (int i = 0; i < 5; i++) {
+            reset(oauthProviderClient);
+            String email = "autolink-race-" + i + "@example.com";
+            String kakaoSub = "kakao-autolink-" + i;
+            Map<String, Object> tokens = createVerifiedUserAndLogin(email, "AutoLinkRace_" + i);
+            String userId = (String) ((Map<String, Object>) tokens.get("user")).get("id");
+            String accessToken = (String) tokens.get("access_token");
+
+            String kakaoCode = "k-race-code-" + i;
+            when(oauthProviderClient.exchangeKakao(eq(kakaoCode), eq(redirect), isNull()))
+                    .thenReturn(new SocialProfile("kakao", kakaoSub, email, true, "KakaoRace"));
+
+            try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+                CountDownLatch start = new CountDownLatch(1);
+                Future<ResponseEntity<Void>> delFuture = pool.submit(() -> {
+                    start.await();
+                    return deleteWithBearerNoBody("/v1/auth/me", accessToken);
+                });
+                Future<ResponseEntity<Map>> linkFuture = pool.submit(() -> {
+                    start.await();
+                    return postJson("/v1/auth/oauth/kakao", Map.of(
+                            "redirect_uri", redirect,
+                            "code", kakaoCode
+                    ));
+                });
+                start.countDown();
+                ResponseEntity<Void> delResp = delFuture.get(10, TimeUnit.SECONDS);
+                ResponseEntity<Map> linkResp = linkFuture.get(10, TimeUnit.SECONDS);
+
+                assertThat(delResp.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
+                assertThat(linkResp.getStatusCode()).isIn(HttpStatus.OK, HttpStatus.UNPROCESSABLE_ENTITY);
+                if (linkResp.getStatusCode() == HttpStatus.OK) {
+                    // Kakao linked before deleteAccount committed -> deleteAccount re-checked and MUST have unlinked Kakao
+                    verify(oauthProviderClient).unlinkKakaoUser(kakaoSub);
+                }
+            }
+            assertThat(userRepository.findById(userId)).isEmpty();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     void concurrentDeleteAccountAndRefreshRotationNeverDeadlock() throws Exception {
         for (int i = 0; i < 5; i++) {
             Map<String, Object> tokens = createVerifiedUserAndLogin("race" + i + "@example.com", "RaceUser_" + i);

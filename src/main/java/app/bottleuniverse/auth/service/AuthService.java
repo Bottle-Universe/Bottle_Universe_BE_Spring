@@ -69,6 +69,7 @@ import java.util.concurrent.TimeoutException;
 public class AuthService {
 
     private static final Logger log = LoggerFactory.getLogger(AuthService.class);
+    private static final int MAX_DELETE_LOCK_RETRIES = 5;
 
     private final UserRepository userRepository;
     private final SocialAccountRepository socialAccountRepository;
@@ -131,6 +132,24 @@ public class AuthService {
     private sealed interface RefreshOutcome permits RefreshOutcome.Rotated, RefreshOutcome.Rejected {
         record Rotated(AuthDtos.TokenResponse tokens) implements RefreshOutcome {}
         record Rejected(ErrorCode errorCode) implements RefreshOutcome {}
+    }
+
+    private sealed interface SocialLoginOutcome permits SocialLoginOutcome.Authenticated, SocialLoginOutcome.SignupRequired {
+        record Authenticated(AuthDtos.TokenResponse tokens) implements SocialLoginOutcome {}
+        record SignupRequired(String signupToken) implements SocialLoginOutcome {}
+    }
+
+    private record SocialIdentityKey(String provider, String subject) implements Comparable<SocialIdentityKey> {
+        @Override
+        public int compareTo(SocialIdentityKey other) {
+            int byProvider = this.provider.compareTo(other.provider);
+            return byProvider != 0 ? byProvider : this.subject.compareTo(other.subject);
+        }
+    }
+
+    private enum DeletionAttemptOutcome {
+        DONE,
+        RETRY_LOCKS
     }
 
     public void signupEmail(AuthDtos.EmailSignupRequest request) {
@@ -269,7 +288,7 @@ public class AuthService {
             throw new ApiException(ErrorCode.OAUTH_EXCHANGE_FAILED);
         }
 
-        return loginVerifiedSocial(profile, request.nickname());
+        return loginVerifiedSocial(profile, request.nickname(), false);
     }
 
     public AuthDtos.TokenResponse loginApple(AuthDtos.AppleOAuthRequest request) {
@@ -286,8 +305,8 @@ public class AuthService {
             throw new ApiException(ErrorCode.OAUTH_EXCHANGE_FAILED);
         }
 
-        // 신규 가입에 닉네임이 주어졌다면 Apple 코드를 교환하기 전에 검증한다.
-        preflightSocialLogin(verifiedProfile, request.nickname());
+        // 신규 가입에 닉네임이 주어졌다면 Apple 코드를 교환하기 전에 검증하고, 기존 계정 여부도 기록한다.
+        boolean expectedExistingAccount = preflightSocialLogin(verifiedProfile, request.nickname());
 
         String appleRefreshToken;
         try {
@@ -303,7 +322,7 @@ public class AuthService {
 
         SocialProfile profileWithToken = verifiedProfile.withProviderRefreshToken(appleRefreshToken);
         try {
-            return loginVerifiedSocial(profileWithToken, request.nickname());
+            return loginVerifiedSocial(profileWithToken, request.nickname(), expectedExistingAccount);
         } catch (SocialSignupRequiredException ex) {
             // Refresh token is safely stored in pending_social_signups until signup completes or expires.
             throw ex;
@@ -374,33 +393,49 @@ public class AuthService {
         return succeeded;
     }
 
-    private AuthDtos.TokenResponse loginVerifiedSocial(SocialProfile profile, String nickname) {
+    private AuthDtos.TokenResponse loginVerifiedSocial(
+            SocialProfile profile,
+            String nickname,
+            boolean expectedExistingAccount
+    ) {
+        // Canonical lock order across ALL social & account-deletion paths:
+        // Level 1: sorted social_identity:(provider, subject) advisory lock
+        // Level 2: users(id) FOR UPDATE
+        // Level 3: refresh_family advisory lock
+        // Level 4: child rows (pending_social_signups, social_accounts, refresh_sessions, outbox)
+        SocialLoginOutcome outcome;
         try {
-            return transactionTemplate.execute(status ->
-                    issueNewSessionTokens(authenticateOrRegisterSocial(profile, nickname), nowUtc()));
-        } catch (ApiException ex) {
-            if (ex.errorCode() != ErrorCode.NICKNAME_REQUIRED) {
-                throw ex;
-            }
-            String token = authCrypto.generateOpaqueToken();
-            transactionTemplate.executeWithoutResult(status -> {
+            outcome = transactionTemplate.execute(status -> {
                 socialSignupRepository.lockSocialIdentity(profile.provider(), profile.subject());
-                socialSignupRepository.save(authCrypto.tokenDigest(token), profile);
+                return authenticateOrRegisterSocial(profile, nickname, expectedExistingAccount);
             });
-            throw new SocialSignupRequiredException(token);
         } catch (DataIntegrityViolationException ex) {
-            return transactionTemplate.execute(status -> recoverSocialIntegrityConflict(profile, nickname));
+            return transactionTemplate.execute(status -> {
+                socialSignupRepository.lockSocialIdentity(profile.provider(), profile.subject());
+                return recoverSocialIntegrityConflict(profile, nickname);
+            });
         }
+        if (outcome instanceof SocialLoginOutcome.SignupRequired(String signupToken)) {
+            throw new SocialSignupRequiredException(signupToken);
+        }
+        if (outcome instanceof SocialLoginOutcome.Authenticated(AuthDtos.TokenResponse tokens)) {
+            return tokens;
+        }
+        throw new ApiException(ErrorCode.OAUTH_EXCHANGE_FAILED);
     }
 
     public AuthDtos.TokenResponse completeSocialSignup(AuthDtos.OAuthCompleteRequest request) {
         String digest = authCrypto.tokenDigest(request.signupToken());
         try {
-            return transactionTemplate.execute(status -> {
+            SocialLoginOutcome outcome = transactionTemplate.execute(status -> {
                 SocialProfile profile = lockAndConsumeSignupToken(digest);
                 String nickname = authCrypto.normalizeNickname(request.nickname()).value();
-                return issueNewSessionTokens(authenticateOrRegisterSocial(profile, nickname), nowUtc());
+                return authenticateOrRegisterSocial(profile, nickname, false);
             });
+            if (outcome instanceof SocialLoginOutcome.Authenticated(AuthDtos.TokenResponse tokens)) {
+                return tokens;
+            }
+            throw new ApiException(ErrorCode.NICKNAME_REQUIRED);
         } catch (DataIntegrityViolationException ex) {
             return transactionTemplate.execute(status ->
                     recoverSocialIntegrityConflict(lockAndConsumeSignupToken(digest), request.nickname()));
@@ -411,26 +446,10 @@ public class AuthService {
         SocialSignupRepository.PendingIdentity identity = socialSignupRepository
                 .findPendingIdentityByTokenHash(digest)
                 .orElseThrow(() -> new ApiException(ErrorCode.INVALID_OR_EXPIRED_SIGNUP_TOKEN));
-        // Canonical lock order: ALWAYS lock users(id) FOR UPDATE BEFORE social_identity advisory lock
-        // so completeSocialSignup and deleteAccount serialize without deadlock.
-        lockExistingUsersForPendingIdentity(identity);
+        // Level 1: acquire social_identity advisory lock BEFORE touching pending_social_signups or users(id)
+        // so completeSocialSignup, loginVerifiedSocial, and deleteAccount share the exact same lock order.
         socialSignupRepository.lockSocialIdentity(identity.provider(), identity.providerSubject());
         return consumeSignupToken(digest);
-    }
-
-    private void lockExistingUsersForPendingIdentity(SocialSignupRepository.PendingIdentity identity) {
-        TreeSet<String> userIds = new TreeSet<>();
-        socialAccountRepository.findByProviderAndProviderSubject(identity.provider(), identity.providerSubject())
-                .map(SocialAccount::getUserId)
-                .ifPresent(userIds::add);
-        if (identity.emailVerified() && identity.email() != null) {
-            userRepository.findByEmail(authCrypto.normalizeEmail(identity.email()))
-                    .map(User::getId)
-                    .ifPresent(userIds::add);
-        }
-        for (String existingUserId : userIds) {
-            userRepository.findForUpdateById(existingUserId);
-        }
     }
 
     private SocialProfile consumeSignupToken(String digest) {
@@ -447,54 +466,87 @@ public class AuthService {
         try {
             Instant deadline = Instant.now().plusMillis(Math.max(100L, authProperties.getAccountDeletion().getBudgetMs()));
             int lockTimeoutMs = Math.max(100, authProperties.getAccountDeletion().getLockTimeoutMs());
-            // Canonical lock order: ALWAYS lock users(id) FOR UPDATE -> sorted social_identity advisory lock
-            // BEFORE external revocations or child row deletes so deleteAccount cannot deadlock with
-            // refresh/logout/completeSocialSignup and never performs irreversible revocation without row ownership.
-            try {
-                transactionTemplate.executeWithoutResult(status -> {
-                    jdbcClient.sql("SET LOCAL lock_timeout = '" + lockTimeoutMs + "ms'").update();
 
-                    User lockedUser = userRepository.findForUpdateById(userId).orElse(null);
-                    if (lockedUser == null) {
-                        return;
-                    }
-                    List<SocialAccount> currentSocials = socialAccountRepository.findAllByUserId(userId).stream()
-                            .sorted(Comparator.comparing(SocialAccount::getProvider)
-                                    .thenComparing(SocialAccount::getProviderSubject))
-                            .toList();
+            // Canonical lock order: ALWAYS acquire sorted social_identity advisory locks (Level 1)
+            // BEFORE users(id) FOR UPDATE (Level 2), then re-verify the linked social accounts have not
+            // grown since the pre-read. If a concurrent login linked a new social account in between,
+            // end the transaction cleanly (releasing locks) and retry with the expanded sorted lock set.
+            List<SocialIdentityKey> expectedIdentities = distinctSortedIdentities(
+                    socialAccountRepository.findAllByUserId(userId));
 
-                    Set<String> lockedIdentities = new HashSet<>();
-                    List<String> pendingAppleTokens = new ArrayList<>();
-                    for (SocialAccount social : currentSocials) {
-                        String identityKey = social.getProvider() + "\0" + social.getProviderSubject();
-                        if (lockedIdentities.add(identityKey)) {
-                            socialSignupRepository.lockSocialIdentity(social.getProvider(), social.getProviderSubject());
+            for (int attempt = 1; attempt <= MAX_DELETE_LOCK_RETRIES; attempt++) {
+                final List<SocialIdentityKey> lockTargets = expectedIdentities;
+                List<SocialIdentityKey> nextIdentities = new ArrayList<>();
+                DeletionAttemptOutcome outcome;
+                try {
+                    outcome = transactionTemplate.execute(status -> {
+                        jdbcClient.sql("SET LOCAL lock_timeout = '" + lockTimeoutMs + "ms'").update();
+
+                        for (SocialIdentityKey identity : lockTargets) {
+                            socialSignupRepository.lockSocialIdentity(identity.provider(), identity.subject());
+                        }
+
+                        User lockedUser = userRepository.findForUpdateById(userId).orElse(null);
+                        if (lockedUser == null) {
+                            return DeletionAttemptOutcome.DONE;
+                        }
+
+                        List<SocialAccount> currentSocials = socialAccountRepository.findAllByUserId(userId).stream()
+                                .sorted(Comparator.comparing(SocialAccount::getProvider)
+                                        .thenComparing(SocialAccount::getProviderSubject))
+                                .toList();
+                        List<SocialIdentityKey> actualIdentities = distinctSortedIdentities(currentSocials);
+                        if (!new HashSet<>(lockTargets).containsAll(actualIdentities)) {
+                            nextIdentities.addAll(actualIdentities);
+                            return DeletionAttemptOutcome.RETRY_LOCKS;
+                        }
+
+                        List<String> pendingAppleTokens = new ArrayList<>();
+                        for (SocialIdentityKey identity : actualIdentities) {
                             pendingAppleTokens.addAll(socialSignupRepository.deleteByProviderAndSubjectReturningAppleTokens(
-                                    social.getProvider(), social.getProviderSubject()));
+                                    identity.provider(), identity.subject()));
                         }
-                    }
 
-                    Set<String> revokedAppleTokens = revokeRequiredExternalLinks(userId, currentSocials, deadline);
-                    for (String pendingAppleToken : pendingAppleTokens) {
-                        if (!revokedAppleTokens.contains(pendingAppleToken)) {
-                            providerRevokeOutboxRepository.enqueueAppleRevoke(pendingAppleToken);
+                        Set<String> revokedAppleTokens = revokeRequiredExternalLinks(userId, currentSocials, deadline);
+                        for (String pendingAppleToken : pendingAppleTokens) {
+                            if (!revokedAppleTokens.contains(pendingAppleToken)) {
+                                providerRevokeOutboxRepository.enqueueAppleRevoke(pendingAppleToken);
+                            }
                         }
-                    }
 
-                    userRepository.delete(lockedUser);
-                    userRepository.flush();
-                });
-            } catch (RuntimeException ex) {
-                if (isLockTimeoutException(ex)) {
-                    log.error("ops.account_deletion_failed user_id={} failed_provider=database reason=lock_timeout http_status=null permanent=false apple_revoked=0/0 kakao_unlinked=0/0",
-                            userId);
-                    throw new ApiException(ErrorCode.PROVIDER_REVOKE_FAILED);
+                        userRepository.delete(lockedUser);
+                        userRepository.flush();
+                        return DeletionAttemptOutcome.DONE;
+                    });
+                } catch (RuntimeException ex) {
+                    if (isLockTimeoutException(ex)) {
+                        log.error("ops.account_deletion_failed user_id={} failed_provider=database reason=lock_timeout http_status=null permanent=false apple_revoked=0/0 kakao_unlinked=0/0",
+                                userId);
+                        throw new ApiException(ErrorCode.PROVIDER_REVOKE_FAILED);
+                    }
+                    throw ex;
                 }
-                throw ex;
+
+                if (outcome == DeletionAttemptOutcome.DONE) {
+                    return;
+                }
+                expectedIdentities = nextIdentities;
             }
+
+            log.error("ops.account_deletion_failed user_id={} failed_provider=database reason=concurrent_social_link_change http_status=null permanent=false apple_revoked=0/0 kakao_unlinked=0/0",
+                    userId);
+            throw new ApiException(ErrorCode.PROVIDER_REVOKE_FAILED);
         } finally {
             accountDeletionSemaphore.release();
         }
+    }
+
+    private static List<SocialIdentityKey> distinctSortedIdentities(List<SocialAccount> socials) {
+        TreeSet<SocialIdentityKey> sorted = new TreeSet<>();
+        for (SocialAccount social : socials) {
+            sorted.add(new SocialIdentityKey(social.getProvider(), social.getProviderSubject()));
+        }
+        return List.copyOf(sorted);
     }
 
     private Set<String> revokeRequiredExternalLinks(String userId, List<SocialAccount> socials, Instant deadline) {
@@ -598,7 +650,7 @@ public class AuthService {
         return false;
     }
 
-    private void preflightSocialLogin(SocialProfile profile, String requestedNickname) {
+    private boolean preflightSocialLogin(SocialProfile profile, String requestedNickname) {
         Optional<SocialAccount> existingSocial = socialAccountRepository
                 .findByProviderAndProviderSubject(profile.provider(), profile.subject());
         if (existingSocial.isPresent()) {
@@ -606,7 +658,7 @@ public class AuthService {
             if (user == null || !user.isActive()) {
                 throw new ApiException(ErrorCode.USER_UNAVAILABLE);
             }
-            return;
+            return true;
         }
 
         String providerEmail = profile.email() != null ? authCrypto.normalizeEmail(profile.email()) : null;
@@ -617,17 +669,18 @@ public class AuthService {
                 if (!existingByEmail.get().isActive()) {
                     throw new ApiException(ErrorCode.USER_UNAVAILABLE);
                 }
-                return;
+                return true;
             }
         }
 
         if (requestedNickname == null || requestedNickname.isBlank()) {
-            return;
+            return false;
         }
         AuthCrypto.NormalizedNickname normalized = authCrypto.normalizeNickname(requestedNickname);
         if (userRepository.existsByNicknameKey(normalized.key())) {
             throw new ApiException(ErrorCode.NICKNAME_ALREADY_TAKEN);
         }
+        return false;
     }
 
     public AuthDtos.TokenResponse refresh(AuthDtos.RefreshRequest request) {
@@ -726,7 +779,11 @@ public class AuthService {
         });
     }
 
-    private User authenticateOrRegisterSocial(SocialProfile profile, String requestedNickname) {
+    private SocialLoginOutcome authenticateOrRegisterSocial(
+            SocialProfile profile,
+            String requestedNickname,
+            boolean expectedExistingAccount
+    ) {
         Optional<SocialAccount> existingSocial = socialAccountRepository
                 .findByProviderAndProviderSubject(profile.provider(), profile.subject());
         if (existingSocial.isPresent()) {
@@ -745,7 +802,7 @@ public class AuthService {
                 user.setDisplayName(safeDisplayName);
                 userRepository.saveAndFlush(user);
             }
-            return user;
+            return new SocialLoginOutcome.Authenticated(issueNewSessionTokens(user, nowUtc()));
         }
 
         String providerEmail = profile.email() != null ? authCrypto.normalizeEmail(profile.email()) : null;
@@ -753,8 +810,15 @@ public class AuthService {
         User user = trustedEmail != null ? userRepository.findForUpdateByEmail(trustedEmail).orElse(null) : null;
 
         if (user == null) {
+            if (expectedExistingAccount) {
+                // Existing account vanished (e.g. concurrently deleted during Apple code exchange).
+                // Refuse to silently convert this login into a pending signup so the Apple token is revoked/outboxed.
+                throw new ApiException(ErrorCode.USER_UNAVAILABLE);
+            }
             if (requestedNickname == null || requestedNickname.isBlank()) {
-                throw new ApiException(ErrorCode.NICKNAME_REQUIRED);
+                String token = authCrypto.generateOpaqueToken();
+                socialSignupRepository.save(authCrypto.tokenDigest(token), profile);
+                return new SocialLoginOutcome.SignupRequired(token);
             }
             AuthCrypto.NormalizedNickname normalized = authCrypto.normalizeNickname(requestedNickname);
             if (userRepository.existsByNicknameKey(normalized.key())) {
@@ -769,7 +833,7 @@ public class AuthService {
                         raceWinner.get().setProviderRefreshToken(profile.providerRefreshToken());
                         socialAccountRepository.saveAndFlush(raceWinner.get());
                     }
-                    return winner;
+                    return new SocialLoginOutcome.Authenticated(issueNewSessionTokens(winner, nowUtc()));
                 }
                 throw new ApiException(ErrorCode.NICKNAME_ALREADY_TAKEN);
             }
@@ -804,7 +868,7 @@ public class AuthService {
                 providerEmail,
                 profile.providerRefreshToken()
         ));
-        return user;
+        return new SocialLoginOutcome.Authenticated(issueNewSessionTokens(user, nowUtc()));
     }
 
     private AuthDtos.TokenResponse recoverSocialIntegrityConflict(SocialProfile profile, String requestedNickname) {

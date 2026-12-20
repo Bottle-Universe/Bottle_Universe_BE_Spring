@@ -22,9 +22,9 @@ public class SocialSignupRepository {
 
     /**
      * {@code (provider, provider_subject)} 단위의 트랜잭션 범위 advisory lock을 획득해
-     * 계정 삭제와 소셜 가입 완료({@code /v1/auth/oauth/complete})/대기 토큰 발급을 직렬화한다.
+     * 계정 삭제, 소셜 로그인/대기 토큰 저장, 소셜 가입 완료({@code /v1/auth/oauth/complete})를 직렬화한다.
      *
-     * <p>반드시 {@code users(id) FOR UPDATE} 이후에 호출해야 교착을 방지할 수 있다.</p>
+     * <p>전역 잠금 순서상 반드시 {@code users(id) FOR UPDATE} 이전(Level 1)에 정렬된 순서로 호출해야 교착을 방지할 수 있다.</p>
      */
     public void lockSocialIdentity(String provider, String providerSubject) {
         jdbcClient.sql("SELECT 1 FROM pg_advisory_xact_lock(hashtextextended('social_identity:' || :provider || ':' || :subject, 0))")

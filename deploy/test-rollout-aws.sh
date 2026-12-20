@@ -1,0 +1,301 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROLLOUT_SCRIPT="$SCRIPT_DIR/rollout-aws.sh"
+
+OLD_SHA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+NEW_SHA="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+REGISTRY="123456789012.dkr.ecr.ap-northeast-2.amazonaws.com"
+PREFIX="bottle-universe-prod"
+
+TMP_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TMP_ROOT"' EXIT
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+assert_eq() {
+  local expected="$1"
+  local actual="$2"
+  local label="$3"
+  if [[ "$expected" != "$actual" ]]; then
+    fail "$label: expected='$expected' actual='$actual'"
+  fi
+}
+
+assert_file_contains() {
+  local file="$1"
+  local pattern="$2"
+  local label="$3"
+  if ! grep -Fq -- "$pattern" "$file"; then
+    echo "--- $file ---" >&2
+    cat "$file" >&2
+    fail "$label: expected to find '$pattern'"
+  fi
+}
+
+setup_fixture() {
+  local case_dir="$1"
+  rm -rf "$case_dir"
+  mkdir -p "$case_dir/bin" "$case_dir/app" "$case_dir/etc" "$case_dir/state"
+
+  printf 'APP_ENV=production\n' > "$case_dir/app/.env.prod"
+  printf 'IMAGE_TAG=%s\nSPRING_CORE_IMAGE=%s/%s-spring-core\nPYTHON_AI_IMAGE=%s/%s-python-ai\n' \
+    "$OLD_SHA" "$REGISTRY" "$PREFIX" "$REGISTRY" "$PREFIX" > "$case_dir/etc/release.env"
+
+  printf '%s\n' "$OLD_SHA" > "$case_dir/state/git_head"
+  printf '%s/%s-spring-core:%s\n' "$REGISTRY" "$PREFIX" "$OLD_SHA" > "$case_dir/state/spring_image"
+  printf '%s/%s-python-ai:%s\n' "$REGISTRY" "$PREFIX" "$OLD_SHA" > "$case_dir/state/python_image"
+  printf 'cid-old-spring\n' > "$case_dir/state/spring_cid"
+  printf 'cid-old-python\n' > "$case_dir/state/python_cid"
+  : > "$case_dir/state/calls.log"
+
+  cat > "$case_dir/bin/aws" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "aws $*" >> "$MOCK_STATE/calls.log"
+echo "mock-ecr-password"
+EOF
+
+  cat > "$case_dir/bin/git" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "git $*" >> "$MOCK_STATE/calls.log"
+case "$1" in
+  rev-parse)
+    cat "$MOCK_STATE/git_head"
+    ;;
+  fetch)
+    exit 0
+    ;;
+  checkout)
+    target="$3"
+    if [[ "${MOCK_FAIL_ROLLBACK_CHECKOUT:-0}" == "1" && "$target" == "$MOCK_OLD_SHA" ]]; then
+      echo "mock rollback git checkout failed" >&2
+      exit 1
+    fi
+    printf '%s\n' "$target" > "$MOCK_STATE/git_head"
+    ;;
+  *)
+    echo "unexpected git command: $*" >&2
+    exit 1
+    ;;
+esac
+EOF
+
+  cat > "$case_dir/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "docker $*" >> "$MOCK_STATE/calls.log"
+case "$1" in
+  login)
+    cat >/dev/null
+    exit 0
+    ;;
+  image)
+    # docker image inspect <image>
+    exit 0
+    ;;
+  inspect)
+    cid="${@: -1}"
+    if [[ "$cid" == *"spring"* ]]; then
+      cat "$MOCK_STATE/spring_image"
+    else
+      cat "$MOCK_STATE/python_image"
+    fi
+    ;;
+  exec)
+    cid="$2"
+    shift 2
+    if [[ "$*" == *"http://127.0.0.1:8000/health"* ]]; then
+      if [[ "${MOCK_FAIL_HEALTH_NEW:-0}" == "1" && "$cid" == "cid-new-spring" ]]; then
+        echo '{"auth":"degraded","dataset_error":"catalog_unavailable","flavor":{"backend":"python-ai"}}'
+        exit 0
+      fi
+      # Old container stays healthy even during failed deployments (reproduces Codex's bug!)
+      echo '{"auth":"ready","dataset_error":null,"flavor":{"backend":"python-ai"}}'
+      exit 0
+    fi
+    exit 1
+    ;;
+  compose)
+    # Strip compose global flags up to subcommand
+    shift
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --env-file|-f) shift 2 ;;
+        *) break ;;
+      esac
+    done
+    sub="$1"
+    shift
+    case "$sub" in
+      pull)
+        exit 0
+        ;;
+      run)
+        if [[ "${MOCK_FAIL_CADDY_VALIDATE_NEW:-0}" == "1" && "${IMAGE_TAG:-}" == "$MOCK_NEW_SHA" ]]; then
+          echo "mock caddy validate failed" >&2
+          exit 1
+        fi
+        exit 0
+        ;;
+      up)
+        if [[ "${MOCK_FAIL_COMPOSE_UP_NEW:-0}" == "1" && "${IMAGE_TAG:-}" == "$MOCK_NEW_SHA" ]]; then
+          echo "mock compose up failed" >&2
+          exit 1
+        fi
+        if [[ "${MOCK_STALE_IMAGE_ON_NEW:-0}" == "1" && "${IMAGE_TAG:-}" == "$MOCK_NEW_SHA" ]]; then
+          # Simulate compose up returning 0 without actually replacing spring-core image
+          exit 0
+        fi
+        if [[ "${IMAGE_TAG:-}" == "$MOCK_NEW_SHA" ]]; then
+          printf '%s:%s\n' "$SPRING_CORE_IMAGE" "$IMAGE_TAG" > "$MOCK_STATE/spring_image"
+          printf '%s:%s\n' "$PYTHON_AI_IMAGE" "$IMAGE_TAG" > "$MOCK_STATE/python_image"
+          printf 'cid-new-spring\n' > "$MOCK_STATE/spring_cid"
+          printf 'cid-new-python\n' > "$MOCK_STATE/python_cid"
+        else
+          printf '%s:%s\n' "$SPRING_CORE_IMAGE" "$IMAGE_TAG" > "$MOCK_STATE/spring_image"
+          printf '%s:%s\n' "$PYTHON_AI_IMAGE" "$IMAGE_TAG" > "$MOCK_STATE/python_image"
+          printf 'cid-rollback-spring\n' > "$MOCK_STATE/spring_cid"
+          printf 'cid-rollback-python\n' > "$MOCK_STATE/python_cid"
+        fi
+        exit 0
+        ;;
+      ps)
+        svc="${@: -1}"
+        if [[ "$svc" == "spring-core" ]]; then
+          cat "$MOCK_STATE/spring_cid"
+        else
+          cat "$MOCK_STATE/python_cid"
+        fi
+        ;;
+      exec)
+        if [[ "${MOCK_FAIL_CADDY_RELOAD_NEW:-0}" == "1" && "${IMAGE_TAG:-}" == "$MOCK_NEW_SHA" ]]; then
+          echo "mock caddy reload failed" >&2
+          exit 1
+        fi
+        if [[ "${MOCK_FAIL_CADDY_RELOAD_ROLLBACK:-0}" == "1" && "${IMAGE_TAG:-}" == "$MOCK_OLD_SHA" ]]; then
+          echo "mock rollback caddy reload failed" >&2
+          exit 1
+        fi
+        exit 0
+        ;;
+      *)
+        echo "unexpected docker compose subcommand: $sub" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  *)
+    echo "unexpected docker command: $*" >&2
+    exit 1
+    ;;
+esac
+EOF
+
+  chmod +x "$case_dir/bin/aws" "$case_dir/bin/git" "$case_dir/bin/docker"
+}
+
+run_case() {
+  local case_dir="$1"
+  shift
+  env \
+    PATH="$case_dir/bin:$PATH" \
+    AWS_REGION="ap-northeast-2" \
+    ECR_REGISTRY="$REGISTRY" \
+    ECR_REPOSITORY_PREFIX="$PREFIX" \
+    DEPLOY_SHA="$NEW_SHA" \
+    APP_DIR="$case_dir/app" \
+    RELEASE_DIR="$case_dir/etc" \
+    GIT_USER="-" \
+    ROLLOUT_WAIT_TIMEOUT="10" \
+    MOCK_STATE="$case_dir/state" \
+    MOCK_OLD_SHA="$OLD_SHA" \
+    MOCK_NEW_SHA="$NEW_SHA" \
+    "$@" \
+    bash "$ROLLOUT_SCRIPT" >"$case_dir/stdout.log" 2>"$case_dir/stderr.log"
+}
+
+# 1. Happy path
+c1="$TMP_ROOT/case1"
+setup_fixture "$c1"
+run_case "$c1" || fail "case1 happy path should succeed"
+assert_eq "$NEW_SHA" "$(cat "$c1/state/git_head")" "case1 git_head"
+assert_file_contains "$c1/etc/release.env" "IMAGE_TAG=$NEW_SHA" "case1 release.env"
+assert_file_contains "$c1/state/calls.log" "docker exec cid-new-spring curl -fsS http://127.0.0.1:8000/health" "case1 health pinned to new cid"
+
+# 2. Caddy validate fails on new release (old spring-core is still healthy!) -> must fail & roll back
+c2="$TMP_ROOT/case2"
+setup_fixture "$c2"
+rc=0
+run_case "$c2" MOCK_FAIL_CADDY_VALIDATE_NEW=1 || rc=$?
+assert_eq "1" "$rc" "case2 exit code"
+assert_eq "$OLD_SHA" "$(cat "$c2/state/git_head")" "case2 rolled back git_head"
+assert_file_contains "$c2/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case2 release.env untouched"
+assert_file_contains "$c2/stderr.log" "Rollback to $OLD_SHA succeeded" "case2 rollback logged"
+
+# 3. Compose up fails on new release (old spring-core is still healthy!) -> must fail & roll back
+c3="$TMP_ROOT/case3"
+setup_fixture "$c3"
+rc=0
+run_case "$c3" MOCK_FAIL_COMPOSE_UP_NEW=1 || rc=$?
+assert_eq "1" "$rc" "case3 exit code"
+assert_eq "$OLD_SHA" "$(cat "$c3/state/git_head")" "case3 rolled back git_head"
+assert_file_contains "$c3/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case3 release.env untouched"
+assert_file_contains "$c3/stderr.log" "Rollback to $OLD_SHA succeeded" "case3 rollback logged"
+
+# 4. Stale image after compose up (container not replaced) -> must fail image check & roll back
+c4="$TMP_ROOT/case4"
+setup_fixture "$c4"
+rc=0
+run_case "$c4" MOCK_STALE_IMAGE_ON_NEW=1 || rc=$?
+assert_eq "1" "$rc" "case4 exit code"
+assert_eq "$OLD_SHA" "$(cat "$c4/state/git_head")" "case4 rolled back git_head"
+assert_file_contains "$c4/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case4 release.env untouched"
+assert_file_contains "$c4/stderr.log" "spring-core image mismatch" "case4 mismatch error logged"
+
+# 5. Caddy reload fails on new release -> must fail & roll back
+c5="$TMP_ROOT/case5"
+setup_fixture "$c5"
+rc=0
+run_case "$c5" MOCK_FAIL_CADDY_RELOAD_NEW=1 || rc=$?
+assert_eq "1" "$rc" "case5 exit code"
+assert_eq "$OLD_SHA" "$(cat "$c5/state/git_head")" "case5 rolled back git_head"
+assert_file_contains "$c5/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case5 release.env untouched"
+
+# 6. Health check fails on new release -> must fail & roll back to old image
+c6="$TMP_ROOT/case6"
+setup_fixture "$c6"
+rc=0
+run_case "$c6" MOCK_FAIL_HEALTH_NEW=1 || rc=$?
+assert_eq "1" "$rc" "case6 exit code"
+assert_eq "$OLD_SHA" "$(cat "$c6/state/git_head")" "case6 rolled back git_head"
+assert_eq "$REGISTRY/$PREFIX-spring-core:$OLD_SHA" "$(cat "$c6/state/spring_image")" "case6 restored spring image"
+assert_file_contains "$c6/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case6 release.env untouched"
+assert_file_contains "$c6/stderr.log" "Rollback to $OLD_SHA succeeded" "case6 rollback logged"
+
+# 7. Rollback git checkout fails -> must abort rollback immediately without running compose up on mixed config
+c7="$TMP_ROOT/case7"
+setup_fixture "$c7"
+rc=0
+run_case "$c7" MOCK_FAIL_HEALTH_NEW=1 MOCK_FAIL_ROLLBACK_CHECKOUT=1 || rc=$?
+assert_eq "2" "$rc" "case7 exit code (rollback failed)"
+assert_file_contains "$c7/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case7 release.env untouched"
+assert_file_contains "$c7/stderr.log" "Rollback git checkout $OLD_SHA failed" "case7 checkout error logged"
+# Verify compose up ran ONLY once (for initial deploy) and NEVER during aborted rollback
+up_count="$(grep -Fc "docker compose --env-file .env.prod -f docker-compose.prod.yml up " "$c7/state/calls.log")"
+assert_eq "1" "$up_count" "case7 compose up must not run after rollback checkout failure"
+
+# 8. Rollback caddy reload fails (even though restored spring-core health is 200) -> must report rollback failure (exit 2)
+c8="$TMP_ROOT/case8"
+setup_fixture "$c8"
+rc=0
+run_case "$c8" MOCK_FAIL_HEALTH_NEW=1 MOCK_FAIL_CADDY_RELOAD_ROLLBACK=1 || rc=$?
+assert_eq "2" "$rc" "case8 exit code (rollback verify failed)"
+assert_file_contains "$c8/stderr.log" "Rollback to $OLD_SHA also failed" "case8 rollback failure logged"
+
+echo "PASS: all 8 rollout-aws.sh scenarios succeeded"

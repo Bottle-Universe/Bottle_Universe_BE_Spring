@@ -6,6 +6,7 @@ import app.bottleuniverse.auth.service.AuthService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -60,6 +61,11 @@ public class AuthController {
         return authService.loginSocial("kakao", request);
     }
 
+    @PostMapping("/oauth/apple")
+    public AuthDtos.TokenResponse loginApple(@Valid @RequestBody AuthDtos.AppleOAuthRequest request) {
+        return authService.loginApple(request);
+    }
+
     @PostMapping("/refresh")
     public AuthDtos.TokenResponse refresh(@Valid @RequestBody AuthDtos.RefreshRequest request) {
         return authService.refresh(request);
@@ -74,5 +80,11 @@ public class AuthController {
     @GetMapping("/me")
     public AuthDtos.UserResponse me(@AuthenticationPrincipal AuthenticatedUser user) {
         return AuthDtos.UserResponse.from(user);
+    }
+
+    @DeleteMapping("/me")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void deleteMe(@AuthenticationPrincipal AuthenticatedUser user) {
+        authService.deleteAccount(user.id());
     }
 }

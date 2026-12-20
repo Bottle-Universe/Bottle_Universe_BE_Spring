@@ -30,6 +30,9 @@ public class SocialAccount {
     @Column(name = "email", length = 320)
     private String email;
 
+    @Column(name = "provider_refresh_token", columnDefinition = "text")
+    private String providerRefreshToken;
+
     @Column(name = "created_at", nullable = false)
     private OffsetDateTime createdAt;
 
@@ -37,11 +40,22 @@ public class SocialAccount {
     }
 
     public SocialAccount(String userId, String provider, String providerSubject, String email) {
+        this(userId, provider, providerSubject, email, null);
+    }
+
+    public SocialAccount(
+            String userId,
+            String provider,
+            String providerSubject,
+            String email,
+            String providerRefreshToken
+    ) {
         this.id = UUID.randomUUID().toString();
         this.userId = userId;
         this.provider = provider;
         this.providerSubject = providerSubject;
         this.email = email;
+        this.providerRefreshToken = providerRefreshToken;
         this.createdAt = OffsetDateTime.now(ZoneOffset.UTC);
     }
 
@@ -73,6 +87,14 @@ public class SocialAccount {
 
     public String getEmail() {
         return email;
+    }
+
+    public String getProviderRefreshToken() {
+        return providerRefreshToken;
+    }
+
+    public void setProviderRefreshToken(String providerRefreshToken) {
+        this.providerRefreshToken = providerRefreshToken;
     }
 
     public OffsetDateTime getCreatedAt() {

@@ -6,6 +6,11 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
+import java.security.PrivateKey;
+import java.security.interfaces.ECPrivateKey;
+import java.security.spec.PKCS8EncodedKeySpec;
+import java.util.Base64;
 import java.util.List;
 import java.util.Set;
 
@@ -51,7 +56,12 @@ public class AuthProperties {
     private List<String> googleRedirectUris = List.of();
     private String kakaoClientId = "";
     private String kakaoClientSecret = "";
+    private String kakaoAdminKey = "";
     private List<String> kakaoRedirectUris = List.of();
+    private String appleClientId = "";
+    private String appleTeamId = "";
+    private String appleKeyId = "";
+    private String applePrivateKey = "";
     private boolean allowLocalWebCallbacks;
     private RateLimit rateLimit = new RateLimit();
 
@@ -95,6 +105,49 @@ public class AuthProperties {
         }
         if (production && (!"smtp".equalsIgnoreCase(emailBackend) || !hasText(smtpHost))) {
             throw new IllegalStateException("Production email verification requires EMAIL_BACKEND=smtp and SMTP_HOST");
+        }
+        boolean anyApple = hasText(appleClientId) || hasText(appleTeamId) || hasText(appleKeyId) || hasText(applePrivateKeyPem());
+        if (production && anyApple) {
+            if (!isAppleConfigured()) {
+                throw new IllegalStateException(
+                        "APPLE_CLIENT_ID, APPLE_TEAM_ID, APPLE_KEY_ID, and APPLE_PRIVATE_KEY must all be configured together"
+                );
+            }
+            parseAppleEcPrivateKey();
+        }
+    }
+
+    public String applePrivateKeyPem() {
+        if (!hasText(applePrivateKey)) {
+            return "";
+        }
+        return applePrivateKey.replace("\\n", "\n").strip();
+    }
+
+    public boolean isAppleConfigured() {
+        return hasText(appleClientId) && hasText(appleTeamId) && hasText(appleKeyId) && hasText(applePrivateKeyPem());
+    }
+
+    public ECPrivateKey parseAppleEcPrivateKey() {
+        String pem = applePrivateKeyPem();
+        if (!hasText(pem)) {
+            throw new IllegalStateException("APPLE_PRIVATE_KEY is missing");
+        }
+        String normalized = pem
+                .replace("-----BEGIN PRIVATE KEY-----", "")
+                .replace("-----END PRIVATE KEY-----", "")
+                .replaceAll("\\s+", "");
+        try {
+            byte[] der = Base64.getDecoder().decode(normalized);
+            PrivateKey key = KeyFactory.getInstance("EC").generatePrivate(new PKCS8EncodedKeySpec(der));
+            if (!(key instanceof ECPrivateKey ecKey)) {
+                throw new IllegalStateException("APPLE_PRIVATE_KEY must be an EC private key for ES256 signing");
+            }
+            return ecKey;
+        } catch (IllegalStateException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IllegalStateException("APPLE_PRIVATE_KEY must be a valid PEM-encoded PKCS#8 EC private key");
         }
     }
 
@@ -264,12 +317,52 @@ public class AuthProperties {
         this.kakaoClientSecret = kakaoClientSecret;
     }
 
+    public String getKakaoAdminKey() {
+        return kakaoAdminKey;
+    }
+
+    public void setKakaoAdminKey(String kakaoAdminKey) {
+        this.kakaoAdminKey = kakaoAdminKey;
+    }
+
     public List<String> getKakaoRedirectUris() {
         return kakaoRedirectUris;
     }
 
     public void setKakaoRedirectUris(List<String> kakaoRedirectUris) {
         this.kakaoRedirectUris = kakaoRedirectUris;
+    }
+
+    public String getAppleClientId() {
+        return appleClientId;
+    }
+
+    public void setAppleClientId(String appleClientId) {
+        this.appleClientId = appleClientId;
+    }
+
+    public String getAppleTeamId() {
+        return appleTeamId;
+    }
+
+    public void setAppleTeamId(String appleTeamId) {
+        this.appleTeamId = appleTeamId;
+    }
+
+    public String getAppleKeyId() {
+        return appleKeyId;
+    }
+
+    public void setAppleKeyId(String appleKeyId) {
+        this.appleKeyId = appleKeyId;
+    }
+
+    public String getApplePrivateKey() {
+        return applePrivateKey;
+    }
+
+    public void setApplePrivateKey(String applePrivateKey) {
+        this.applePrivateKey = applePrivateKey;
     }
 
     public RateLimit getRateLimit() {

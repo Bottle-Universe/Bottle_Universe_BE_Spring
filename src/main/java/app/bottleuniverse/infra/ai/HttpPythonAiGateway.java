@@ -147,28 +147,42 @@ public class HttpPythonAiGateway implements PythonAiGateway {
             return Optional.empty();
         }
         Map<String, Object> p = (Map<String, Object>) rawProd;
-        String name = str(p.get("name"));
-        String category = str(p.get("category"));
-        if (name.isBlank() || category.isBlank()) {
+        String name = str(p.get("name")).strip();
+        String category = str(p.get("category")).strip();
+        if (name.isBlank() || "(미상)".equals(name) || category.isBlank()) {
             return Optional.empty();
         }
         Map<String, Object> attrs = p.get("attributes") instanceof Map<?, ?> m
-                ? (Map<String, Object>) m
+                ? sanitizeWebAttributes(m)
                 : Map.of();
         return Optional.of(new LookupModels.CatalogProductRecord(
                 str(p.get("id")),
                 name,
-                str(p.get("brand")),
+                str(p.get("brand")).strip(),
                 category,
-                str(p.get("variety")),
+                str(p.get("variety")).strip(),
                 toDouble(p.get("abv")),
-                str(p.get("country")),
-                str(p.get("region")),
-                str(p.get("description")),
+                str(p.get("country")).strip(),
+                str(p.get("region")).strip(),
+                str(p.get("description")).strip(),
                 attrs,
                 "web",
                 null
         ));
+    }
+
+    private static final java.util.Set<String> ALLOWED_WEB_ATTR_KEYS = java.util.Set.of(
+            "producer", "age", "vintage", "abv", "price_usd", "rarity", "web_confidence"
+    );
+
+    private static Map<String, Object> sanitizeWebAttributes(Map<?, ?> raw) {
+        Map<String, Object> filtered = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : raw.entrySet()) {
+            if (entry.getKey() instanceof String key && ALLOWED_WEB_ATTR_KEYS.contains(key)) {
+                filtered.put(key, entry.getValue());
+            }
+        }
+        return filtered;
     }
 
     @SuppressWarnings("unused")

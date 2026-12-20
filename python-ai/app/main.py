@@ -194,6 +194,13 @@ def _norm_age(val: Any) -> Optional[int]:
     return int(m.group()) if m else None
 
 
+def _clean_text(val: Any) -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    cleaned = val.strip()
+    return cleaned if cleaned else None
+
+
 def _stub_vectorize(text: str, category: Optional[str]) -> dict[str, Any]:
     scores: dict[str, Optional[int]] = {axis: None for axis in AXES}
     lower = (text or "").lower()
@@ -334,18 +341,20 @@ def enrich_product(body: EnrichIn):
     age_num = _norm_age(body.age)
     vint_num = _norm_age(body.vintage)
     bits = [
-        body.producer,
-        body.expression,
+        _clean_text(body.producer),
+        _clean_text(body.expression),
         f"{age_num}년" if age_num else None,
         str(vint_num) if vint_num else None,
         f"{body.abv}%" if body.abv else None,
     ]
-    label = " ".join(b for b in bits if b) or "(정보 부족)"
+    label = " ".join(b for b in bits if b)
+    if not label:
+        return {"product": None}
     query = (
         f"다음 술병 라벨 정보를 웹에서 조사해줘: '{label}'. "
-        "생산자·주종·원산지·도수·숙성년수/빈티지·대략 시세·희소가치를 확인하고, "
+        "웹 검색 결과로 실제 유통 제품임이 확인된 공식 제품명(name)·생산자(producer)·주종·원산지·도수·숙성년수/빈티지·대략 시세·희소가치를 확인하고, "
         "마지막에 반드시 emit_product 도구로 구조화해 반환해. "
-        "실제로 확인되지 않으면 found=false로."
+        "실제 제품으로 확인되지 않거나 공식 제품명을 확인할 수 없으면 사용자 입력 문구를 그대로 돌려주지 말고 반드시 found=false로 반환해."
     )
 
     deadline = time.monotonic() + ENRICH_TOTAL_DEADLINE_SECONDS
@@ -371,18 +380,21 @@ def enrich_product(body: EnrichIn):
             None,
         )
         if isinstance(emit, dict):
-            if not emit.get("found"):
+            if emit.get("found") is not True:
                 return {"product": None}
-            name = emit.get("name") or " ".join(x for x in [body.producer, body.expression] if x) or "(미상)"
-            producer = emit.get("producer") or body.producer
+            # Never fall back to user-submitted request fields (producer/expression/cask) or placeholder strings.
+            name = _clean_text(emit.get("name"))
+            category = _clean_text(emit.get("category"))
+            if not name or name == "(미상)" or not category:
+                return {"product": None}
+            producer = _clean_text(emit.get("producer"))
             attrs = {
                 "producer": producer,
                 "age": emit.get("age"),
                 "vintage": emit.get("vintage"),
                 "abv": emit.get("abv"),
-                "cask": body.cask,
                 "price_usd": emit.get("price_usd"),
-                "rarity": emit.get("rarity"),
+                "rarity": _clean_text(emit.get("rarity")),
                 "web_confidence": emit.get("confidence"),
             }
             return {
@@ -390,12 +402,12 @@ def enrich_product(body: EnrichIn):
                     "id": "",
                     "name": name,
                     "brand": producer or "",
-                    "category": emit.get("category") or "기타",
+                    "category": category,
                     "variety": "",
                     "abv": emit.get("abv"),
-                    "country": emit.get("country") or "",
-                    "region": emit.get("region") or "",
-                    "description": emit.get("description") or "(web-derived)",
+                    "country": _clean_text(emit.get("country")) or "",
+                    "region": _clean_text(emit.get("region")) or "",
+                    "description": _clean_text(emit.get("description")) or "",
                     "attributes": attrs,
                     "source": "web_ondemand",
                 }

@@ -158,7 +158,7 @@ public class ScanHistoryService {
                 List<Map<String, Object>> candidates = new ArrayList<>();
                 Object rawScore = null;
 
-                if ("HIT".equals(status) || "ENRICHED".equals(status)) {
+                if ("HIT".equals(status)) {
                     Map<String, Object> cand = extractCandidate(Map.of(
                             "product", result.get("product") != null ? result.get("product") : Map.of(),
                             "score", result.get("score") != null ? result.get("score") : ""
@@ -167,6 +167,9 @@ public class ScanHistoryService {
                         candidates.add(cand);
                         matchedProductId = (String) cand.get("product_id");
                     }
+                    rawScore = result.get("score");
+                } else if ("ENRICHED".equals(status)) {
+                    // Web-enriched results are request-scoped only (not persisted in shared products table).
                     rawScore = result.get("score");
                 } else if ("MISS".equals(status)) {
                     rawScore = result.get("top_local_score");

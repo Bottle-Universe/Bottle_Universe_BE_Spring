@@ -2,6 +2,7 @@ package app.bottleuniverse.infra.ai;
 
 import app.bottleuniverse.config.AiProperties;
 import app.bottleuniverse.flavor.StubFlavorVectorizer;
+import app.bottleuniverse.lookup.LookupModels;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -9,9 +10,11 @@ import org.junit.jupiter.api.Test;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -82,5 +85,57 @@ class HttpPythonAiGatewayContractTest {
                 .isInstanceOf(PythonAiGateway.NonRetryableReviewAnalysisException.class)
                 .extracting("code", "retryable")
                 .containsExactly("invalid_llm_output", false);
+    }
+
+    @Test
+    void enrichProductRejectsBlankOrPlaceholderNameAndStripsUnverifiedAttributes() throws Exception {
+        AtomicReference<String> bodyRef = new AtomicReference<>("{\"product\":null}");
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/internal/v1/enrich", ex -> {
+            byte[] bytes = bodyRef.get().getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, bytes.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(bytes);
+            }
+        });
+        server.start();
+
+        String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+        AiProperties props = new AiProperties(
+                new AiProperties.PythonService(baseUrl, "test-token"),
+                new AiProperties.Gateway("bizrouter", "https://api.bizrouter.ai", "", "anthropic/claude-opus-5.5", "high")
+        );
+        HttpPythonAiGateway gateway = new HttpPythonAiGateway(props, new StubFlavorVectorizer(), "test");
+        LookupModels.LabelExtraction req = new LookupModels.LabelExtraction(
+                "UserText", null, "UserExpr", null, null, "UserCask", null, null, null, null
+        );
+
+        // Blank or placeholder "(미상)" name MUST map to Optional.empty()
+        bodyRef.set("{\"product\":{\"name\":\"   \",\"category\":\"위스키\"}}");
+        assertThat(gateway.enrichProduct(req)).isEmpty();
+
+        bodyRef.set("{\"product\":{\"name\":\"(미상)\",\"category\":\"위스키\"}}");
+        assertThat(gateway.enrichProduct(req)).isEmpty();
+
+        // Verified product strips unallowlisted attributes (such as user-entered cask)
+        bodyRef.set("""
+                {"product":{
+                  "name":"Ardbeg 10",
+                  "brand":"Ardbeg",
+                  "category":"위스키",
+                  "abv":46.0,
+                  "country":"스코틀랜드",
+                  "region":"Islay",
+                  "description":"Peated Islay whisky",
+                  "attributes":{"producer":"Ardbeg","cask":"UserCaskSpam","extra_user_note":"leak","web_confidence":0.9}
+                }}
+                """);
+        Optional<LookupModels.CatalogProductRecord> result = gateway.enrichProduct(req);
+        assertThat(result).isPresent();
+        assertThat(result.get().name()).isEqualTo("Ardbeg 10");
+        assertThat(result.get().attributes())
+                .containsKeys("producer", "web_confidence")
+                .doesNotContainKeys("cask", "extra_user_note");
     }
 }

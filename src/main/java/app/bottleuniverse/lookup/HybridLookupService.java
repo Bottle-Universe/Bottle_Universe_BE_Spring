@@ -52,6 +52,10 @@ public class HybridLookupService {
     public static final double CONF_MIN = 0.5;
     private static final long CATALOG_LOCK_KEY = 6142824L;
     private static final Set<String> ALLOWED_CATEGORIES = Set.of("위스키", "와인", "맥주", "사케");
+    private static final Set<String> ALLOWED_WEB_ATTRIBUTE_KEYS = Set.of(
+            "producer", "age", "vintage", "abv", "price_usd", "rarity", "web_confidence"
+    );
+    private static final String PLACEHOLDER_UNKNOWN_NAME = "(미상)";
     private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};
 
     private final JdbcClient jdbcClient;
@@ -275,11 +279,15 @@ public class HybridLookupService {
      * 검증 실패 또는 비활성 상품과의 충돌 시 null을 반환해 호출부가 안전하게 {@code MISS}로 처리하도록 한다.
      */
     public LookupModels.CatalogProductRecord saveWeb(LookupModels.CatalogProductRecord candidate) {
-        if (candidate == null || candidate.name() == null || candidate.name().isBlank()
+        if (candidate == null || candidate.name() == null) {
+            return null;
+        }
+        String name = candidate.name().strip();
+        if (name.isEmpty() || PLACEHOLDER_UNKNOWN_NAME.equals(name)
                 || !ALLOWED_CATEGORIES.contains(candidate.category())) {
             return null;
         }
-        Map<String, Object> attrs = candidate.attributes() != null ? candidate.attributes() : Map.of();
+        Map<String, Object> attrs = sanitizeWebAttributes(candidate.attributes());
 
         BigDecimal validAbv;
         BigDecimal validConfidence;
@@ -291,13 +299,12 @@ public class HybridLookupService {
             return null;
         }
 
-        String name = candidate.name();
-        String brand = nullToEmpty(candidate.brand());
+        String brand = nullToEmpty(candidate.brand()).strip();
         String category = candidate.category();
-        String variety = nullToEmpty(candidate.variety());
-        String country = nullToEmpty(candidate.country());
-        String region = nullToEmpty(candidate.region());
-        String description = nullToEmpty(candidate.description());
+        String variety = nullToEmpty(candidate.variety()).strip();
+        String country = nullToEmpty(candidate.country()).strip();
+        String region = nullToEmpty(candidate.region()).strip();
+        String description = nullToEmpty(candidate.description()).strip();
 
         String webId = computeWebProductId(name, brand, category, attrs, candidate.abv(), country, region);
 
@@ -504,6 +511,26 @@ public class HybridLookupService {
             throw new IllegalArgumentException("precision_exceeded");
         }
         return bd;
+    }
+
+    private static Map<String, Object> sanitizeWebAttributes(Map<String, Object> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Object> filtered = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> entry : raw.entrySet()) {
+            String key = entry.getKey();
+            if (key != null && ALLOWED_WEB_ATTRIBUTE_KEYS.contains(key)) {
+                Object val = entry.getValue();
+                if (val instanceof String s) {
+                    String trimmed = s.strip();
+                    filtered.put(key, trimmed.isEmpty() ? null : trimmed);
+                } else {
+                    filtered.put(key, val);
+                }
+            }
+        }
+        return filtered;
     }
 
     private static boolean containsNul(String s) {

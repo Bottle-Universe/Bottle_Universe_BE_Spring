@@ -248,11 +248,32 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
                 """).param("pid", saved.id()).query(String.class).single();
         assertThat(sourceReviewStatus).isEqualTo("unreviewed");
 
-        // Invalid ABV=150 & NUL char must safely return null (-> MISS, never 500)
+        // Invalid ABV=150, NUL char, blank/placeholder name MUST safely return null (-> MISS, never 500 or UGC publish)
         assertThat(hybridLookupService.saveWeb(new LookupModels.CatalogProductRecord(
                 "", "Bad Abv", "B", "위스키", "", 150.0, "", "", "", Map.of(), "web", null))).isNull();
         assertThat(hybridLookupService.saveWeb(new LookupModels.CatalogProductRecord(
                 "", "Bad\u0000Nul", "B", "위스키", "", 40.0, "", "", "", Map.of(), "web", null))).isNull();
+        assertThat(hybridLookupService.saveWeb(new LookupModels.CatalogProductRecord(
+                "", "   ", "UserTypedBrand", "위스키", "", 40.0, "", "", "", Map.of(), "web", null))).isNull();
+        assertThat(hybridLookupService.saveWeb(new LookupModels.CatalogProductRecord(
+                "", "(미상)", "UserTypedBrand", "위스키", "", 40.0, "", "", "", Map.of(), "web", null))).isNull();
+
+        // Unallowlisted attributes like user-supplied cask MUST be stripped before persisting or indexing
+        LookupModels.CatalogProductRecord withCask = new LookupModels.CatalogProductRecord(
+                "", "Springbank 10", "Springbank", "위스키", "", 46.0, "스코틀랜드", "Campbeltown",
+                "Campbeltown single malt",
+                Map.of("producer", "Springbank", "cask", "UserEnteredCaskSpam", "web_confidence", 0.9),
+                "web", null
+        );
+        LookupModels.CatalogProductRecord savedSpringbank = hybridLookupService.saveWeb(withCask);
+        assertThat(savedSpringbank).isNotNull();
+        assertThat(savedSpringbank.attributes()).doesNotContainKey("cask");
+        String storedAttrs = jdbcClient.sql("SELECT attributes::text FROM products WHERE id = :id")
+                .param("id", savedSpringbank.id()).query(String.class).single();
+        String storedSearch = jdbcClient.sql("SELECT search_text FROM products WHERE id = :id")
+                .param("id", savedSpringbank.id()).query(String.class).single();
+        assertThat(storedAttrs).doesNotContain("UserEnteredCaskSpam").doesNotContain("cask");
+        assertThat(storedSearch).doesNotContain("userenteredcaskspam");
 
         termStatsRefresher.refreshNowConcurrently();
 

@@ -91,6 +91,101 @@ class PythonAiContractTest(unittest.TestCase):
             self.assertIn("emit_product", tool_types)
             self.assertEqual(resp.json()["product"]["name"], "Kilchoman Sanaig")
 
+    def test_enrich_rejects_missing_or_placeholder_name_and_never_copies_user_input(self):
+        # 1. Missing/blank/placeholder name with found=True MUST return product=None (never fallback to body.*)
+        for bad_name in (None, "", "   ", "(미상)"):
+            with self.subTest(bad_name=bad_name):
+                tool_block = types.SimpleNamespace(
+                    type="tool_use",
+                    name="emit_product",
+                    input={
+                        "found": True,
+                        "name": bad_name,
+                        "producer": None,
+                        "category": "위스키",
+                        "abv": 46.0,
+                        "age": None,
+                        "vintage": None,
+                        "confidence": 0.9,
+                    },
+                )
+                fake_client = types.SimpleNamespace(
+                    messages=types.SimpleNamespace(
+                        create=lambda **kwargs: types.SimpleNamespace(stop_reason="tool_use", content=[tool_block])
+                    )
+                )
+                with patch.object(ai_main, "BIZROUTER_API_KEY", "test-key"), \
+                     patch.object(ai_main, "WEB_ENRICH_ENABLED", True), \
+                     patch.object(ai_main, "_bizrouter_client", return_value=fake_client):
+                    resp = self.client.post(
+                        "/internal/v1/enrich",
+                        json={
+                            "producer": "UserTypedProducer",
+                            "expression": "UserTypedExpression",
+                            "cask": "UserTypedCask",
+                        },
+                        headers=self.headers,
+                    )
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertIsNone(resp.json()["product"])
+
+        # 2. Valid web-verified name but missing emit.producer MUST NOT copy body.producer or body.cask
+        tool_block = types.SimpleNamespace(
+            type="tool_use",
+            name="emit_product",
+            input={
+                "found": True,
+                "name": "Kilchoman Sanaig",
+                "producer": None,
+                "category": "위스키",
+                "country": "스코틀랜드",
+                "region": "Islay",
+                "abv": 46.0,
+                "age": None,
+                "vintage": None,
+                "description": None,
+                "confidence": 0.85,
+            },
+        )
+        fake_client = types.SimpleNamespace(
+            messages=types.SimpleNamespace(
+                create=lambda **kwargs: types.SimpleNamespace(stop_reason="tool_use", content=[tool_block])
+            )
+        )
+        with patch.object(ai_main, "BIZROUTER_API_KEY", "test-key"), \
+             patch.object(ai_main, "WEB_ENRICH_ENABLED", True), \
+             patch.object(ai_main, "_bizrouter_client", return_value=fake_client):
+            resp = self.client.post(
+                "/internal/v1/enrich",
+                json={
+                    "producer": "UserSpamProducer",
+                    "expression": "UserSpamExpr",
+                    "cask": "UserSpamCask",
+                },
+                headers=self.headers,
+            )
+            self.assertEqual(resp.status_code, 200)
+            product = resp.json()["product"]
+            self.assertEqual(product["name"], "Kilchoman Sanaig")
+            self.assertEqual(product["brand"], "")
+            self.assertIsNone(product["attributes"]["producer"])
+            self.assertNotIn("cask", product["attributes"])
+            self.assertNotIn("UserSpam", str(product))
+
+        # 3. Blank request fields return product=None without invoking external LLM
+        called = []
+        with patch.object(ai_main, "BIZROUTER_API_KEY", "test-key"), \
+             patch.object(ai_main, "WEB_ENRICH_ENABLED", True), \
+             patch.object(ai_main, "_bizrouter_client", side_effect=lambda *a, **kw: called.append(a)):
+            resp = self.client.post(
+                "/internal/v1/enrich",
+                json={"producer": "   ", "expression": ""},
+                headers=self.headers,
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertIsNone(resp.json()["product"])
+            self.assertEqual(called, [])
+
     def test_load_embedder_warmup_rejects_broken_transform_and_reports_honest_health(self):
         broken_embedder = types.SimpleNamespace(
             is_fitted=True,

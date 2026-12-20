@@ -15,6 +15,7 @@ logging:
   level:
     app.bottleuniverse: DEBUG
     org.flywaydb: INFO
+    org.hibernate.engine.jdbc.spi.SqlExceptionHelper: OFF
 
 app:
   auth:

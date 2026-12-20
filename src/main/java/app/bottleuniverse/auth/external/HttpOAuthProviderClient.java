@@ -3,6 +3,10 @@ package app.bottleuniverse.auth.external;
 import app.bottleuniverse.auth.config.AuthProperties;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.JwtException;
+import io.jsonwebtoken.Jwts;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
@@ -13,22 +17,42 @@ import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 
+import java.math.BigInteger;
 import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
+import java.security.MessageDigest;
+import java.security.PublicKey;
+import java.security.interfaces.ECPrivateKey;
+import java.security.spec.RSAPublicKeySpec;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.Map;
 import java.util.Set;
 
 /**
- * Google / Kakao OAuth authorization code 교환 및 프로필 조회 클라이언트.
- * provider 응답 원문이나 authorization code는 절대 예외 메시지·로그에 포함하지 않으며,
+ * Google / Kakao / Apple OAuth 인증 교환·검증 및 계정 탈퇴 시 외부 토큰 폐기/연결 끊기 클라이언트.
+ * provider 응답 원문이나 authorization code, private key는 절대 예외 메시지·로그에 포함하지 않으며,
  * allowlist에 등록된 오류 코드만 stage/reason/status로 기록한다.
  */
 @Component
 public class HttpOAuthProviderClient implements OAuthProviderClient {
 
+    public static final String APPLE_ISSUER = "https://appleid.apple.com";
+    static final String APPLE_JWKS_URL = "https://appleid.apple.com/auth/keys";
+    static final String APPLE_TOKEN_URL = "https://appleid.apple.com/auth/token";
+    static final String APPLE_REVOKE_URL = "https://appleid.apple.com/auth/revoke";
+    static final String KAKAO_UNLINK_URL = "https://kapi.kakao.com/v1/user/unlink";
+
     private static final String GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
     private static final String GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
     private static final String KAKAO_TOKEN_URL = "https://kauth.kakao.com/oauth/token";
     private static final String KAKAO_USERINFO_URL = "https://kapi.kakao.com/v2/user/me";
+    private static final Duration APPLE_JWKS_TTL = Duration.ofHours(1);
 
     private static final Set<String> SAFE_PROVIDER_ERRORS = Set.of(
             "invalid_client", "invalid_grant", "invalid_request", "unauthorized_client",
@@ -40,13 +64,26 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
     private final ObjectMapper objectMapper;
     private final RestClient restClient;
 
+    private final Object jwksLock = new Object();
+    private volatile Map<String, PublicKey> cachedAppleKeys = Map.of();
+    private volatile Instant appleKeysExpiresAt = Instant.EPOCH;
+
+    @Autowired
     public HttpOAuthProviderClient(AuthProperties authProperties, ObjectMapper objectMapper) {
+        this(authProperties, objectMapper, defaultRestClient());
+    }
+
+    HttpOAuthProviderClient(AuthProperties authProperties, ObjectMapper objectMapper, RestClient restClient) {
         this.authProperties = authProperties;
         this.objectMapper = objectMapper;
+        this.restClient = restClient;
+    }
+
+    private static RestClient defaultRestClient() {
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(Duration.ofSeconds(5));
         factory.setReadTimeout(Duration.ofSeconds(10));
-        this.restClient = RestClient.builder().requestFactory(factory).build();
+        return RestClient.builder().requestFactory(factory).build();
     }
 
     @Override
@@ -125,6 +162,253 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
         );
     }
 
+    @Override
+    public SocialProfile verifyAppleIdentityToken(String identityToken, String rawNonce, String fullName) {
+        Claims claims = decodeAppleJwt(identityToken, "identity_token");
+
+        Object nonceObj = claims.get("nonce");
+        if (!(nonceObj instanceof String tokenNonce) || tokenNonce.isBlank()) {
+            throw new OAuthExchangeException("Apple identity token missing nonce", "identity_token", "missing_nonce", null);
+        }
+        String expectedNonce = sha256Hex(rawNonce);
+        if (!constantTimeEqualsIgnoreCase(tokenNonce, expectedNonce)) {
+            throw new OAuthExchangeException("Apple identity token nonce mismatch", "identity_token", "nonce_mismatch", null);
+        }
+
+        String subject = claims.getSubject();
+        if (!hasText(subject)) {
+            throw new OAuthExchangeException("Apple identity token missing sub", "identity_token", "missing_subject", null);
+        }
+
+        String rawEmail = claims.get("email", String.class);
+        String email = hasText(rawEmail) ? rawEmail.strip() : null;
+        boolean emailVerified = email != null && parseBooleanClaim(claims.get("email_verified"));
+        String displayName = hasText(fullName) ? fullName.strip() : null;
+
+        return new SocialProfile("apple", subject.strip(), email, emailVerified, displayName);
+    }
+
+    @Override
+    public String exchangeAppleCode(String authorizationCode, String expectedSubject) {
+        String clientSecret = generateAppleClientSecret();
+        MultiValueMap<String, String> form = new LinkedMultiValueMap<>();
+        form.add("client_id", authProperties.getAppleClientId());
+        form.add("client_secret", clientSecret);
+        form.add("code", authorizationCode);
+        form.add("grant_type", "authorization_code");
+
+        JsonNode tokenNode = postForm(APPLE_TOKEN_URL, form);
+        String exchangedIdToken = textOrNull(tokenNode, "id_token");
+        if (!hasText(exchangedIdToken)) {
+            throw new OAuthExchangeException("Apple token response missing id_token", "token_exchange", "missing_id_token", null);
+        }
+        Claims exchangedClaims = decodeAppleJwt(exchangedIdToken.strip(), "token_exchange");
+        String exchangedSub = exchangedClaims.getSubject();
+        if (!hasText(exchangedSub) || !constantTimeEquals(exchangedSub.strip(), expectedSubject)) {
+            throw new OAuthExchangeException("Apple authorization code subject mismatch", "token_exchange", "subject_mismatch", null);
+        }
+
+        String refreshToken = textOrNull(tokenNode, "refresh_token");
+        if (!hasText(refreshToken)) {
+            throw new OAuthExchangeException("Apple token response missing refresh_token", "token_exchange", "missing_refresh_token", null);
+        }
+        return refreshToken.strip();
+    }
+
+    @Override
+    public void revokeAppleToken(String refreshToken) {
+        String clientSecret;
+        try {
+            clientSecret = generateAppleClientSecret();
+        } catch (OAuthExchangeException ex) {
+            throw new ProviderRevokeException("Apple OAuth is not configured for revocation", "apple", ex.reason(), null);
+        }
+        MultiValueMap<String, String> form = new LinkedMultiValueMap<>();
+        form.add("client_id", authProperties.getAppleClientId());
+        form.add("client_secret", clientSecret);
+        form.add("token", refreshToken);
+        form.add("token_type_hint", "refresh_token");
+
+        try {
+            restClient.post()
+                    .uri(APPLE_REVOKE_URL)
+                    .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                    .body(form)
+                    .retrieve()
+                    .toBodilessEntity();
+        } catch (RestClientResponseException ex) {
+            throw new ProviderRevokeException("Apple token revocation failed", "apple", "http_error", ex.getStatusCode().value());
+        } catch (ResourceAccessException ex) {
+            String reason = ex.getCause() instanceof SocketTimeoutException ? "timeout" : "network_error";
+            throw new ProviderRevokeException("Apple token revocation failed", "apple", reason, null);
+        } catch (Exception ex) {
+            throw new ProviderRevokeException("Apple token revocation failed", "apple", "unexpected_error", null);
+        }
+    }
+
+    @Override
+    public void unlinkKakaoUser(String providerSubject) {
+        if (!hasText(authProperties.getKakaoAdminKey())) {
+            return;
+        }
+        MultiValueMap<String, String> form = new LinkedMultiValueMap<>();
+        form.add("target_id_type", "user_id");
+        form.add("target_id", providerSubject);
+
+        try {
+            restClient.post()
+                    .uri(KAKAO_UNLINK_URL)
+                    .header(HttpHeaders.AUTHORIZATION, "KakaoAK " + authProperties.getKakaoAdminKey().strip())
+                    .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                    .body(form)
+                    .retrieve()
+                    .toBodilessEntity();
+        } catch (RestClientResponseException ex) {
+            throw new ProviderRevokeException("Kakao unlink failed", "kakao", "http_error", ex.getStatusCode().value());
+        } catch (ResourceAccessException ex) {
+            String reason = ex.getCause() instanceof SocketTimeoutException ? "timeout" : "network_error";
+            throw new ProviderRevokeException("Kakao unlink failed", "kakao", reason, null);
+        } catch (Exception ex) {
+            throw new ProviderRevokeException("Kakao unlink failed", "kakao", "unexpected_error", null);
+        }
+    }
+
+    String generateAppleClientSecret() {
+        if (!authProperties.isAppleConfigured()) {
+            throw new OAuthExchangeException("Apple OAuth is not configured", "configuration", "missing_credentials", null);
+        }
+        try {
+            ECPrivateKey privateKey = authProperties.parseAppleEcPrivateKey();
+            Instant now = Instant.now();
+            return Jwts.builder()
+                    .header().keyId(authProperties.getAppleKeyId().strip()).and()
+                    .issuer(authProperties.getAppleTeamId().strip())
+                    .subject(authProperties.getAppleClientId().strip())
+                    .audience().add(APPLE_ISSUER).and()
+                    .issuedAt(Date.from(now))
+                    .expiration(Date.from(now.plusSeconds(300)))
+                    .signWith(privateKey, Jwts.SIG.ES256)
+                    .compact();
+        } catch (Exception ex) {
+            throw new OAuthExchangeException("Apple client secret generation failed", "configuration", "invalid_private_key", null);
+        }
+    }
+
+    private Claims decodeAppleJwt(String token, String stage) {
+        if (!hasText(authProperties.getAppleClientId())) {
+            throw new OAuthExchangeException("Apple OAuth is not configured", "configuration", "missing_credentials", null);
+        }
+        String kid = extractJwtKid(token, stage);
+        PublicKey signingKey = resolveAppleSigningKey(kid, stage);
+        try {
+            Claims claims = Jwts.parser()
+                    .verifyWith(signingKey)
+                    .requireIssuer(APPLE_ISSUER)
+                    .requireAudience(authProperties.getAppleClientId().strip())
+                    .build()
+                    .parseSignedClaims(token)
+                    .getPayload();
+            if (claims.getExpiration() == null || !hasText(claims.getSubject())) {
+                throw new OAuthExchangeException("Apple JWT missing required claims", stage, "invalid_token", null);
+            }
+            return claims;
+        } catch (OAuthExchangeException ex) {
+            throw ex;
+        } catch (JwtException | IllegalArgumentException ex) {
+            throw new OAuthExchangeException("Apple identity token verification failed", stage, "invalid_token", null);
+        }
+    }
+
+    private String extractJwtKid(String token, String stage) {
+        try {
+            String[] parts = token.split("\\.");
+            if (parts.length != 3) {
+                throw new OAuthExchangeException("Malformed JWT", stage, "invalid_token", null);
+            }
+            byte[] headerBytes = Base64.getUrlDecoder().decode(parts[0]);
+            JsonNode header = objectMapper.readTree(headerBytes);
+            String alg = textOrNull(header, "alg");
+            String kid = textOrNull(header, "kid");
+            if (!"RS256".equals(alg) || !hasText(kid)) {
+                throw new OAuthExchangeException("Unsupported Apple JWT header", stage, "invalid_token", null);
+            }
+            return kid;
+        } catch (OAuthExchangeException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new OAuthExchangeException("Malformed Apple JWT header", stage, "invalid_token", null);
+        }
+    }
+
+    PublicKey resolveAppleSigningKey(String kid, String stage) {
+        Instant now = Instant.now();
+        if (now.isBefore(appleKeysExpiresAt)) {
+            PublicKey cached = cachedAppleKeys.get(kid);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        synchronized (jwksLock) {
+            if (Instant.now().isBefore(appleKeysExpiresAt)) {
+                PublicKey cached = cachedAppleKeys.get(kid);
+                if (cached != null) {
+                    return cached;
+                }
+            }
+            Map<String, PublicKey> refreshed = fetchAppleJwks(stage);
+            cachedAppleKeys = refreshed;
+            appleKeysExpiresAt = Instant.now().plus(APPLE_JWKS_TTL);
+            PublicKey key = refreshed.get(kid);
+            if (key == null) {
+                throw new OAuthExchangeException("Unknown Apple signing key id", stage, "unknown_kid", null);
+            }
+            return key;
+        }
+    }
+
+    private Map<String, PublicKey> fetchAppleJwks(String stage) {
+        try {
+            String body = restClient.get()
+                    .uri(APPLE_JWKS_URL)
+                    .retrieve()
+                    .body(String.class);
+            if (body == null) {
+                throw new OAuthExchangeException("Empty Apple JWKS response", stage, "jwks_unavailable", null);
+            }
+            JsonNode root = objectMapper.readTree(body);
+            JsonNode keys = root.path("keys");
+            if (!keys.isArray()) {
+                throw new OAuthExchangeException("Invalid Apple JWKS payload", stage, "jwks_unavailable", null);
+            }
+            Map<String, PublicKey> parsed = new HashMap<>();
+            KeyFactory rsaFactory = KeyFactory.getInstance("RSA");
+            for (JsonNode keyNode : keys) {
+                if (!"RSA".equals(textOrNull(keyNode, "kty"))) {
+                    continue;
+                }
+                String keyId = textOrNull(keyNode, "kid");
+                String n = textOrNull(keyNode, "n");
+                String e = textOrNull(keyNode, "e");
+                if (!hasText(keyId) || !hasText(n) || !hasText(e)) {
+                    continue;
+                }
+                BigInteger modulus = new BigInteger(1, Base64.getUrlDecoder().decode(n));
+                BigInteger exponent = new BigInteger(1, Base64.getUrlDecoder().decode(e));
+                parsed.put(keyId, rsaFactory.generatePublic(new RSAPublicKeySpec(modulus, exponent)));
+            }
+            return Map.copyOf(parsed);
+        } catch (OAuthExchangeException ex) {
+            throw ex;
+        } catch (RestClientResponseException ex) {
+            throw new OAuthExchangeException("Apple JWKS request failed", stage, "jwks_unavailable", ex.getStatusCode().value());
+        } catch (ResourceAccessException ex) {
+            String reason = ex.getCause() instanceof SocketTimeoutException ? "timeout" : "network_error";
+            throw new OAuthExchangeException("Apple JWKS request failed", stage, reason, null);
+        } catch (Exception ex) {
+            throw new OAuthExchangeException("Apple JWKS parsing failed", stage, "jwks_unavailable", null);
+        }
+    }
+
     private JsonNode postForm(String url, MultiValueMap<String, String> form) {
         try {
             String body = restClient.post()
@@ -187,6 +471,39 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
             // Never propagate or log raw provider response body.
         }
         return new OAuthExchangeException("OAuth provider request failed", stage, reason, ex.getStatusCode().value());
+    }
+
+    private static boolean parseBooleanClaim(Object value) {
+        if (value instanceof Boolean b) {
+            return b;
+        }
+        if (value instanceof String s) {
+            return "true".equalsIgnoreCase(s.strip());
+        }
+        return false;
+    }
+
+    private static String sha256Hex(String raw) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(raw.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (Exception ex) {
+            throw new IllegalStateException("SHA-256 unavailable", ex);
+        }
+    }
+
+    private static boolean constantTimeEqualsIgnoreCase(String a, String b) {
+        return MessageDigest.isEqual(
+                a.toLowerCase(java.util.Locale.ROOT).getBytes(StandardCharsets.UTF_8),
+                b.toLowerCase(java.util.Locale.ROOT).getBytes(StandardCharsets.UTF_8)
+        );
+    }
+
+    private static boolean constantTimeEquals(String a, String b) {
+        return MessageDigest.isEqual(
+                a.getBytes(StandardCharsets.UTF_8),
+                b.getBytes(StandardCharsets.UTF_8)
+        );
     }
 
     private static String textOrNull(JsonNode node, String field) {

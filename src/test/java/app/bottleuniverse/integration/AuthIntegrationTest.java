@@ -1,9 +1,11 @@
 package app.bottleuniverse.integration;
 
 import app.bottleuniverse.auth.AuthCryptoParityTest;
+import app.bottleuniverse.auth.entity.SocialAccount;
 import app.bottleuniverse.auth.entity.User;
 import app.bottleuniverse.auth.external.OAuthExchangeException;
 import app.bottleuniverse.auth.external.OAuthProviderClient;
+import app.bottleuniverse.auth.external.ProviderRevokeException;
 import app.bottleuniverse.auth.external.SocialProfile;
 import app.bottleuniverse.auth.external.VerificationMailer;
 import app.bottleuniverse.auth.repository.EmailVerificationRepository;
@@ -46,7 +48,10 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -600,6 +605,162 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
         String storedDisplayName = (String) user.get("display_name");
         assertThat(storedDisplayName).isNotNull();
         assertThat(storedDisplayName.codePointCount(0, storedDisplayName.length())).isEqualTo(100);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void appleOAuthPreflightSignupReloginAndNoEmailFlow() {
+        String idToken = "eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QifQ.payload.signature";
+        String nonce = "raw-nonce-value-00000001";
+
+        when(oauthProviderClient.verifyAppleIdentityToken(eq(idToken), eq(nonce), eq("Kim Apple")))
+                .thenReturn(new SocialProfile("apple", "apple-sub-001", "relay@privaterelay.appleid.com", true, "Kim Apple"));
+
+        // 1. New Apple user without nickname -> 422 nickname_required BEFORE exchanging code
+        ResponseEntity<Map> missingNick = postJson("/v1/auth/oauth/apple", Map.of(
+                "identity_token", idToken,
+                "authorization_code", "apple-code-unused",
+                "nonce", nonce,
+                "full_name", "Kim Apple"
+        ));
+        assertThat(missingNick.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+        assertThat(errorCode(missingNick)).isEqualTo("nickname_required");
+        verify(oauthProviderClient, never()).exchangeAppleCode(anyString(), anyString());
+
+        // 2. New Apple signup with nickname -> 200 TokenResponse + provider_refresh_token persisted (not exposed)
+        when(oauthProviderClient.exchangeAppleCode(eq("apple-code-1"), eq("apple-sub-001")))
+                .thenReturn("apple-rt-v1");
+        ResponseEntity<Map> signup = postJson("/v1/auth/oauth/apple", Map.of(
+                "identity_token", idToken,
+                "authorization_code", "apple-code-1",
+                "nonce", nonce,
+                "full_name", "Kim Apple",
+                "nickname", "AppleTaster"
+        ));
+        assertThat(signup.getStatusCode()).isEqualTo(HttpStatus.OK);
+        Map<String, Object> user = (Map<String, Object>) signup.getBody().get("user");
+        assertThat(user.get("email")).isEqualTo("relay@privaterelay.appleid.com");
+        assertThat(user.get("nickname")).isEqualTo("AppleTaster");
+        assertThat(user.get("display_name")).isEqualTo("Kim Apple");
+        assertThat(user.get("is_email_verified")).isEqualTo(true);
+        assertThat(signup.getBody().toString()).doesNotContain("apple-rt-v1");
+
+        SocialAccount stored = socialAccountRepository.findByProviderAndProviderSubject("apple", "apple-sub-001").orElseThrow();
+        assertThat(stored.getProviderRefreshToken()).isEqualTo("apple-rt-v1");
+
+        // 3. Re-login without nickname refreshes stored provider_refresh_token
+        String idToken2 = "eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QyIn0.payload2.signature2";
+        when(oauthProviderClient.verifyAppleIdentityToken(eq(idToken2), eq("raw-nonce-value-00000002"), isNull()))
+                .thenReturn(new SocialProfile("apple", "apple-sub-001", null, false, null));
+        when(oauthProviderClient.exchangeAppleCode(eq("apple-code-2"), eq("apple-sub-001")))
+                .thenReturn("apple-rt-v2");
+
+        ResponseEntity<Map> relogin = postJson("/v1/auth/oauth/apple", Map.of(
+                "identity_token", idToken2,
+                "authorization_code", "apple-code-2",
+                "nonce", "raw-nonce-value-00000002"
+        ));
+        assertThat(relogin.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(((Map<String, Object>) relogin.getBody().get("user")).get("id")).isEqualTo(user.get("id"));
+        SocialAccount updated = socialAccountRepository.findByProviderAndProviderSubject("apple", "apple-sub-001").orElseThrow();
+        assertThat(updated.getProviderRefreshToken()).isEqualTo("apple-rt-v2");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void deleteMeRevokesAppleCascadesAllOwnedRowsAndPreservesAccountOnRevokeFailure() {
+        // Seed a product so reviews/collection/scan_histories can reference it
+        jdbcClient.sql("INSERT INTO products (id, name, category, country, source, is_active) " +
+                        "VALUES ('del-prod-1', 'Laphroaig 10', '위스키', 'Scotland', 'test', true) " +
+                        "ON CONFLICT (id) DO NOTHING")
+                .update();
+
+        String idToken = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImRlbCJ9.payload.signature";
+        String nonce = "raw-nonce-value-delete01";
+        when(oauthProviderClient.verifyAppleIdentityToken(eq(idToken), eq(nonce), isNull()))
+                .thenReturn(new SocialProfile("apple", "apple-del-sub", "del@example.com", true, null));
+        when(oauthProviderClient.exchangeAppleCode(eq("apple-del-code"), eq("apple-del-sub")))
+                .thenReturn("apple-del-rt");
+
+        Map<String, Object> appleTokens = postJson("/v1/auth/oauth/apple", Map.of(
+                "identity_token", idToken,
+                "authorization_code", "apple-del-code",
+                "nonce", nonce,
+                "nickname", "DeleteTarget"
+        )).getBody();
+        String targetUserId = (String) ((Map<String, Object>) appleTokens.get("user")).get("id");
+        String targetAccess = (String) appleTokens.get("access_token");
+        String targetRefresh = (String) appleTokens.get("refresh_token");
+
+        // Also attach a Kakao social account + owned collection, scan history, review, flavor observation
+        socialAccountRepository.saveAndFlush(new SocialAccount(targetUserId, "kakao", "kakao-del-999", "del@example.com"));
+        jdbcClient.sql("INSERT INTO user_products (user_id, product_id, is_favorite, tasted_at) VALUES (:u, 'del-prod-1', true, now())")
+                .param("u", targetUserId).update();
+        jdbcClient.sql("INSERT INTO scan_histories (id, user_id, matched_product_id, result_status, extraction, candidates) " +
+                        "VALUES (gen_random_uuid(), :u, 'del-prod-1', 'HIT', '{}'::jsonb, '[]'::jsonb)")
+                .param("u", targetUserId).update();
+        java.util.UUID reviewId = java.util.UUID.randomUUID();
+        jdbcClient.sql("INSERT INTO product_reviews (id, user_id, product_id, review_type, content_version, analysis_status, analysis_attempts) " +
+                        "VALUES (:rid, :u, 'del-prod-1', 'short', 1, 'not_required', 0)")
+                .param("rid", reviewId).param("u", targetUserId).update();
+        jdbcClient.sql("INSERT INTO flavor_observations (id, product_id, source_type, review_id, peat_smoky, evidence) " +
+                        "VALUES (gen_random_uuid(), 'del-prod-1', 'short_review', :rid, 9, '{}'::jsonb)")
+                .param("rid", reviewId).update();
+
+        // Another user must remain completely untouched
+        Map<String, Object> otherTokens = createVerifiedUserAndLogin("other@example.com", "OtherSurvivor");
+        String otherUserId = (String) ((Map<String, Object>) otherTokens.get("user")).get("id");
+
+        // 1. Unauthenticated DELETE /v1/auth/me -> 401
+        ResponseEntity<Map> unauth = restTemplate.exchange("/v1/auth/me", HttpMethod.DELETE, HttpEntity.EMPTY, Map.class);
+        assertThat(unauth.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+
+        // 2. If Apple revoke fails -> 503 provider_revoke_failed, account preserved, Kakao NOT unlinked
+        doThrow(new ProviderRevokeException("apple down", "apple", "http_error", 503))
+                .when(oauthProviderClient).revokeAppleToken("apple-del-rt");
+        ResponseEntity<Map> failedDel = deleteWithBearer("/v1/auth/me", targetAccess);
+        assertThat(failedDel.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        assertThat(errorCode(failedDel)).isEqualTo("provider_revoke_failed");
+        assertThat(userRepository.findById(targetUserId)).isPresent();
+        verify(oauthProviderClient, never()).unlinkKakaoUser(anyString());
+
+        // 3. Retry after Apple recovers (even if Kakao best-effort unlink fails) -> 204 No Content
+        reset(oauthProviderClient);
+        doThrow(new ProviderRevokeException("kakao temp err", "kakao", "http_error", 500))
+                .when(oauthProviderClient).unlinkKakaoUser("kakao-del-999");
+
+        ResponseEntity<Void> deleted = deleteWithBearerNoBody("/v1/auth/me", targetAccess);
+        assertThat(deleted.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
+        verify(oauthProviderClient).revokeAppleToken("apple-del-rt");
+        verify(oauthProviderClient).unlinkKakaoUser("kakao-del-999");
+
+        // All target user rows cascaded away, tokens rejected, other user & product intact
+        assertThat(userRepository.findById(targetUserId)).isEmpty();
+        assertThat(jdbcClient.sql("SELECT count(*) FROM social_accounts WHERE user_id = :u").param("u", targetUserId).query(Long.class).single()).isZero();
+        assertThat(jdbcClient.sql("SELECT count(*) FROM refresh_sessions WHERE user_id = :u").param("u", targetUserId).query(Long.class).single()).isZero();
+        assertThat(jdbcClient.sql("SELECT count(*) FROM user_products WHERE user_id = :u").param("u", targetUserId).query(Long.class).single()).isZero();
+        assertThat(jdbcClient.sql("SELECT count(*) FROM scan_histories WHERE user_id = :u").param("u", targetUserId).query(Long.class).single()).isZero();
+        assertThat(jdbcClient.sql("SELECT count(*) FROM product_reviews WHERE user_id = :u").param("u", targetUserId).query(Long.class).single()).isZero();
+        assertThat(jdbcClient.sql("SELECT count(*) FROM flavor_observations WHERE review_id = :rid").param("rid", reviewId).query(Long.class).single()).isZero();
+
+        assertThat(getWithBearer("/v1/auth/me", targetAccess).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(postJson("/v1/auth/refresh", Map.of("refresh_token", targetRefresh)).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+
+        assertThat(userRepository.findById(otherUserId)).isPresent();
+        assertThat(jdbcClient.sql("SELECT count(*) FROM products WHERE id = 'del-prod-1'").query(Long.class).single()).isEqualTo(1L);
+    }
+
+    @SuppressWarnings("rawtypes")
+    private ResponseEntity<Map> deleteWithBearer(String path, String token) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setBearerAuth(token);
+        return restTemplate.exchange(path, HttpMethod.DELETE, new HttpEntity<>(headers), Map.class);
+    }
+
+    private ResponseEntity<Void> deleteWithBearerNoBody(String path, String token) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setBearerAuth(token);
+        return restTemplate.exchange(path, HttpMethod.DELETE, new HttpEntity<>(headers), Void.class);
     }
 
     @SuppressWarnings("unchecked")

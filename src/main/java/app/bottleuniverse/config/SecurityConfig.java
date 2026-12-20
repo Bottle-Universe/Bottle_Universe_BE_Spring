@@ -66,6 +66,7 @@ public class SecurityConfig {
                                 "/v1/auth/email/login",
                                 "/v1/auth/oauth/google",
                                 "/v1/auth/oauth/kakao",
+                                "/v1/auth/oauth/apple",
                                 "/v1/auth/refresh",
                                 "/v1/auth/logout",
                                 "/lookup",

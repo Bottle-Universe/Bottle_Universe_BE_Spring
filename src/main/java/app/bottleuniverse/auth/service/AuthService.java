@@ -8,6 +8,7 @@ import app.bottleuniverse.auth.entity.SocialAccount;
 import app.bottleuniverse.auth.entity.User;
 import app.bottleuniverse.auth.external.OAuthExchangeException;
 import app.bottleuniverse.auth.external.OAuthProviderClient;
+import app.bottleuniverse.auth.external.ProviderRevokeException;
 import app.bottleuniverse.auth.external.SocialProfile;
 import app.bottleuniverse.auth.external.VerificationMailer;
 import app.bottleuniverse.auth.repository.EmailVerificationRepository;
@@ -28,7 +29,10 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * 이메일·Google/Kakao OAuth·JWT·Refresh Session Family 인증 핵심 서비스.
@@ -238,6 +242,133 @@ public class AuthService {
         }
     }
 
+    public AuthDtos.TokenResponse loginApple(AuthDtos.AppleOAuthRequest request) {
+        SocialProfile verifiedProfile;
+        try {
+            verifiedProfile = oauthProviderClient.verifyAppleIdentityToken(
+                    request.identityToken(),
+                    request.nonce(),
+                    request.fullName()
+            );
+        } catch (OAuthExchangeException ex) {
+            log.warn("OAuth login failed provider=apple stage={} reason={} http_status={}",
+                    ex.stage(), ex.reason(), ex.httpStatus());
+            throw new ApiException(ErrorCode.OAUTH_EXCHANGE_FAILED);
+        }
+
+        // Validate account availability & nickname BEFORE exchanging single-use Apple authorization code.
+        preflightSocialLogin(verifiedProfile, request.nickname());
+
+        String appleRefreshToken;
+        try {
+            appleRefreshToken = oauthProviderClient.exchangeAppleCode(
+                    request.authorizationCode(),
+                    verifiedProfile.subject()
+            );
+        } catch (OAuthExchangeException ex) {
+            log.warn("OAuth login failed provider=apple stage={} reason={} http_status={}",
+                    ex.stage(), ex.reason(), ex.httpStatus());
+            throw new ApiException(ErrorCode.OAUTH_EXCHANGE_FAILED);
+        }
+
+        SocialProfile profileWithToken = verifiedProfile.withProviderRefreshToken(appleRefreshToken);
+        try {
+            return transactionTemplate.execute(status -> {
+                User user = authenticateOrRegisterSocial(profileWithToken, request.nickname());
+                return issueNewSessionTokens(user, nowUtc());
+            });
+        } catch (DataIntegrityViolationException ex) {
+            return recoverSocialIntegrityConflict(profileWithToken, request.nickname());
+        }
+    }
+
+    public void deleteAccount(String userId) {
+        // 1. Revoke known Apple refresh tokens BEFORE holding DB row locks.
+        List<SocialAccount> initialSocials = socialAccountRepository.findAllByUserId(userId);
+        Set<String> revokedAppleTokens = new HashSet<>();
+        revokePendingAppleTokens(initialSocials, revokedAppleTokens);
+
+        // 2. Lock user row to serialize against concurrent logins, revoke any newly stored Apple token,
+        //    run best-effort Kakao unlink only after Apple revocations succeed, then delete user (ON DELETE CASCADE).
+        List<String> kakaoSubjectsToUnlink = transactionTemplate.execute(status -> {
+            User lockedUser = userRepository.findForUpdateById(userId).orElse(null);
+            if (lockedUser == null) {
+                return List.<String>of();
+            }
+            List<SocialAccount> currentSocials = socialAccountRepository.findAllByUserId(userId);
+            revokePendingAppleTokens(currentSocials, revokedAppleTokens);
+
+            List<String> kakaoSubjects = currentSocials.stream()
+                    .filter(s -> "kakao".equals(s.getProvider()))
+                    .map(SocialAccount::getProviderSubject)
+                    .toList();
+
+            userRepository.delete(lockedUser);
+            userRepository.flush();
+            return kakaoSubjects;
+        });
+
+        // 3. Best-effort Kakao unlink outside DB transaction after local deletion commits.
+        if (kakaoSubjectsToUnlink != null) {
+            for (String kakaoSubject : kakaoSubjectsToUnlink) {
+                try {
+                    oauthProviderClient.unlinkKakaoUser(kakaoSubject);
+                } catch (ProviderRevokeException ex) {
+                    log.warn("Best-effort Kakao unlink failed during account deletion reason={} http_status={}",
+                            ex.reason(), ex.httpStatus());
+                }
+            }
+        }
+    }
+
+    private void revokePendingAppleTokens(List<SocialAccount> socials, Set<String> alreadyRevoked) {
+        for (SocialAccount social : socials) {
+            String rt = social.getProviderRefreshToken();
+            if ("apple".equals(social.getProvider()) && rt != null && !rt.isBlank() && !alreadyRevoked.contains(rt)) {
+                try {
+                    oauthProviderClient.revokeAppleToken(rt);
+                } catch (ProviderRevokeException ex) {
+                    log.warn("Apple token revocation failed during account deletion reason={} http_status={}",
+                            ex.reason(), ex.httpStatus());
+                    throw new ApiException(ErrorCode.PROVIDER_REVOKE_FAILED);
+                }
+                alreadyRevoked.add(rt);
+            }
+        }
+    }
+
+    private void preflightSocialLogin(SocialProfile profile, String requestedNickname) {
+        Optional<SocialAccount> existingSocial = socialAccountRepository
+                .findByProviderAndProviderSubject(profile.provider(), profile.subject());
+        if (existingSocial.isPresent()) {
+            User user = userRepository.findById(existingSocial.get().getUserId()).orElse(null);
+            if (user == null || !user.isActive()) {
+                throw new ApiException(ErrorCode.USER_UNAVAILABLE);
+            }
+            return;
+        }
+
+        String providerEmail = profile.email() != null ? authCrypto.normalizeEmail(profile.email()) : null;
+        String trustedEmail = profile.emailVerified() ? providerEmail : null;
+        if (trustedEmail != null) {
+            Optional<User> existingByEmail = userRepository.findByEmail(trustedEmail);
+            if (existingByEmail.isPresent()) {
+                if (!existingByEmail.get().isActive()) {
+                    throw new ApiException(ErrorCode.USER_UNAVAILABLE);
+                }
+                return;
+            }
+        }
+
+        if (requestedNickname == null || requestedNickname.isBlank()) {
+            throw new ApiException(ErrorCode.NICKNAME_REQUIRED);
+        }
+        AuthCrypto.NormalizedNickname normalized = authCrypto.normalizeNickname(requestedNickname);
+        if (userRepository.existsByNicknameKey(normalized.key())) {
+            throw new ApiException(ErrorCode.NICKNAME_ALREADY_TAKEN);
+        }
+    }
+
     public AuthDtos.TokenResponse refresh(AuthDtos.RefreshRequest request) {
         String digest = authCrypto.tokenDigest(request.refreshToken());
         RefreshOutcome outcome = transactionTemplate.execute(status -> {
@@ -320,16 +451,27 @@ public class AuthService {
         Optional<SocialAccount> existingSocial = socialAccountRepository
                 .findByProviderAndProviderSubject(profile.provider(), profile.subject());
         if (existingSocial.isPresent()) {
-            User user = userRepository.findById(existingSocial.get().getUserId()).orElse(null);
+            SocialAccount social = existingSocial.get();
+            User user = userRepository.findForUpdateById(social.getUserId()).orElse(null);
             if (user == null || !user.isActive()) {
                 throw new ApiException(ErrorCode.USER_UNAVAILABLE);
+            }
+            if (profile.providerRefreshToken() != null && !profile.providerRefreshToken().isBlank()
+                    && !profile.providerRefreshToken().equals(social.getProviderRefreshToken())) {
+                social.setProviderRefreshToken(profile.providerRefreshToken());
+                socialAccountRepository.saveAndFlush(social);
+            }
+            String safeDisplayName = truncateDisplayName(profile.displayName());
+            if ((user.getDisplayName() == null || user.getDisplayName().isBlank()) && safeDisplayName != null) {
+                user.setDisplayName(safeDisplayName);
+                userRepository.saveAndFlush(user);
             }
             return user;
         }
 
         String providerEmail = profile.email() != null ? authCrypto.normalizeEmail(profile.email()) : null;
         String trustedEmail = profile.emailVerified() ? providerEmail : null;
-        User user = trustedEmail != null ? userRepository.findByEmail(trustedEmail).orElse(null) : null;
+        User user = trustedEmail != null ? userRepository.findForUpdateByEmail(trustedEmail).orElse(null) : null;
 
         if (user == null) {
             if (requestedNickname == null || requestedNickname.isBlank()) {
@@ -340,9 +482,13 @@ public class AuthService {
                 Optional<SocialAccount> raceWinner = socialAccountRepository
                         .findByProviderAndProviderSubject(profile.provider(), profile.subject());
                 if (raceWinner.isPresent()) {
-                    User winner = userRepository.findById(raceWinner.get().getUserId()).orElse(null);
+                    User winner = userRepository.findForUpdateById(raceWinner.get().getUserId()).orElse(null);
                     if (winner == null || !winner.isActive()) {
                         throw new ApiException(ErrorCode.USER_UNAVAILABLE);
+                    }
+                    if (profile.providerRefreshToken() != null && !profile.providerRefreshToken().isBlank()) {
+                        raceWinner.get().setProviderRefreshToken(profile.providerRefreshToken());
+                        socialAccountRepository.saveAndFlush(raceWinner.get());
                     }
                     return winner;
                 }
@@ -376,7 +522,8 @@ public class AuthService {
                 user.getId(),
                 profile.provider(),
                 profile.subject(),
-                providerEmail
+                providerEmail,
+                profile.providerRefreshToken()
         ));
         return user;
     }
@@ -390,9 +537,14 @@ public class AuthService {
             if (existing.isEmpty()) {
                 return Optional.empty();
             }
-            User user = userRepository.findById(existing.get().getUserId()).orElse(null);
+            User user = userRepository.findForUpdateById(existing.get().getUserId()).orElse(null);
             if (user == null || !user.isActive()) {
                 throw new ApiException(ErrorCode.USER_UNAVAILABLE);
+            }
+            if (profile.providerRefreshToken() != null && !profile.providerRefreshToken().isBlank()
+                    && !profile.providerRefreshToken().equals(existing.get().getProviderRefreshToken())) {
+                existing.get().setProviderRefreshToken(profile.providerRefreshToken());
+                socialAccountRepository.saveAndFlush(existing.get());
             }
             return Optional.of(issueNewSessionTokens(user, nowUtc()));
         });

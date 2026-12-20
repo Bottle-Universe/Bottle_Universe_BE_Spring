@@ -5,13 +5,16 @@ import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.exc.InvalidFormatException;
 import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException;
+import jakarta.persistence.PersistenceException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.ConstraintViolationException;
 import jakarta.validation.Path;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.context.MessageSourceResolvable;
+import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -28,6 +31,7 @@ import org.springframework.web.method.annotation.HandlerMethodValidationExceptio
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -152,7 +156,19 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ErrorResponse> handleUnexpected(Exception ex, HttpServletRequest request) {
-        log.error("Unhandled server exception on {} {}", request.getMethod(), request.getRequestURI(), ex);
+        DatabaseErrorMetadata dbMeta = extractDatabaseErrorMetadata(ex);
+        if (dbMeta != null) {
+            // Never log raw SQL exception messages or PostgreSQL DETAIL (may contain email/token PII).
+            log.error("Unhandled database exception on {} {} exception_type={} sql_state={} constraint={} request_id={}",
+                    request.getMethod(),
+                    request.getRequestURI(),
+                    ex.getClass().getSimpleName(),
+                    dbMeta.sqlState(),
+                    dbMeta.constraint(),
+                    resolveRequestId(request));
+        } else {
+            log.error("Unhandled server exception on {} {}", request.getMethod(), request.getRequestURI(), ex);
+        }
         ResponseEntity.BodyBuilder builder = ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR);
         String origin = request.getHeader(HttpHeaders.ORIGIN);
         if (origin != null && corsProperties.allowedOrigins().contains(origin)) {
@@ -160,6 +176,65 @@ public class GlobalExceptionHandler {
             builder.header(HttpHeaders.VARY, HttpHeaders.ORIGIN);
         }
         return builder.body(ErrorResponse.of(ErrorCode.INTERNAL_SERVER_ERROR));
+    }
+
+    private record DatabaseErrorMetadata(String sqlState, String constraint) {}
+
+    private static DatabaseErrorMetadata extractDatabaseErrorMetadata(Throwable ex) {
+        boolean isDbException = false;
+        String sqlState = "unknown";
+        String constraint = "none";
+        Throwable cursor = ex;
+        int depth = 0;
+        while (cursor != null && depth++ < 16) {
+            if (cursor instanceof DataAccessException || cursor instanceof PersistenceException || cursor instanceof SQLException) {
+                isDbException = true;
+            }
+            if (cursor instanceof org.hibernate.exception.ConstraintViolationException hibernateCve
+                    && hibernateCve.getConstraintName() != null
+                    && !hibernateCve.getConstraintName().isBlank()) {
+                constraint = hibernateCve.getConstraintName();
+            }
+            if (cursor instanceof SQLException sqlEx) {
+                if ("unknown".equals(sqlState) && sqlEx.getSQLState() != null) {
+                    sqlState = sqlEx.getSQLState();
+                }
+                if ("none".equals(constraint)) {
+                    String pgConstraint = extractPgConstraintName(sqlEx);
+                    if (pgConstraint != null && !pgConstraint.isBlank()) {
+                        constraint = pgConstraint;
+                    }
+                }
+            }
+            cursor = cursor.getCause();
+        }
+        return isDbException ? new DatabaseErrorMetadata(sqlState, constraint) : null;
+    }
+
+    private static String extractPgConstraintName(SQLException sqlEx) {
+        try {
+            Object serverError = sqlEx.getClass().getMethod("getServerErrorMessage").invoke(sqlEx);
+            if (serverError == null) {
+                return null;
+            }
+            Object constraintName = serverError.getClass().getMethod("getConstraint").invoke(serverError);
+            return constraintName instanceof String s ? s : null;
+        } catch (ReflectiveOperationException ignored) {
+            return null;
+        }
+    }
+
+    private static String resolveRequestId(HttpServletRequest request) {
+        String mdcId = MDC.get("request_id");
+        if (mdcId != null && !mdcId.isBlank()) {
+            return mdcId;
+        }
+        String header = request.getHeader("X-Request-Id");
+        if (header == null || header.isBlank()) {
+            return "none";
+        }
+        String cleaned = header.replaceAll("[^A-Za-z0-9._-]", "");
+        return cleaned.isEmpty() ? "none" : cleaned.substring(0, Math.min(64, cleaned.length()));
     }
 
     private ResponseEntity<ErrorResponse> validationResponse(List<ErrorResponse.ErrorField> fields) {

@@ -54,6 +54,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 /**
  * 이메일·Google/Kakao OAuth·JWT·Refresh Session Family 인증 핵심 서비스.
@@ -439,22 +440,19 @@ public class AuthService {
             outcome = transactionTemplate.execute(status -> {
                 SocialProfile profile = lockAndConsumeSignupToken(digest);
                 String nickname = authCrypto.normalizeNickname(request.nickname()).value();
-                try {
-                    return authenticateOrRegisterSocial(profile, nickname, false);
-                } catch (AccountExistsWithDifferentMethodException conflict) {
-                    // Terminal email conflict: keep the consumed pending_social_signups row deleted and
-                    // atomically enqueue any Apple refresh token into provider_revoke_outbox in this transaction.
-                    if ("apple".equals(profile.provider())
-                            && profile.providerRefreshToken() != null
-                            && !profile.providerRefreshToken().isBlank()) {
-                        providerRevokeOutboxRepository.enqueueAppleRevoke(profile.providerRefreshToken());
-                    }
-                    return new SocialLoginOutcome.EmailConflict(conflict.existingProviders());
-                }
+                return executeCompleteWithConflictOutbox(
+                        profile,
+                        () -> authenticateOrRegisterSocial(profile, nickname, false)
+                );
             });
         } catch (DataIntegrityViolationException ex) {
-            return transactionTemplate.execute(status ->
-                    recoverSocialIntegrityConflict(lockAndConsumeSignupToken(digest), request.nickname()));
+            outcome = transactionTemplate.execute(status -> {
+                SocialProfile profile = lockAndConsumeSignupToken(digest);
+                return executeCompleteWithConflictOutbox(
+                        profile,
+                        () -> new SocialLoginOutcome.Authenticated(recoverSocialIntegrityConflict(profile, request.nickname()))
+                );
+            });
         }
         if (outcome instanceof SocialLoginOutcome.Authenticated(AuthDtos.TokenResponse tokens)) {
             return tokens;
@@ -463,6 +461,24 @@ public class AuthService {
             throw new AccountExistsWithDifferentMethodException(existingProviders);
         }
         throw new ApiException(ErrorCode.NICKNAME_REQUIRED);
+    }
+
+    private SocialLoginOutcome executeCompleteWithConflictOutbox(
+            SocialProfile profile,
+            Supplier<SocialLoginOutcome> action
+    ) {
+        try {
+            return action.get();
+        } catch (AccountExistsWithDifferentMethodException conflict) {
+            // Terminal email conflict: keep the consumed pending_social_signups row deleted and
+            // atomically enqueue any Apple refresh token into provider_revoke_outbox in this transaction.
+            if ("apple".equals(profile.provider())
+                    && profile.providerRefreshToken() != null
+                    && !profile.providerRefreshToken().isBlank()) {
+                providerRevokeOutboxRepository.enqueueAppleRevoke(profile.providerRefreshToken());
+            }
+            return new SocialLoginOutcome.EmailConflict(conflict.existingProviders());
+        }
     }
 
     private SocialProfile lockAndConsumeSignupToken(String digest) {
@@ -691,12 +707,16 @@ public class AuthService {
 
                 String providerEmail = profile.email() != null ? authCrypto.normalizeEmail(profile.email()) : null;
                 String trustedEmail = profile.emailVerified() ? providerEmail : null;
+                String reclaimableNicknameKey = null;
                 if (trustedEmail != null) {
                     // Wait for any in-flight account deletion (bounded by lock_timeout) so a user re-registering
                     // right as deletion commits does not receive a spurious 409 before Apple code exchange.
                     Optional<User> existingByEmail = userRepository.findForUpdateByEmail(trustedEmail);
-                    if (existingByEmail.isPresent() && !isReclaimableUnverifiedEmailAccount(existingByEmail.get())) {
-                        throw new AccountExistsWithDifferentMethodException(resolveExistingAuthMethods(existingByEmail.get()));
+                    if (existingByEmail.isPresent()) {
+                        if (!isReclaimableUnverifiedEmailAccount(existingByEmail.get())) {
+                            throw new AccountExistsWithDifferentMethodException(resolveExistingAuthMethods(existingByEmail.get()));
+                        }
+                        reclaimableNicknameKey = existingByEmail.get().getNicknameKey();
                     }
                 }
 
@@ -704,7 +724,8 @@ public class AuthService {
                     return false;
                 }
                 AuthCrypto.NormalizedNickname normalized = authCrypto.normalizeNickname(requestedNickname);
-                if (userRepository.existsByNicknameKey(normalized.key())) {
+                if (!normalized.key().equals(reclaimableNicknameKey)
+                        && userRepository.existsByNicknameKey(normalized.key())) {
                     throw new ApiException(ErrorCode.NICKNAME_ALREADY_TAKEN);
                 }
                 return false;
@@ -712,16 +733,9 @@ public class AuthService {
             return Boolean.TRUE.equals(existing);
         } catch (RuntimeException ex) {
             if (isLockTimeoutException(ex)) {
-                // Existing user row is still locked (e.g. prolonged deletion > 5s); check non-blocking snapshot so
-                // we do not burn Apple's one-time authorization_code while the conflicting account still exists.
-                String providerEmail = profile.email() != null ? authCrypto.normalizeEmail(profile.email()) : null;
-                String trustedEmail = profile.emailVerified() ? providerEmail : null;
-                if (trustedEmail != null) {
-                    Optional<User> existingByEmail = userRepository.findByEmail(trustedEmail);
-                    if (existingByEmail.isPresent() && !isReclaimableUnverifiedEmailAccount(existingByEmail.get())) {
-                        throw new AccountExistsWithDifferentMethodException(resolveExistingAuthMethods(existingByEmail.get()));
-                    }
-                }
+                // Never synthesize 409 on lock_timeout: the locked row may belong to this exact (provider, subject)
+                // or to an account currently completing deletion. Return retryable 503 without burning Apple's code.
+                log.warn("Preflight social login lock_timeout provider={}", profile.provider());
                 throw new ApiException(ErrorCode.PROVIDER_REVOKE_FAILED);
             }
             throw ex;
@@ -875,6 +889,12 @@ public class AuthService {
             return new SocialLoginOutcome.SignupRequired(token);
         }
         AuthCrypto.NormalizedNickname normalized = authCrypto.normalizeNickname(requestedNickname);
+        if (reclaimableUnverified) {
+            // Release email AND nickname reservation BEFORE nickname uniqueness check so the legitimate
+            // owner can register with the exact same nickname. If a third party owns the nickname,
+            // throwing NICKNAME_ALREADY_TAKEN rolls back this transaction cleanly.
+            releaseUnverifiedEmailReservation(existingByEmail, profile.provider());
+        }
         if (userRepository.existsByNicknameKey(normalized.key())) {
             Optional<SocialAccount> raceWinner = socialAccountRepository
                     .findByProviderAndProviderSubject(profile.provider(), profile.subject());
@@ -890,12 +910,6 @@ public class AuthService {
                 return new SocialLoginOutcome.Authenticated(issueNewSessionTokens(winner, nowUtc()));
             }
             throw new ApiException(ErrorCode.NICKNAME_ALREADY_TAKEN);
-        }
-
-        if (reclaimableUnverified) {
-            // Unverified email-only account with no social links: release its email reservation inside this
-            // transaction (invalidate tokens/sessions, clear email & password, deactivate) without linking to it.
-            releaseUnverifiedEmailReservation(existingByEmail, profile.provider());
         }
 
         String safeDisplayName = truncateDisplayName(profile.displayName());
@@ -1054,14 +1068,20 @@ public class AuthService {
         OffsetDateTime now = nowUtc();
         emailVerificationRepository.invalidateUnusedByUserId(existingUser.getId(), now);
         refreshSessionRepository.revokeActiveByUserId(existingUser.getId(), now);
+        // Tombstone nickname/nickname_key uses leading '~' (disallowed in user nicknames) + 19 hex chars of SHA-256(id)
+        // so it satisfies VARCHAR(20) NOT NULL UNIQUE while immediately freeing the original nickname for reuse.
+        String tombstoneNickname = "~" + authCrypto.tokenDigest(existingUser.getId()).substring(0, 19);
         jdbcClient.sql("""
                 UPDATE users
                 SET email = NULL,
                     password_hash = NULL,
+                    nickname = :tombstone,
+                    nickname_key = :tombstone,
                     is_active = false,
                     updated_at = :now
                 WHERE id = :id
                 """)
+                .param("tombstone", tombstoneNickname)
                 .param("now", now)
                 .param("id", existingUser.getId())
                 .update();

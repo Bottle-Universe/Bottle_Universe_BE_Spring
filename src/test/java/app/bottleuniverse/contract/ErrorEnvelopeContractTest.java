@@ -5,15 +5,20 @@ import app.bottleuniverse.common.error.ErrorCode;
 import app.bottleuniverse.common.error.GlobalExceptionHandler;
 import app.bottleuniverse.config.CorsProperties;
 import app.bottleuniverse.config.SecurityConfig;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.security.test.context.support.WithMockUser;
@@ -24,6 +29,8 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+
+import java.sql.SQLException;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasItem;
@@ -79,6 +86,17 @@ class ErrorEnvelopeContractTest {
         @GetMapping("/probe/boom")
         String boom() {
             throw new RuntimeException("sensitive internal stack detail");
+        }
+
+        @GetMapping("/probe/db-boom")
+        String dbBoom() {
+            SQLException sqlEx = new SQLException(
+                    "ERROR: duplicate key value violates unique constraint \"users_email_key\" Detail: Key (email)=(pii-leak@example.com) already exists.",
+                    "23505"
+            );
+            org.hibernate.exception.ConstraintViolationException hibernateEx =
+                    new org.hibernate.exception.ConstraintViolationException("could not execute statement", sqlEx, "users_email_key");
+            throw new DataIntegrityViolationException("could not execute statement; SQL [n/a]", hibernateEx);
         }
     }
 
@@ -168,5 +186,31 @@ class ErrorEnvelopeContractTest {
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.error.code").value("missing_access_token"))
                 .andExpect(jsonPath("$.error.message").value("Access token is required"));
+    }
+
+    @Test
+    @WithMockUser
+    void unhandledDatabaseExceptionLogsOnlyValueFreeMetadataAndNeverDetailPii() throws Exception {
+        Logger handlerLogger = (Logger) LoggerFactory.getLogger(GlobalExceptionHandler.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        handlerLogger.addAppender(appender);
+        try {
+            mockMvc.perform(get("/probe/db-boom").header("X-Request-Id", "req-db-123"))
+                    .andExpect(status().isInternalServerError())
+                    .andExpect(jsonPath("$.error.code").value("internal_server_error"));
+
+            String logs = appender.list.stream()
+                    .map(ev -> ev.getFormattedMessage() + (ev.getThrowableProxy() != null ? ev.getThrowableProxy().getMessage() : ""))
+                    .reduce("", (a, b) -> a + "\n" + b);
+            org.assertj.core.api.Assertions.assertThat(logs)
+                    .contains("sql_state=23505")
+                    .contains("constraint=users_email_key")
+                    .contains("request_id=req-db-123")
+                    .doesNotContain("pii-leak@example.com")
+                    .doesNotContain("Detail:");
+        } finally {
+            handlerLogger.detachAppender(appender);
+        }
     }
 }

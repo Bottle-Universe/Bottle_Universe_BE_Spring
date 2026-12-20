@@ -736,7 +736,7 @@ public class AuthService {
                 // Never synthesize 409 on lock_timeout: the locked row may belong to this exact (provider, subject)
                 // or to an account currently completing deletion. Return retryable 503 without burning Apple's code.
                 log.warn("Preflight social login lock_timeout provider={}", profile.provider());
-                throw new ApiException(ErrorCode.PROVIDER_REVOKE_FAILED);
+                throw new ApiException(ErrorCode.AUTH_TEMPORARILY_UNAVAILABLE);
             }
             throw ex;
         }

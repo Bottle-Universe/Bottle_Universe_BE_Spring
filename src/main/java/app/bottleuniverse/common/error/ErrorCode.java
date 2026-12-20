@@ -24,6 +24,7 @@ public enum ErrorCode {
     OAUTH_EXCHANGE_FAILED(HttpStatus.UNAUTHORIZED, "oauth_exchange_failed", "OAuth authentication failed; please start again"),
     PROVIDER_REVOKE_FAILED(HttpStatus.SERVICE_UNAVAILABLE, "provider_revoke_failed", "External sign-in provider revocation failed; please try again"),
     PROVIDER_REVOKE_MISCONFIGURED(HttpStatus.INTERNAL_SERVER_ERROR, "provider_revoke_misconfigured", "Account deletion is temporarily unavailable due to a server configuration error; please contact support"),
+    AUTH_TEMPORARILY_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE, "auth_temporarily_unavailable", "Authentication is temporarily unavailable; please try again"),
     ACCOUNT_EXISTS_WITH_DIFFERENT_METHOD(HttpStatus.CONFLICT, "account_exists_with_different_method", "An account with this email already exists; sign in with your existing method"),
     SOCIAL_ACCOUNT_CONFLICT(HttpStatus.CONFLICT, "social_account_conflict", "Social account could not be linked"),
     EMAIL_DELIVERY_FAILED(HttpStatus.SERVICE_UNAVAILABLE, "email_delivery_failed", "Verification email could not be sent; please request a resend"),

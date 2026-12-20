@@ -1649,7 +1649,9 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
                         "nonce", linkedNonce
                 ));
                 assertThat(reloginDuringLock.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
-                assertThat(errorCode(reloginDuringLock)).isEqualTo("provider_revoke_failed");
+                assertThat(errorCode(reloginDuringLock)).isEqualTo("auth_temporarily_unavailable");
+                assertThat(reloginDuringLock.getHeaders().getCacheControl()).contains("no-store");
+                assertThat(reloginDuringLock.getHeaders().getFirst(HttpHeaders.RETRY_AFTER)).isEqualTo("5");
                 verify(oauthProviderClient, never()).exchangeAppleCode(eq("lt-relogin-code"), anyString());
 
                 delRelease.countDown();
@@ -1688,7 +1690,9 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
                         "nickname", "AppleLtNew"
                 ));
                 assertThat(newLoginDuringLock.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
-                assertThat(errorCode(newLoginDuringLock)).isEqualTo("provider_revoke_failed");
+                assertThat(errorCode(newLoginDuringLock)).isEqualTo("auth_temporarily_unavailable");
+                assertThat(newLoginDuringLock.getHeaders().getCacheControl()).contains("no-store");
+                assertThat(newLoginDuringLock.getHeaders().getFirst(HttpHeaders.RETRY_AFTER)).isEqualTo("5");
                 verify(oauthProviderClient, never()).exchangeAppleCode(eq("lt-new-code"), anyString());
 
                 del2Release.countDown();

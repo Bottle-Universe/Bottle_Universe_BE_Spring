@@ -15,6 +15,7 @@ import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.context.MessageSourceResolvable;
 import org.springframework.dao.DataAccessException;
+import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -59,8 +60,12 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(ApiException.class)
     public ResponseEntity<ErrorResponse> handleApiException(ApiException ex) {
         ErrorCode code = ex.errorCode();
-        return ResponseEntity.status(code.status())
-                .body(ErrorResponse.of(code, ex.fields()));
+        ResponseEntity.BodyBuilder builder = ResponseEntity.status(code.status());
+        if (code == ErrorCode.AUTH_TEMPORARILY_UNAVAILABLE) {
+            builder.cacheControl(CacheControl.noStore())
+                    .header(HttpHeaders.RETRY_AFTER, "5");
+        }
+        return builder.body(ErrorResponse.of(code, ex.fields()));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)

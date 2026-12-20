@@ -3,7 +3,10 @@ package app.bottleuniverse.lookup;
 import app.bottleuniverse.auth.security.AuthenticatedUser;
 import app.bottleuniverse.infra.ai.PythonAiGateway;
 import app.bottleuniverse.personal.ScanHistoryService;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
+import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -37,7 +40,11 @@ public class LookupController {
     }
 
     @PostMapping("/lookup")
-    public Map<String, Object> lookup(@RequestBody(required = false) LookupModels.ExtractionRequest request) {
+    public Map<String, Object> lookup(
+            @RequestBody(required = false) LookupModels.ExtractionRequest request,
+            HttpServletResponse response
+    ) {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, CacheControl.noStore().getHeaderValue());
         LookupModels.LabelExtraction ex = request != null
                 ? request.toExtraction()
                 : new LookupModels.LabelExtraction(null, null, null, null, null, null, null, null, null, null);
@@ -53,8 +60,10 @@ public class LookupController {
             @RequestParam(required = false) Double abv,
             @RequestParam(required = false) String cask,
             @RequestParam(required = false) String vintage,
-            @AuthenticationPrincipal AuthenticatedUser user
+            @AuthenticationPrincipal AuthenticatedUser user,
+            HttpServletResponse response
     ) throws IOException {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, CacheControl.noStore().getHeaderValue());
         lookupService.requireCatalogReady();
         byte[] imageBytes = (image != null && !image.isEmpty()) ? image.getBytes() : null;
         String mime = image != null ? image.getContentType() : null;
@@ -82,8 +91,10 @@ public class LookupController {
     @PostMapping("/scan_base64")
     public Map<String, Object> scanBase64(
             @Valid @RequestBody LookupModels.ScanBase64Request request,
-            @AuthenticationPrincipal AuthenticatedUser user
+            @AuthenticationPrincipal AuthenticatedUser user,
+            HttpServletResponse response
     ) {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, CacheControl.noStore().getHeaderValue());
         lookupService.requireCatalogReady();
         byte[] imageBytes = decodeBase64Image(request.imageBase64());
         LookupModels.LabelExtraction ex = aiGateway.extractLabel(imageBytes, request.mime(), Map.of());

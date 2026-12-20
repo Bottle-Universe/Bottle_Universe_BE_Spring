@@ -233,60 +233,47 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
         assertThat(posUnbuilt.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
         assertThat(errorCode(posUnbuilt)).isEqualTo("flavor_space_not_built");
 
-        // 9. saveWeb: Exact Python 64-char SHA-256 ID parity, product_sources row, inactive non-resurrection, invalid ABV/NUL -> null
+        // 9. buildEphemeralWebProduct: request-scoped user:web_* ID, zero DB writes to shared catalog, strict validation
+        long productsBefore = jdbcClient.sql("SELECT count(*) FROM products").query(Long.class).single();
+        long sourcesBefore = jdbcClient.sql("SELECT count(*) FROM product_sources").query(Long.class).single();
+
         LookupModels.CatalogProductRecord candidate = new LookupModels.CatalogProductRecord(
                 "", "Kilchoman Machir Bay", "Kilchoman", "위스키", "", 46.0, "스코틀랜드", "Islay",
                 "Peated Islay single malt", Map.of("producer", "Kilchoman", "abv", 46.0, "web_confidence", 0.85), "web", null
         );
-        LookupModels.CatalogProductRecord saved = hybridLookupService.saveWeb(candidate);
-        assertThat(saved).isNotNull();
-        // Exact Python digest(identity) gold fixture
-        assertThat(saved.id()).isEqualTo("web_e03613c918d65da1ae3ff72f5dec7f2f62ec2245e1c61d87b8d7562fc60beeaf");
-
-        String sourceReviewStatus = jdbcClient.sql("""
-                SELECT review_status FROM product_sources WHERE product_id = :pid AND source_name = 'web_ondemand'
-                """).param("pid", saved.id()).query(String.class).single();
-        assertThat(sourceReviewStatus).isEqualTo("unreviewed");
+        LookupModels.CatalogProductRecord ephemeral = hybridLookupService.buildEphemeralWebProduct(candidate);
+        assertThat(ephemeral).isNotNull();
+        assertThat(ephemeral.id()).isEqualTo("user:web_e03613c918d65da1ae3ff72f5dec7f2f62ec2245e1c61d87b8d7562fc60beeaf");
 
         // Invalid ABV=150, NUL char, blank/placeholder name MUST safely return null (-> MISS, never 500 or UGC publish)
-        assertThat(hybridLookupService.saveWeb(new LookupModels.CatalogProductRecord(
+        assertThat(hybridLookupService.buildEphemeralWebProduct(new LookupModels.CatalogProductRecord(
                 "", "Bad Abv", "B", "위스키", "", 150.0, "", "", "", Map.of(), "web", null))).isNull();
-        assertThat(hybridLookupService.saveWeb(new LookupModels.CatalogProductRecord(
+        assertThat(hybridLookupService.buildEphemeralWebProduct(new LookupModels.CatalogProductRecord(
                 "", "Bad\u0000Nul", "B", "위스키", "", 40.0, "", "", "", Map.of(), "web", null))).isNull();
-        assertThat(hybridLookupService.saveWeb(new LookupModels.CatalogProductRecord(
+        assertThat(hybridLookupService.buildEphemeralWebProduct(new LookupModels.CatalogProductRecord(
                 "", "   ", "UserTypedBrand", "위스키", "", 40.0, "", "", "", Map.of(), "web", null))).isNull();
-        assertThat(hybridLookupService.saveWeb(new LookupModels.CatalogProductRecord(
+        assertThat(hybridLookupService.buildEphemeralWebProduct(new LookupModels.CatalogProductRecord(
                 "", "(미상)", "UserTypedBrand", "위스키", "", 40.0, "", "", "", Map.of(), "web", null))).isNull();
 
-        // Unallowlisted attributes like user-supplied cask MUST be stripped before persisting or indexing
+        // Unallowlisted attributes like user-supplied cask MUST be stripped
         LookupModels.CatalogProductRecord withCask = new LookupModels.CatalogProductRecord(
                 "", "Springbank 10", "Springbank", "위스키", "", 46.0, "스코틀랜드", "Campbeltown",
                 "Campbeltown single malt",
                 Map.of("producer", "Springbank", "cask", "UserEnteredCaskSpam", "web_confidence", 0.9),
                 "web", null
         );
-        LookupModels.CatalogProductRecord savedSpringbank = hybridLookupService.saveWeb(withCask);
-        assertThat(savedSpringbank).isNotNull();
-        assertThat(savedSpringbank.attributes()).doesNotContainKey("cask");
-        String storedAttrs = jdbcClient.sql("SELECT attributes::text FROM products WHERE id = :id")
-                .param("id", savedSpringbank.id()).query(String.class).single();
-        String storedSearch = jdbcClient.sql("SELECT search_text FROM products WHERE id = :id")
-                .param("id", savedSpringbank.id()).query(String.class).single();
-        assertThat(storedAttrs).doesNotContain("UserEnteredCaskSpam").doesNotContain("cask");
-        assertThat(storedSearch).doesNotContain("userenteredcaskspam");
+        LookupModels.CatalogProductRecord ephemeralSpringbank = hybridLookupService.buildEphemeralWebProduct(withCask);
+        assertThat(ephemeralSpringbank).isNotNull();
+        assertThat(ephemeralSpringbank.attributes()).doesNotContainKey("cask");
 
+        // Shared catalog tables MUST have zero writes and web-enriched items MUST NOT become searchable via /lookup
         termStatsRefresher.refreshNowConcurrently();
-
-        // Verify newly web-enriched product is immediately searchable as HIT
-        ResponseEntity<Map> webHit = restTemplate.postForEntity(
+        assertThat(jdbcClient.sql("SELECT count(*) FROM products").query(Long.class).single()).isEqualTo(productsBefore);
+        assertThat(jdbcClient.sql("SELECT count(*) FROM product_sources").query(Long.class).single()).isEqualTo(sourcesBefore);
+        ResponseEntity<Map> webNotPersisted = restTemplate.postForEntity(
                 "/lookup", Map.of("producer", "Kilchoman", "expression", "Machir Bay", "abv", 46.0), Map.class);
-        assertThat(webHit.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(webHit.getBody().get("status")).isEqualTo("HIT");
-        assertThat(((Map<String, Object>) webHit.getBody().get("product")).get("id")).isEqualTo(saved.id());
-
-        // Deactivate saved web product -> re-calling saveWeb MUST return null (never resurrect!)
-        jdbcClient.sql("UPDATE products SET is_active = false WHERE id = :id").param("id", saved.id()).update();
-        assertThat(hybridLookupService.saveWeb(candidate)).isNull();
+        assertThat(webNotPersisted.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(webNotPersisted.getBody().get("status")).isEqualTo("MISS");
 
         // 10. P1-7: recordScanSafely rolls back FK failure cleanly in REQUIRES_NEW and returns null (never 500)
         assertThat(scanHistoryService.recordScanSafely(

@@ -97,7 +97,7 @@ jobs:
     name: Deploy to EC2 via AWS OIDC + SSM
     needs: build-and-push-arm64
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
 
     steps:
       - name: Checkout repository
@@ -120,7 +120,7 @@ jobs:
             --arg prefix "$ECR_REPOSITORY_PREFIX" \
             --arg sha "$GITHUB_SHA" \
             --rawfile script deploy/rollout-aws.sh '{
-              executionTimeout: ["300"],
+              executionTimeout: ["480"],
               commands: [
                 "#!/bin/bash",
                 "export AWS_REGION=" + ($region | @sh),
@@ -139,7 +139,7 @@ jobs:
             --parameters "$COMMAND_JSON" \
             --query Command.CommandId --output text)
 
-          for ((attempt = 1; attempt <= 72; attempt++)); do
+          for ((attempt = 1; attempt <= 108; attempt++)); do
             if invocation=$(aws ssm get-command-invocation \
                 --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" 2>&1); then
               case "$(jq -r .Status <<< "$invocation")" in

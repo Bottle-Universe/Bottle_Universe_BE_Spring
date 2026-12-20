@@ -17,6 +17,9 @@ logging:
     org.flywaydb: INFO
 
 app:
+  auth:
+    cleanup:
+      enabled: false
   review:
     worker:
       enabled: false

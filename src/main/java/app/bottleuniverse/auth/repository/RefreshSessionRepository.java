@@ -13,10 +13,18 @@ import java.util.Optional;
 
 public interface RefreshSessionRepository extends JpaRepository<RefreshSession, String> {
 
+    interface SessionLookup {
+        String getId();
+        String getUserId();
+    }
+
     /**
-     * Hibernate 1차 캐시에 엔티티를 적재하지 않고 세션 ID만 경량 조회한다.
-     * (패밀리 락 대기 후 {@link #findForUpdateByTokenHash}가 최신 커밋 스냅샷을 읽도록 보장)
+     * Hibernate 1차 캐시에 엔티티를 적재하지 않고 세션 ID·소유자 ID만 경량 조회한다.
+     * (사용자 행 잠금 및 패밀리 락 대기 후 {@link #findForUpdateByTokenHash}가 최신 커밋 스냅샷을 읽도록 보장)
      */
+    @Query("SELECT rs.id AS id, rs.userId AS userId FROM RefreshSession rs WHERE rs.tokenHash = :tokenHash")
+    Optional<SessionLookup> findIdAndUserIdByTokenHash(@Param("tokenHash") String tokenHash);
+
     @Query("SELECT rs.id FROM RefreshSession rs WHERE rs.tokenHash = :tokenHash")
     Optional<String> findIdByTokenHash(@Param("tokenHash") String tokenHash);
 

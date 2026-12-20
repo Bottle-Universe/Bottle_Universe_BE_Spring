@@ -95,3 +95,154 @@ HTTP 400 `invalid_or_expired_signup_token`을 반환한다.
 가입 토큰은 원문 대신 해시를 저장하고, 검증된 소셜 프로필 및 Apple 갱신 토큰은
 가입 완료 시까지 PostgreSQL에 보관한다. 완료 요청에서는 토큰 삭제와 계정·세션 저장을
 하나의 트랜잭션으로 묶는다. 만료된 대기 행은 주기적으로 삭제한다.
+
+## Apple 로그인 및 계정 삭제 (`DELETE /v1/auth/me`) 운영·API 명세
+
+- **외부 연동 해지 계약(Apple·Kakao 공통)**:
+  - `DELETE /v1/auth/me`, 소셜 로그인/대기 토큰 저장, `/v1/auth/oauth/complete`는 모두 동일한 전역 잠금 순서(**Level 1**: 정렬된 `(provider, provider_subject)` 단위 `pg_advisory_xact_lock` → **Level 2**: `users(id) FOR UPDATE` → **Level 3**: `refresh_family` → **Level 4**: 자식 테이블)를 따른다. `deleteAccount`는 사용자 행 잠금 뒤 소셜 연결 목록이 늘어나지 않았는지 재확인하고(변경 시 잠금 해제 후 재시도), 동일 소셜 계정의 `pending_social_signups`를 모두 무효화(대기 행의 Apple refresh token은 `provider_revoke_outbox`로 이관)한 뒤 Apple `/auth/revoke`와 Kakao `/v1/user/unlink`를 모두 성공시켜야 로컬 계정 삭제를 커밋한다.
+  - Apple revoke는 HTTP `200`, Kakao unlink는 HTTP `200` 또는 문서화된 `400`(`code = -101`, 이미 연결 해제)만 성공으로 처리하며, 3xx 리다이렉트(비활성화) 및 기타 상태 코드는 실패로 처리한다.
+  - 일시적 장애(타임아웃·네트워크·408·429·5xx·시간 예산 초과·동시 처리 상한 초과·DB lock timeout) 시 HTTP `503` (`error.code = provider_revoke_failed`)을 반환하며 로컬 계정을 보존한다(앱에서 잠시 후 재시도 안내).
+  - 서버 설정 오류(자격 증명 누락, Apple `invalid_client` 등 영구 4xx, Kakao Admin Key 오류 등) 시 서버 `ERROR` 로그(`ops.account_deletion_failed`, `ops.provider_revoke_misconfigured`)를 기록하고 HTTP `500` (`error.code = provider_revoke_misconfigured`)을 반환하며 로컬 계정을 보존한다(앱에서 고객센터 문의 안내).
+  - 운영(`APP_ENV=production`)에서는 `KAKAO_CLIENT_ID`가 설정된 경우 `KAKAO_ADMIN_KEY`가 필수이며, Apple 설정 시 `APPLE_CLIENT_ID = com.bottleuniverse.app` 및 P-256(`secp256r1`) `.p8` 개인키를 기동 단계에서 검증한다.
+- **탈퇴 자원 보호 및 고아 토큰 Outbox (`V7`)**:
+  - 동시 탈퇴 상한(`app.auth.account-deletion.max-concurrent`, 기본 `3`), 탈퇴 전체 시간 예산(`budget-ms`, 기본 `20000ms`), 트랜잭션 로컬 `SET LOCAL lock_timeout` (`lock-timeout-ms`, 기본 `5000ms`)으로 외부 공급자 지연 시 Hikari 커넥션 풀 고갈을 차단한다.
+  - 만료된 `pending_social_signups`, 로그인 DB 실패 고아 Apple 토큰, 탈퇴 시 무효화된 대기 행의 Apple 토큰은 `provider_revoke_outbox`에 내구성 있게 저장되며, 리뷰 분석 워커(`app.review.worker.enabled`)와 독립된 `AuthCleanupScheduler`가 배치 크기 상한(`batch-size`, 기본 `20`)으로 외부 revoke 성공 시에만 행을 삭제한다.
+- **삭제 응답 유실 후 재요청 동작 (주의)**:
+  - 서버에서 계정 삭제가 이미 커밋된 뒤 네트워크 단절 등으로 클라이언트가 `204 No Content` 응답을 받지 못해 동일 access token으로 `DELETE /v1/auth/me`를 재요청하면, 사용자가 이미 존재하지 않으므로 HTTP `401` (`error.code = invalid_access_token`)이 반환된다.
+  - **중요**: 이 `401 invalid_access_token` 응답은 일반 access token 만료/무효화와 동일한 코드이므로, 클라이언트는 `401`만 보고 "탈퇴가 완료되었다"고 단정해서는 안 된다. 클라이언트는 로컬 토큰을 정리하고 재로그인(또는 refresh 시도 후 상태 확인)을 유도해 탈퇴 완료 여부를 사용자가 확인할 수 있게 해야 한다.
+- **부분 폐기·장기 장애 시 운영팀 수동 완료 절차**:
+  1. **장애 로그 확인**: `bottle-universe-spring-core` 로그에서 아래 마커를 조회한다(시크릿·토큰 원문은 기록되지 않는다).
+     ```bash
+     docker logs --since 24h bottle-universe-spring-core | grep -E "ops\.account_deletion_failed|ops\.provider_revoke_misconfigured|ops\.provider_revoke_outbox_misconfigured"
+     ```
+     `ops.account_deletion_failed` 로그의 `user_id`, `failed_provider`, `reason`, `http_status`, `permanent`, `apple_revoked=x/y`, `kakao_unlinked=x/y`로 어느 공급자까지 해지됐는지 확인한다.
+  2. **사용자 재시도 우선(멱등)**: Apple `/auth/revoke`는 이미 폐기된 토큰 재호출 시 `200`으로 멱등이고, Kakao `/v1/user/unlink`도 이미 해제된 사용자에 `400/-101`을 성공으로 처리한다. 따라서 일시 장애 복구 후 사용자가 다시 탈퇴를 누르면 안전하게 완료된다.
+  3. **장기 장애 또는 설정 오류로 지원팀이 수동 마무리해야 하는 경우**:
+     - 원인 조치: `permanent=true`이면 `.env.prod`의 Apple 키(`APPLE_*`) 또는 `KAKAO_ADMIN_KEY`·Kakao Developers 허용 IP/권한을 먼저 수정하고 컨테이너를 재기동한다.
+     - 연동 식별자 조회(비밀 값 출력 금지):
+       ```bash
+       # 대상 사용자의 소셜 연동 상태(provider, provider_subject, 토큰 보유 여부)만 확인
+       psql "$DATABASE_URL" -c "SELECT provider, provider_subject, (provider_refresh_token IS NOT NULL) AS has_rt FROM social_accounts WHERE user_id = '<USER_ID>';"
+       ```
+     - 미완료 외부 공급자 해지(로컬 삭제 커밋 전 필수):
+       - **Kakao 연결이 있는 경우** (`provider = 'kakao'`): 반드시 먼저 EC2에서 `.env.prod`의 `KAKAO_ADMIN_KEY`로 `POST https://kapi.kakao.com/v1/user/unlink` (`target_id_type=user_id&target_id=<KAKAO_SUBJECT>`)를 호출해 **HTTP `200` 또는 `400` (`code = -101`)** 성공 응답을 확인한 뒤에만 아래 로컬 삭제를 진행한다. 확인된 `<KAKAO_SUBJECT>` 목록을 아래 SQL의 `v_unlinked_kakao_subjects`에 기입한다.
+       - **Apple 미해지 시** (`apple_revoked=0/1`): 설정 복구 후 아래 SQL의 원자적 CTE가 Apple 토큰을 `provider_revoke_outbox`로 이관하면, 커밋 후 `AuthCleanupScheduler`가 정상 `200`으로 소진하는지 확인한다(`SELECT id, provider, attempts, last_error_reason, next_attempt_at FROM provider_revoke_outbox;`).
+     - 로컬 계정 삭제 커밋 (재시도가 불가능해 DB에서 직접 마무리하는 경우에만 사용 — `AuthService.deleteAccount`와 동일한 **Level 1 `social_identity` 정렬 잠금 → Level 2 `users FOR UPDATE` → 연결 목록·Kakao unlink 확인 불일치 시 `RAISE EXCEPTION` 즉시 중단 → 원자적 Outbox CTE 이관** 순서 준수):
+       ```sql
+       -- <USER_ID>와 unlink 성공(200 또는 400/-101)을 확인한 Kakao subject 목록을 치환해 실행한다.
+       -- Kakao 연결이 없는 계정은 v_unlinked_kakao_subjects := ARRAY[]::TEXT[] 로 둔다.
+       BEGIN;
+       SET LOCAL lock_timeout = '5000ms';
+
+       DO $$
+       DECLARE
+           v_user_id CONSTANT TEXT := '<USER_ID>';
+           v_unlinked_kakao_subjects CONSTANT TEXT[] := ARRAY['<KAKAO_SUBJECT>'];
+           v_locked_keys TEXT[];
+           v_actual_keys TEXT[];
+           v_key TEXT;
+           v_missing_kakao TEXT;
+           v_user_exists INTEGER;
+           v_deleted_pending BIGINT;
+           v_enqueued_outbox BIGINT;
+       BEGIN
+           -- 1) Level 1: 사전 조회한 정렬 (provider, provider_subject) 단위 advisory lock을 순차 획득
+           SELECT COALESCE(array_agg(identity_key ORDER BY provider, provider_subject), ARRAY[]::TEXT[])
+             INTO v_locked_keys
+           FROM (
+               SELECT DISTINCT provider, provider_subject, provider || ':' || provider_subject AS identity_key
+               FROM social_accounts
+               WHERE user_id = v_user_id
+               ORDER BY provider ASC, provider_subject ASC
+           ) s;
+
+           FOR v_key IN
+               SELECT u.k
+               FROM unnest(v_locked_keys) WITH ORDINALITY AS u(k, ord)
+               ORDER BY u.ord
+           LOOP
+               PERFORM pg_advisory_xact_lock(hashtextextended('social_identity:' || v_key, 0));
+           END LOOP;
+
+           -- 2) Level 2: users 행 배타 잠금
+           SELECT 1 INTO v_user_exists FROM users WHERE id = v_user_id FOR UPDATE;
+           IF v_user_exists IS NULL THEN
+               RAISE NOTICE 'User % already deleted', v_user_id;
+               RETURN;
+           END IF;
+
+           -- 3) 잠금 확보 후 연결 목록 재확인 — 잠금 대상과 불일치하면 예외로 즉시 트랜잭션 중단
+           SELECT COALESCE(array_agg(identity_key ORDER BY provider, provider_subject), ARRAY[]::TEXT[])
+             INTO v_actual_keys
+           FROM (
+               SELECT DISTINCT provider, provider_subject, provider || ':' || provider_subject AS identity_key
+               FROM social_accounts
+               WHERE user_id = v_user_id
+               ORDER BY provider ASC, provider_subject ASC
+           ) s;
+
+           IF v_actual_keys <> v_locked_keys THEN
+               RAISE EXCEPTION 'Social identities changed before user lock (locked=%, actual=%). Aborting; re-run from start.',
+                   v_locked_keys, v_actual_keys;
+           END IF;
+
+           -- 3-1) 현재 계정에 연결된 모든 Kakao subject가 사전에 unlink 성공(200 또는 400/-101) 확인됐는지 검증
+           SELECT provider_subject INTO v_missing_kakao
+           FROM social_accounts
+           WHERE user_id = v_user_id
+             AND provider = 'kakao'
+             AND NOT (provider_subject = ANY(v_unlinked_kakao_subjects))
+           LIMIT 1;
+
+           IF v_missing_kakao IS NOT NULL THEN
+               RAISE EXCEPTION 'Kakao unlink (HTTP 200 or 400/-101) not confirmed for subject=%. Unlink first before committing.',
+                   v_missing_kakao;
+           END IF;
+
+           -- 4) 대기 가입 행 삭제 + 대기/미폐기 Apple 토큰을 단일 원자 CTE로 provider_revoke_outbox에 이관
+           WITH target_socials AS (
+               SELECT provider, provider_subject, provider_refresh_token
+               FROM social_accounts
+               WHERE user_id = v_user_id
+           ),
+           deleted_pending AS (
+               DELETE FROM pending_social_signups p
+               USING target_socials s
+               WHERE p.provider = s.provider
+                 AND p.provider_subject = s.provider_subject
+               RETURNING p.provider, p.provider_refresh_token
+           ),
+           apple_tokens AS (
+               SELECT DISTINCT btrim(provider_refresh_token) AS token_value
+               FROM deleted_pending
+               WHERE provider = 'apple'
+                 AND provider_refresh_token IS NOT NULL
+                 AND btrim(provider_refresh_token) <> ''
+               UNION
+               SELECT DISTINCT btrim(provider_refresh_token) AS token_value
+               FROM target_socials
+               WHERE provider = 'apple'
+                 AND provider_refresh_token IS NOT NULL
+                 AND btrim(provider_refresh_token) <> ''
+           ),
+           enqueued AS (
+               INSERT INTO provider_revoke_outbox (provider, token_value)
+               SELECT 'apple', token_value
+               FROM apple_tokens
+               RETURNING id
+           )
+           SELECT (SELECT count(*) FROM deleted_pending),
+                  (SELECT count(*) FROM enqueued)
+             INTO v_deleted_pending, v_enqueued_outbox;
+
+           -- 5) users 행 삭제 (ON DELETE CASCADE로 연관 데이터 일괄 삭제)
+           DELETE FROM users WHERE id = v_user_id;
+           RAISE NOTICE 'Deleted user %, pending_deleted=%, apple_outbox_enqueued=%',
+               v_user_id, v_deleted_pending, v_enqueued_outbox;
+       END $$;
+
+       COMMIT;
+       ```
+       커밋 후 `AuthCleanupScheduler`가 `provider_revoke_outbox`의 토큰을 `200`으로 소진하는지 `SELECT id, provider, attempts, last_error_reason, next_attempt_at FROM provider_revoke_outbox;`로 확인한다.
+- **기존 Apple 연결 중 `provider_refresh_token`이 없는 계정 수동 철회 안내**:
+  - `V5` 마이그레이션 이전 또는 수동 복구/다운그레이드 등으로 `social_accounts.provider_refresh_token`이 비어 있는 Apple 연결 계정은 서버가 Apple `/auth/revoke`를 호출할 수 없다. 해당 사용자는 탈퇴 후 iPhone `설정 → Apple 계정 → Apple로 로그인 → Bottle Universe → Apple 계정 사용 중단`에서 직접 연결을 철회하도록 운영·고객지원 가이드로 안내한다.

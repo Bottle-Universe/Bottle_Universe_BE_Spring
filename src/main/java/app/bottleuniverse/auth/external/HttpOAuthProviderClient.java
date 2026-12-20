@@ -9,6 +9,7 @@ import io.jsonwebtoken.Jwts;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.util.LinkedMultiValueMap;
@@ -17,27 +18,38 @@ import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 
+import java.io.IOException;
 import java.math.BigInteger;
+import java.net.HttpURLConnection;
 import java.net.SocketTimeoutException;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
 import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.security.interfaces.ECPrivateKey;
 import java.security.spec.RSAPublicKeySpec;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
 /**
  * Google / Kakao / Apple OAuth 인증 교환·검증 및 계정 탈퇴 시 외부 토큰 폐기/연결 끊기 클라이언트.
- * provider 응답 원문이나 authorization code, private key는 절대 예외 메시지·로그에 포함하지 않으며,
- * allowlist에 등록된 오류 코드만 stage/reason/status로 기록한다.
+ *
+ * <ul>
+ *   <li>폼 본문을 UTF-8 {@code byte[]}로 직접 인코딩해 전송하므로 Spring Web/FormHttpMessageConverter
+ *       DEBUG 로그가 활성화되어도 client_secret, authorization code, Apple refresh token 원문이 노출되지 않는다.</li>
+ *   <li>provider 응답 원문은 절대 예외 메시지·로그에 포함하지 않으며 allowlist 오류 코드만 기록한다.</li>
+ *   <li>Apple JWKS 캐시 미스 재조회에는 최소 30초 간격을 두어 임의 kid 폭주로 인한 외부 호출 과부하를 방지한다.</li>
+ * </ul>
  */
 @Component
 public class HttpOAuthProviderClient implements OAuthProviderClient {
@@ -53,37 +65,59 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
     private static final String KAKAO_TOKEN_URL = "https://kauth.kakao.com/oauth/token";
     private static final String KAKAO_USERINFO_URL = "https://kapi.kakao.com/v2/user/me";
     private static final Duration APPLE_JWKS_TTL = Duration.ofHours(1);
+    static final Duration APPLE_JWKS_MIN_REFRESH_INTERVAL = Duration.ofSeconds(30);
+    private static final int KAKAO_ALREADY_UNLINKED_CODE = -101;
 
     private static final Set<String> SAFE_PROVIDER_ERRORS = Set.of(
             "invalid_client", "invalid_grant", "invalid_request", "unauthorized_client",
-            "unsupported_grant_type", "invalid_scope", "access_denied", "temporarily_unavailable",
-            "server_error", "KOE010", "KOE320"
+            "unsupported_grant_type", "unsupported_token_type", "invalid_scope", "access_denied",
+            "temporarily_unavailable", "server_error", "KOE010", "KOE320"
     );
 
     private final AuthProperties authProperties;
     private final ObjectMapper objectMapper;
     private final RestClient restClient;
+    private final Clock clock;
 
     private final Object jwksLock = new Object();
     private volatile Map<String, PublicKey> cachedAppleKeys = Map.of();
     private volatile Instant appleKeysExpiresAt = Instant.EPOCH;
+    private volatile Instant lastAppleJwksAttemptAt = Instant.EPOCH;
 
     @Autowired
     public HttpOAuthProviderClient(AuthProperties authProperties, ObjectMapper objectMapper) {
-        this(authProperties, objectMapper, defaultRestClient());
+        this(authProperties, objectMapper, defaultRestClient(), Clock.systemUTC());
     }
 
     HttpOAuthProviderClient(AuthProperties authProperties, ObjectMapper objectMapper, RestClient restClient) {
+        this(authProperties, objectMapper, restClient, Clock.systemUTC());
+    }
+
+    HttpOAuthProviderClient(
+            AuthProperties authProperties,
+            ObjectMapper objectMapper,
+            RestClient restClient,
+            Clock clock
+    ) {
         this.authProperties = authProperties;
         this.objectMapper = objectMapper;
         this.restClient = restClient;
+        this.clock = clock;
     }
 
     private static RestClient defaultRestClient() {
-        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        SimpleClientHttpRequestFactory factory = new NoRedirectClientHttpRequestFactory();
         factory.setConnectTimeout(Duration.ofSeconds(5));
         factory.setReadTimeout(Duration.ofSeconds(10));
         return RestClient.builder().requestFactory(factory).build();
+    }
+
+    private static final class NoRedirectClientHttpRequestFactory extends SimpleClientHttpRequestFactory {
+        @Override
+        protected void prepareConnection(HttpURLConnection connection, String httpMethod) throws IOException {
+            super.prepareConnection(connection, httpMethod);
+            connection.setInstanceFollowRedirects(false);
+        }
     }
 
     @Override
@@ -221,7 +255,7 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
         try {
             clientSecret = generateAppleClientSecret();
         } catch (OAuthExchangeException ex) {
-            throw new ProviderRevokeException("Apple OAuth is not configured for revocation", "apple", ex.reason(), null);
+            throw new ProviderRevokeException("Apple OAuth is not configured for revocation", "apple", ex.reason(), null, true);
         }
         MultiValueMap<String, String> form = new LinkedMultiValueMap<>();
         form.add("client_id", authProperties.getAppleClientId());
@@ -230,46 +264,87 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
         form.add("token_type_hint", "refresh_token");
 
         try {
-            restClient.post()
+            ResponseEntity<Void> response = restClient.post()
                     .uri(APPLE_REVOKE_URL)
                     .contentType(MediaType.APPLICATION_FORM_URLENCODED)
-                    .body(form)
+                    .body(encodeFormUrlEncoded(form))
                     .retrieve()
                     .toBodilessEntity();
+            int status = response.getStatusCode().value();
+            if (status != 200) {
+                throw new ProviderRevokeException(
+                        "Apple token revocation returned unexpected status",
+                        "apple",
+                        "unexpected_status",
+                        status,
+                        false
+                );
+            }
+        } catch (ProviderRevokeException ex) {
+            throw ex;
         } catch (RestClientResponseException ex) {
-            throw new ProviderRevokeException("Apple token revocation failed", "apple", "http_error", ex.getStatusCode().value());
+            int status = ex.getStatusCode().value();
+            String reason = extractSafeErrorReason(ex);
+            boolean permanent = isPermanentRevokeFailure(status, reason);
+            throw new ProviderRevokeException("Apple token revocation failed", "apple", reason, status, permanent);
         } catch (ResourceAccessException ex) {
             String reason = ex.getCause() instanceof SocketTimeoutException ? "timeout" : "network_error";
-            throw new ProviderRevokeException("Apple token revocation failed", "apple", reason, null);
+            throw new ProviderRevokeException("Apple token revocation failed", "apple", reason, null, false);
         } catch (Exception ex) {
-            throw new ProviderRevokeException("Apple token revocation failed", "apple", "unexpected_error", null);
+            throw new ProviderRevokeException("Apple token revocation failed", "apple", "unexpected_error", null, false);
         }
     }
 
     @Override
     public void unlinkKakaoUser(String providerSubject) {
         if (!hasText(authProperties.getKakaoAdminKey())) {
-            return;
+            throw new ProviderRevokeException(
+                    "Kakao admin key is not configured",
+                    "kakao",
+                    "missing_credentials",
+                    null,
+                    true
+            );
         }
         MultiValueMap<String, String> form = new LinkedMultiValueMap<>();
         form.add("target_id_type", "user_id");
         form.add("target_id", providerSubject);
 
         try {
-            restClient.post()
+            ResponseEntity<Void> response = restClient.post()
                     .uri(KAKAO_UNLINK_URL)
                     .header(HttpHeaders.AUTHORIZATION, "KakaoAK " + authProperties.getKakaoAdminKey().strip())
                     .contentType(MediaType.APPLICATION_FORM_URLENCODED)
-                    .body(form)
+                    .body(encodeFormUrlEncoded(form))
                     .retrieve()
                     .toBodilessEntity();
+            int status = response.getStatusCode().value();
+            if (status != 200) {
+                throw new ProviderRevokeException(
+                        "Kakao unlink returned unexpected status",
+                        "kakao",
+                        "unexpected_status",
+                        status,
+                        false
+                );
+            }
+        } catch (ProviderRevokeException ex) {
+            throw ex;
         } catch (RestClientResponseException ex) {
-            throw new ProviderRevokeException("Kakao unlink failed", "kakao", "http_error", ex.getStatusCode().value());
+            int status = ex.getStatusCode().value();
+            Integer kakaoCode = extractKakaoErrorCode(ex);
+            // Kakao returns HTTP 400 with code -101 when the user is already unlinked / not connected to the app.
+            if (status == 400 && Integer.valueOf(KAKAO_ALREADY_UNLINKED_CODE).equals(kakaoCode)) {
+                return;
+            }
+            String reason = kakaoCode != null ? "kakao_" + kakaoCode : extractSafeErrorReason(ex);
+            boolean permanent = isPermanentRevokeFailure(status, reason);
+            throw new ProviderRevokeException("Kakao unlink failed", "kakao", reason, status, permanent);
         } catch (ResourceAccessException ex) {
             String reason = ex.getCause() instanceof SocketTimeoutException ? "timeout" : "network_error";
-            throw new ProviderRevokeException("Kakao unlink failed", "kakao", reason, null);
+            throw new ProviderRevokeException("Kakao unlink failed", "kakao", reason, null, false);
         } catch (Exception ex) {
-            throw new ProviderRevokeException("Kakao unlink failed", "kakao", "unexpected_error", null);
+            throw new ProviderRevokeException("Kakao unlink failed", "kakao", "unexpected_error", null, false);
         }
     }
 
@@ -279,7 +354,7 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
         }
         try {
             ECPrivateKey privateKey = authProperties.parseAppleEcPrivateKey();
-            Instant now = Instant.now();
+            Instant now = clock.instant();
             return Jwts.builder()
                     .header().keyId(authProperties.getAppleKeyId().strip()).and()
                     .issuer(authProperties.getAppleTeamId().strip())
@@ -341,23 +416,40 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
     }
 
     PublicKey resolveAppleSigningKey(String kid, String stage) {
-        Instant now = Instant.now();
+        Instant now = clock.instant();
         if (now.isBefore(appleKeysExpiresAt)) {
             PublicKey cached = cachedAppleKeys.get(kid);
             if (cached != null) {
                 return cached;
             }
         }
+        // Enforce minimum cooldown between JWKS fetch attempts even when the previous fetch failed or cache is empty.
+        if (now.isBefore(lastAppleJwksAttemptAt.plus(APPLE_JWKS_MIN_REFRESH_INTERVAL))) {
+            String reason = cachedAppleKeys.isEmpty() ? "jwks_unavailable" : "unknown_kid";
+            throw new OAuthExchangeException("Apple JWKS refresh cooldown active", stage, reason, null);
+        }
         synchronized (jwksLock) {
-            if (Instant.now().isBefore(appleKeysExpiresAt)) {
+            Instant lockedNow = clock.instant();
+            if (lockedNow.isBefore(appleKeysExpiresAt)) {
                 PublicKey cached = cachedAppleKeys.get(kid);
                 if (cached != null) {
                     return cached;
                 }
             }
-            Map<String, PublicKey> refreshed = fetchAppleJwks(stage);
+            if (lockedNow.isBefore(lastAppleJwksAttemptAt.plus(APPLE_JWKS_MIN_REFRESH_INTERVAL))) {
+                String reason = cachedAppleKeys.isEmpty() ? "jwks_unavailable" : "unknown_kid";
+                throw new OAuthExchangeException("Apple JWKS refresh cooldown active", stage, reason, null);
+            }
+            lastAppleJwksAttemptAt = lockedNow;
+            Map<String, PublicKey> refreshed;
+            try {
+                refreshed = fetchAppleJwks(stage);
+            } finally {
+                lastAppleJwksAttemptAt = clock.instant();
+            }
+            Instant fetchedAt = lastAppleJwksAttemptAt;
             cachedAppleKeys = refreshed;
-            appleKeysExpiresAt = Instant.now().plus(APPLE_JWKS_TTL);
+            appleKeysExpiresAt = fetchedAt.plus(APPLE_JWKS_TTL);
             PublicKey key = refreshed.get(kid);
             if (key == null) {
                 throw new OAuthExchangeException("Unknown Apple signing key id", stage, "unknown_kid", null);
@@ -414,7 +506,7 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
             String body = restClient.post()
                     .uri(url)
                     .contentType(MediaType.APPLICATION_FORM_URLENCODED)
-                    .body(form)
+                    .body(encodeFormUrlEncoded(form))
                     .retrieve()
                     .body(String.class);
             if (body == null) {
@@ -457,6 +549,15 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
     }
 
     private OAuthExchangeException mapResponseFailure(RestClientResponseException ex, String stage) {
+        return new OAuthExchangeException(
+                "OAuth provider request failed",
+                stage,
+                extractSafeErrorReason(ex),
+                ex.getStatusCode().value()
+        );
+    }
+
+    private String extractSafeErrorReason(RestClientResponseException ex) {
         String reason = "http_error";
         try {
             JsonNode root = objectMapper.readTree(ex.getResponseBodyAsByteArray());
@@ -470,7 +571,46 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
         } catch (Exception ignored) {
             // Never propagate or log raw provider response body.
         }
-        return new OAuthExchangeException("OAuth provider request failed", stage, reason, ex.getStatusCode().value());
+        return reason;
+    }
+
+    private Integer extractKakaoErrorCode(RestClientResponseException ex) {
+        try {
+            JsonNode root = objectMapper.readTree(ex.getResponseBodyAsByteArray());
+            JsonNode codeNode = root.get("code");
+            if (codeNode != null && codeNode.isIntegralNumber()) {
+                return codeNode.asInt();
+            }
+        } catch (Exception ignored) {
+            // Never propagate or log raw provider response body.
+        }
+        return null;
+    }
+
+    private static boolean isPermanentRevokeFailure(int status, String reason) {
+        if ("temporarily_unavailable".equals(reason) || "server_error".equals(reason)) {
+            return false;
+        }
+        return status >= 400 && status < 500 && status != 408 && status != 429;
+    }
+
+    private static byte[] encodeFormUrlEncoded(MultiValueMap<String, String> form) {
+        StringBuilder sb = new StringBuilder();
+        boolean first = true;
+        for (Map.Entry<String, List<String>> entry : form.entrySet()) {
+            String encodedKey = URLEncoder.encode(entry.getKey(), StandardCharsets.UTF_8);
+            for (String value : entry.getValue()) {
+                if (!first) {
+                    sb.append('&');
+                }
+                first = false;
+                sb.append(encodedKey).append('=');
+                if (value != null) {
+                    sb.append(URLEncoder.encode(value, StandardCharsets.UTF_8));
+                }
+            }
+        }
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
     }
 
     private static boolean parseBooleanClaim(Object value) {
@@ -494,8 +634,8 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
 
     private static boolean constantTimeEqualsIgnoreCase(String a, String b) {
         return MessageDigest.isEqual(
-                a.toLowerCase(java.util.Locale.ROOT).getBytes(StandardCharsets.UTF_8),
-                b.toLowerCase(java.util.Locale.ROOT).getBytes(StandardCharsets.UTF_8)
+                a.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8),
+                b.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8)
         );
     }
 

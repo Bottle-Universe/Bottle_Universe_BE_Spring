@@ -3,10 +3,15 @@ package app.bottleuniverse.auth.controller;
 import app.bottleuniverse.auth.dto.AuthDtos;
 import app.bottleuniverse.auth.security.AuthenticatedUser;
 import app.bottleuniverse.auth.service.AuthService;
+import app.bottleuniverse.auth.service.SocialSignupRequiredException;
+import app.bottleuniverse.common.error.ErrorResponse;
 import jakarta.validation.Valid;
+import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -15,7 +20,7 @@ import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * Bottle Universe 인증 API v0.2 (9개 엔드포인트, 프론트엔드 100% 호환).
+ * Bottle Universe 인증 API.
  */
 @RestController
 @RequestMapping("/v1/auth")
@@ -64,6 +69,18 @@ public class AuthController {
     @PostMapping("/oauth/apple")
     public AuthDtos.TokenResponse loginApple(@Valid @RequestBody AuthDtos.AppleOAuthRequest request) {
         return authService.loginApple(request);
+    }
+
+    @PostMapping("/oauth/complete")
+    public AuthDtos.TokenResponse completeSocialSignup(@Valid @RequestBody AuthDtos.OAuthCompleteRequest request) {
+        return authService.completeSocialSignup(request);
+    }
+
+    @ExceptionHandler(SocialSignupRequiredException.class)
+    public ResponseEntity<ErrorResponse> handleSocialSignupRequired(SocialSignupRequiredException exception) {
+        return ResponseEntity.status(exception.errorCode().status())
+                .cacheControl(CacheControl.noStore())
+                .body(ErrorResponse.signupRequired(exception.signupToken()));
     }
 
     @PostMapping("/refresh")

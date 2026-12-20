@@ -53,6 +53,12 @@ public final class AuthDtos {
     ) {
     }
 
+    public record OAuthCompleteRequest(
+            @NotBlank @Size(max = 256) String signupToken,
+            @NotBlank @Size(max = 100) String nickname
+    ) {
+    }
+
     public record AppleOAuthRequest(
             @NotBlank @Size(min = 20, max = 8192) String identityToken,
             @NotBlank @Size(min = 2, max = 4096) String authorizationCode,

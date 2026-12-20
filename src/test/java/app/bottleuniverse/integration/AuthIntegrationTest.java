@@ -100,6 +100,7 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
 
     @BeforeEach
     void setUp() {
+        jdbcClient.sql("DELETE FROM pending_social_signups").update();
         refreshSessionRepository.deleteAll();
         emailVerificationRepository.deleteAll();
         socialAccountRepository.deleteAll();
@@ -255,14 +256,27 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
         assertThat(missingNick.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
         assertThat(errorCode(missingNick)).isEqualTo("nickname_required");
 
-        // 3. New Google user with nickname -> 200
-        ResponseEntity<Map> googleSignup = postJson("/v1/auth/oauth/google", Map.of(
-                "code", "g-code-1",
-                "redirect_uri", "http://localhost:8081/oauth/google/callback",
-                "code_verifier", "pkce-v1",
-                "nickname", "BottleStar"
+        String googleSignupToken = signupToken(missingNick);
+        assertThat(missingNick.getHeaders().getCacheControl()).contains("no-store");
+        assertThat(errorCode(postJson("/v1/auth/oauth/complete", Map.of(
+                "signup_token", googleSignupToken
+        )))).isEqualTo("validation_error");
+        assertThat(errorCode(completeSignup(googleSignupToken, "x"))).isEqualTo("invalid_nickname");
+
+        postJson("/v1/auth/email/signup", Map.of(
+                "email", "taken@example.com",
+                "password", "OnlyForThisTest123!",
+                "nickname", "AlreadyTaken"
         ));
+        ResponseEntity<Map> taken = completeSignup(googleSignupToken, "AlreadyTaken");
+        assertThat(taken.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(errorCode(taken)).isEqualTo("nickname_already_taken");
+
+        ResponseEntity<Map> googleSignup = completeSignup(googleSignupToken, "BottleStar");
         assertThat(googleSignup.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(googleSignup.getBody()).containsKeys("access_token", "refresh_token", "token_type", "expires_in", "user");
+        assertInvalidSignupToken(completeSignup(googleSignupToken, "AnotherNick"));
+        verify(oauthProviderClient).exchangeGoogle("g-code-1", "http://localhost:8081/oauth/google/callback", "pkce-v1");
         String googleUserId = (String) ((Map<String, Object>) googleSignup.getBody().get("user")).get("id");
 
         // 4. Existing Google user sending different nickname preserves original nickname
@@ -616,27 +630,19 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
         when(oauthProviderClient.verifyAppleIdentityToken(eq(idToken), eq(nonce), eq("Kim Apple")))
                 .thenReturn(new SocialProfile("apple", "apple-sub-001", "relay@privaterelay.appleid.com", true, "Kim Apple"));
 
-        // 1. New Apple user without nickname -> 422 nickname_required BEFORE exchanging code
+        when(oauthProviderClient.exchangeAppleCode("apple-code-1", "apple-sub-001"))
+                .thenReturn("apple-rt-v1");
         ResponseEntity<Map> missingNick = postJson("/v1/auth/oauth/apple", Map.of(
                 "identity_token", idToken,
-                "authorization_code", "apple-code-unused",
+                "authorization_code", "apple-code-1",
                 "nonce", nonce,
                 "full_name", "Kim Apple"
         ));
         assertThat(missingNick.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
         assertThat(errorCode(missingNick)).isEqualTo("nickname_required");
-        verify(oauthProviderClient, never()).exchangeAppleCode(anyString(), anyString());
-
-        // 2. New Apple signup with nickname -> 200 TokenResponse + provider_refresh_token persisted (not exposed)
-        when(oauthProviderClient.exchangeAppleCode(eq("apple-code-1"), eq("apple-sub-001")))
-                .thenReturn("apple-rt-v1");
-        ResponseEntity<Map> signup = postJson("/v1/auth/oauth/apple", Map.of(
-                "identity_token", idToken,
-                "authorization_code", "apple-code-1",
-                "nonce", nonce,
-                "full_name", "Kim Apple",
-                "nickname", "AppleTaster"
-        ));
+        assertThat(missingNick.getBody().toString()).doesNotContain("apple-rt-v1");
+        ResponseEntity<Map> signup = completeSignup(signupToken(missingNick), "AppleTaster");
+        verify(oauthProviderClient).exchangeAppleCode("apple-code-1", "apple-sub-001");
         assertThat(signup.getStatusCode()).isEqualTo(HttpStatus.OK);
         Map<String, Object> user = (Map<String, Object>) signup.getBody().get("user");
         assertThat(user.get("email")).isEqualTo("relay@privaterelay.appleid.com");
@@ -664,6 +670,42 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
         assertThat(((Map<String, Object>) relogin.getBody().get("user")).get("id")).isEqualTo(user.get("id"));
         SocialAccount updated = socialAccountRepository.findByProviderAndProviderSubject("apple", "apple-sub-001").orElseThrow();
         assertThat(updated.getProviderRefreshToken()).isEqualTo("apple-rt-v2");
+    }
+
+    @Test
+    void kakaoSignupTokenExpiresAndOnlyOneConcurrentRequestCanUseIt() throws Exception {
+        String redirect = "http://localhost:8081/oauth/kakao/callback";
+        when(oauthProviderClient.exchangeKakao(eq("k-expiring-code"), eq(redirect), isNull()))
+                .thenReturn(new SocialProfile("kakao", "k-expiring-sub", null, false, null));
+        when(oauthProviderClient.exchangeKakao(eq("k-current-code"), eq(redirect), isNull()))
+                .thenReturn(new SocialProfile("kakao", "k-current-sub", null, false, null));
+
+        String expiredToken = signupToken(postJson("/v1/auth/oauth/kakao", Map.of(
+                "redirect_uri", redirect, "code", "k-expiring-code")));
+        jdbcClient.sql("UPDATE pending_social_signups SET expires_at = CURRENT_TIMESTAMP WHERE token_hash = :hash")
+                .param("hash", authCrypto.tokenDigest(expiredToken)).update();
+        assertInvalidSignupToken(completeSignup(expiredToken, "KakaoTaster"));
+        assertInvalidSignupToken(completeSignup("not-a-signup-token", "KakaoTaster"));
+
+        String token = signupToken(postJson("/v1/auth/oauth/kakao", Map.of(
+                "redirect_uri", redirect, "code", "k-current-code")));
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            CountDownLatch start = new CountDownLatch(1);
+            Callable<ResponseEntity<Map>> complete = () -> {
+                start.await();
+                return completeSignup(token, "KakaoTaster");
+            };
+            Future<ResponseEntity<Map>> first = pool.submit(complete);
+            Future<ResponseEntity<Map>> second = pool.submit(complete);
+            start.countDown();
+            List<ResponseEntity<Map>> results = List.of(first.get(), second.get());
+            assertThat(results).extracting(ResponseEntity::getStatusCode)
+                    .containsExactlyInAnyOrder(HttpStatus.OK, HttpStatus.BAD_REQUEST);
+            results.stream().filter(result -> result.getStatusCode() != HttpStatus.OK)
+                    .forEach(this::assertInvalidSignupToken);
+        }
+        assertThat(refreshSessionRepository.count()).isEqualTo(1);
+        verify(oauthProviderClient).exchangeKakao("k-current-code", redirect, null);
     }
 
     @Test
@@ -800,6 +842,23 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
+    private ResponseEntity<Map> completeSignup(String token, String nickname) {
+        return postJson("/v1/auth/oauth/complete", Map.of("signup_token", token, "nickname", nickname));
+    }
+
+    private String signupToken(ResponseEntity<Map> response) {
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+        assertThat(errorCode(response)).isEqualTo("nickname_required");
+        String token = (String) ((Map<?, ?>) response.getBody().get("error")).get("signup_token");
+        assertThat(token).isNotBlank();
+        return token;
+    }
+
+    private void assertInvalidSignupToken(ResponseEntity<Map> response) {
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(errorCode(response)).isEqualTo("invalid_or_expired_signup_token");
+    }
+
     private String errorCode(ResponseEntity<Map> response) {
         Map<String, Object> body = response.getBody();
         assertThat(body).isNotNull();

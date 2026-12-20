@@ -12,6 +12,7 @@ public enum ErrorCode {
     NICKNAME_ALREADY_TAKEN(HttpStatus.CONFLICT, "nickname_already_taken", "Nickname is already taken"),
     INVALID_NICKNAME(HttpStatus.UNPROCESSABLE_ENTITY, "invalid_nickname", "Nickname must be 2-20 Korean/English letters, numbers, or underscores"),
     NICKNAME_REQUIRED(HttpStatus.UNPROCESSABLE_ENTITY, "nickname_required", "Nickname is required for a new social account"),
+    INVALID_OR_EXPIRED_SIGNUP_TOKEN(HttpStatus.BAD_REQUEST, "invalid_or_expired_signup_token", "Signup token is invalid or expired"),
     INVALID_CREDENTIALS(HttpStatus.UNAUTHORIZED, "invalid_credentials", "Email or password is incorrect"),
     EMAIL_NOT_VERIFIED(HttpStatus.FORBIDDEN, "email_not_verified", "Email verification is required"),
     INVALID_OR_EXPIRED_VERIFICATION_TOKEN(HttpStatus.BAD_REQUEST, "invalid_or_expired_verification_token", "Verification token is invalid or expired"),

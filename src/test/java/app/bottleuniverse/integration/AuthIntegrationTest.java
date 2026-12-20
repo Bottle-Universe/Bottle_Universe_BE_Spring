@@ -304,20 +304,29 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
         assertThat(googleRelogin.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(((Map<String, Object>) googleRelogin.getBody().get("user")).get("nickname")).isEqualTo("BottleStar");
 
-        // 5. Kakao with same verified email auto-links to existing Google account
+        // 5. Kakao with same verified email MUST NOT auto-link to existing Google account -> 409 with existing_providers only
         when(oauthProviderClient.exchangeKakao(eq("k-code-link"), eq("http://localhost:8081/oauth/kakao/callback"), isNull()))
                 .thenReturn(new SocialProfile("kakao", "k-sub-1", "social@example.com", true, "Kakao Name"));
 
-        ResponseEntity<Map> kakaoLinked = postJson("/v1/auth/oauth/kakao", Map.of(
+        ResponseEntity<Map> kakaoConflict = postJson("/v1/auth/oauth/kakao", Map.of(
                 "code", "k-code-link",
                 "redirect_uri", "http://localhost:8081/oauth/kakao/callback"
         ));
-        assertThat(kakaoLinked.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(((Map<String, Object>) kakaoLinked.getBody().get("user")).get("id")).isEqualTo(googleUserId);
+        assertThat(kakaoConflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(errorCode(kakaoConflict)).isEqualTo("account_exists_with_different_method");
+        assertThat(kakaoConflict.getHeaders().getCacheControl()).contains("no-store");
+        assertThat(existingProviders(kakaoConflict)).containsExactly("google");
+        assertThat(kakaoConflict.getBody().toString())
+                .doesNotContain("social@example.com")
+                .doesNotContain("BottleStar")
+                .doesNotContain(googleUserId);
+        assertThat(socialAccountRepository.findByProviderAndProviderSubject("kakao", "k-sub-1")).isEmpty();
 
-        // 6. Kakao without email is allowed to sign up with nickname
+        // 6. Kakao without email is allowed to sign up with nickname (multiple no-email users do not collide)
         when(oauthProviderClient.exchangeKakao(eq("k-code-noemail"), eq("http://localhost:8081/oauth/kakao/callback"), isNull()))
                 .thenReturn(new SocialProfile("kakao", "k-sub-noemail", null, false, "NoEmailUser"));
+        when(oauthProviderClient.exchangeKakao(eq("k-code-noemail-2"), eq("http://localhost:8081/oauth/kakao/callback"), isNull()))
+                .thenReturn(new SocialProfile("kakao", "k-sub-noemail-2", null, false, "NoEmailUser2"));
 
         ResponseEntity<Map> kakaoNoEmail = postJson("/v1/auth/oauth/kakao", Map.of(
                 "code", "k-code-noemail",
@@ -329,28 +338,71 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
         assertThat(guestUser.get("email")).isNull();
         assertThat(guestUser.get("is_email_verified")).isEqualTo(false);
 
-        // 7. Pre-account takeover defense: attacker pre-registers victim's email (unverified)
+        ResponseEntity<Map> kakaoNoEmail2 = postJson("/v1/auth/oauth/kakao", Map.of(
+                "code", "k-code-noemail-2",
+                "redirect_uri", "http://localhost:8081/oauth/kakao/callback",
+                "nickname", "KakaoGuest2"
+        ));
+        assertThat(kakaoNoEmail2.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(((Map<String, Object>) kakaoNoEmail2.getBody().get("user")).get("id"))
+                .isNotEqualTo(guestUser.get("id"));
+
+        // 7. Unverified email-only account reservation is released when a trusted social login claims the email
+        //    (creates a brand-new social user; does NOT link to the unverified account; invalidates old password/tokens)
         postJson("/v1/auth/email/signup", Map.of(
-                "email", "victim@example.com",
+                "email", "victim@gmail.com",
                 "password", "AttackerPassword123!",
                 "nickname", "PreRegNick"
         ));
-        when(oauthProviderClient.exchangeGoogle(eq("g-victim"), eq("http://localhost:8081/oauth/google/callback"), isNull()))
-                .thenReturn(new SocialProfile("google", "g-sub-victim", "victim@example.com", true, "Real Victim"));
+        String staleVerifyToken = lastVerificationToken.get();
+        String squatterUserId = userRepository.findByEmail("victim@gmail.com").orElseThrow().getId();
 
-        ResponseEntity<Map> victimSocial = postJson("/v1/auth/oauth/google", Map.of(
+        when(oauthProviderClient.exchangeGoogle(eq("g-victim"), eq("http://localhost:8081/oauth/google/callback"), isNull()))
+                .thenReturn(new SocialProfile("google", "g-sub-victim", "victim@gmail.com", true, "Real Victim"));
+
+        ResponseEntity<Map> victimPending = postJson("/v1/auth/oauth/google", Map.of(
                 "code", "g-victim",
                 "redirect_uri", "http://localhost:8081/oauth/google/callback"
         ));
+        String victimSignupToken = signupToken(victimPending);
+        ResponseEntity<Map> victimSocial = completeSignup(victimSignupToken, "RealVictim");
         assertThat(victimSocial.getStatusCode()).isEqualTo(HttpStatus.OK);
+        Map<String, Object> victimUser = (Map<String, Object>) victimSocial.getBody().get("user");
+        assertThat(victimUser.get("id")).isNotEqualTo(squatterUserId);
+        assertThat(victimUser.get("email")).isEqualTo("victim@gmail.com");
+        assertThat(victimUser.get("is_email_verified")).isEqualTo(true);
 
-        // Attacker can no longer log in using the pre-registered password (scrubbed on social link)
+        // Old unverified row had its email/password cleared and was deactivated; never linked to Google
+        User releasedSquatter = userRepository.findById(squatterUserId).orElseThrow();
+        assertThat(releasedSquatter.getEmail()).isNull();
+        assertThat(releasedSquatter.getPasswordHash()).isNull();
+        assertThat(releasedSquatter.isActive()).isFalse();
+        assertThat(socialAccountRepository.findAllByUserId(squatterUserId)).isEmpty();
+
+        // Old verification token and pre-registered password are both permanently invalidated
+        ResponseEntity<Map> staleVerify = postJson("/v1/auth/email/verify", Map.of("token", staleVerifyToken));
+        assertThat(staleVerify.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(errorCode(staleVerify)).isEqualTo("invalid_or_expired_verification_token");
+
         ResponseEntity<Map> attackerLogin = postJson("/v1/auth/email/login", Map.of(
-                "email", "victim@example.com",
+                "email", "victim@gmail.com",
                 "password", "AttackerPassword123!"
         ));
         assertThat(attackerLogin.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
         assertThat(errorCode(attackerLogin)).isEqualTo("invalid_credentials");
+
+        // 7b. Verified email/password account MUST still block social login with 409 ["email"]
+        createVerifiedUserAndLogin("verified-owner@gmail.com", "VerifiedOwner");
+        when(oauthProviderClient.exchangeGoogle(eq("g-verified-conflict"), eq("http://localhost:8081/oauth/google/callback"), isNull()))
+                .thenReturn(new SocialProfile("google", "g-sub-verified-conflict", "verified-owner@gmail.com", true, "Other"));
+        ResponseEntity<Map> verifiedConflict = postJson("/v1/auth/oauth/google", Map.of(
+                "code", "g-verified-conflict",
+                "redirect_uri", "http://localhost:8081/oauth/google/callback"
+        ));
+        assertThat(verifiedConflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(errorCode(verifiedConflict)).isEqualTo("account_exists_with_different_method");
+        assertThat(existingProviders(verifiedConflict)).containsExactly("email");
+        assertThat(verifiedConflict.getBody().toString()).doesNotContain("verified-owner@gmail.com");
 
         // 8. Provider exchange failure -> 401 oauth_exchange_failed
         when(oauthProviderClient.exchangeGoogle(eq("bad-code"), eq("http://localhost:8081/oauth/google/callback"), isNull()))
@@ -1233,18 +1285,673 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
 
     @Test
     @SuppressWarnings("unchecked")
-    void concurrentSocialAutoLinkAndDeleteAccountNeverDeadlockAndUnlinksIfLinkedFirst() throws Exception {
-        String redirect = "http://localhost:8081/oauth/kakao/callback";
+    void socialEmailConflictBlocksAutoLinkAcrossApplePrivateRelayKakaoUnverifiedAndCompleteSignup() {
+        String googleRedirect = "http://localhost:8081/oauth/google/callback";
+        String kakaoRedirect = "http://localhost:8081/oauth/kakao/callback";
+
+        // 1. Existing Google account with verified email
+        when(oauthProviderClient.exchangeGoogle(eq("g-b2-1"), eq(googleRedirect), isNull()))
+                .thenReturn(new SocialProfile("google", "g-b2-sub-1", "shared-b2@example.com", true, "GoogleOwner"));
+        ResponseEntity<Map> googleCreated = postJson("/v1/auth/oauth/google", Map.of(
+                "code", "g-b2-1", "redirect_uri", googleRedirect, "nickname", "GoogleOwner"
+        ));
+        assertThat(googleCreated.getStatusCode()).isEqualTo(HttpStatus.OK);
+        String googleUserId = (String) ((Map<String, Object>) googleCreated.getBody().get("user")).get("id");
+
+        // 2. Apple login with same verified email is blocked BEFORE exchangeAppleCode (no orphaned Apple RT)
+        String appleConflictToken = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImIyMSJ9.payload.signature";
+        String appleNonce1 = "raw-nonce-b2-conflict-01";
+        when(oauthProviderClient.verifyAppleIdentityToken(eq(appleConflictToken), eq(appleNonce1), isNull()))
+                .thenReturn(new SocialProfile("apple", "apple-b2-sub-1", "shared-b2@example.com", true, null));
+        ResponseEntity<Map> appleConflict = postJson("/v1/auth/oauth/apple", Map.of(
+                "identity_token", appleConflictToken,
+                "authorization_code", "apple-b2-code-1",
+                "nonce", appleNonce1,
+                "nickname", "AppleNew"
+        ));
+        assertThat(appleConflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(errorCode(appleConflict)).isEqualTo("account_exists_with_different_method");
+        assertThat(existingProviders(appleConflict)).containsExactly("google");
+        assertThat(appleConflict.getBody().toString())
+                .doesNotContain("shared-b2@example.com")
+                .doesNotContain(googleUserId);
+        verify(oauthProviderClient, never()).exchangeAppleCode(eq("apple-b2-code-1"), anyString());
+        assertThat(socialAccountRepository.findByProviderAndProviderSubject("apple", "apple-b2-sub-1")).isEmpty();
+
+        // 3. Apple login where another verified account registers the same email DURING exchangeAppleCode -> 409 + orphan RT outboxed
+        String appleRaceToken = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImIyMiJ9.payload.signature";
+        String appleNonce2 = "raw-nonce-b2-race-000002";
+        when(oauthProviderClient.verifyAppleIdentityToken(eq(appleRaceToken), eq(appleNonce2), isNull()))
+                .thenReturn(new SocialProfile("apple", "apple-b2-race-sub", "race-b2@example.com", true, null));
+        when(oauthProviderClient.exchangeAppleCode(eq("apple-b2-race-code"), eq("apple-b2-race-sub")))
+                .thenAnswer(inv -> {
+                    createVerifiedUserAndLogin("race-b2@example.com", "EmailRaceWinner");
+                    return "apple-b2-orphan-rt";
+                });
+        doThrow(new ProviderRevokeException("apple temp down", "apple", "http_error", 503, false))
+                .when(oauthProviderClient).revokeAppleToken("apple-b2-orphan-rt");
+
+        ResponseEntity<Map> appleRaceConflict = postJson("/v1/auth/oauth/apple", Map.of(
+                "identity_token", appleRaceToken,
+                "authorization_code", "apple-b2-race-code",
+                "nonce", appleNonce2,
+                "nickname", "AppleRaceLoser"
+        ));
+        assertThat(appleRaceConflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(errorCode(appleRaceConflict)).isEqualTo("account_exists_with_different_method");
+        assertThat(existingProviders(appleRaceConflict)).containsExactly("email");
+        assertThat(jdbcClient.sql("SELECT count(*) FROM provider_revoke_outbox WHERE token_value = 'apple-b2-orphan-rt'")
+                .query(Long.class).single()).isEqualTo(1L);
+
+        // 4. Apple Private Relay: distinct relay emails create separate accounts; re-login works; colliding relay email returns 409
+        String relayTokenA = "eyJhbGciOiJSUzI1NiIsImtpZCI6InJlbGEifQ.payload.signature";
+        String relayNonceA = "raw-nonce-relay-a-000001";
+        when(oauthProviderClient.verifyAppleIdentityToken(eq(relayTokenA), eq(relayNonceA), isNull()))
+                .thenReturn(new SocialProfile("apple", "apple-relay-a", "a111@privaterelay.appleid.com", true, null));
+        when(oauthProviderClient.exchangeAppleCode(eq("relay-code-a1"), eq("apple-relay-a")))
+                .thenReturn("apple-relay-rt-a1");
+        ResponseEntity<Map> relayUserA = postJson("/v1/auth/oauth/apple", Map.of(
+                "identity_token", relayTokenA, "authorization_code", "relay-code-a1", "nonce", relayNonceA, "nickname", "RelayUserA"
+        ));
+        assertThat(relayUserA.getStatusCode()).isEqualTo(HttpStatus.OK);
+        String relayUserAId = (String) ((Map<String, Object>) relayUserA.getBody().get("user")).get("id");
+
+        // Same Apple identity re-login (without email claim, as Apple omits email after first login) succeeds cleanly
+        when(oauthProviderClient.verifyAppleIdentityToken(eq(relayTokenA), eq(relayNonceA), isNull()))
+                .thenReturn(new SocialProfile("apple", "apple-relay-a", null, false, null));
+        when(oauthProviderClient.exchangeAppleCode(eq("relay-code-a2"), eq("apple-relay-a")))
+                .thenReturn("apple-relay-rt-a2");
+        ResponseEntity<Map> relayUserARelogin = postJson("/v1/auth/oauth/apple", Map.of(
+                "identity_token", relayTokenA, "authorization_code", "relay-code-a2", "nonce", relayNonceA
+        ));
+        assertThat(relayUserARelogin.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(((Map<String, Object>) relayUserARelogin.getBody().get("user")).get("id")).isEqualTo(relayUserAId);
+
+        // Different Apple Private Relay email creates an independent account cleanly
+        String relayTokenB = "eyJhbGciOiJSUzI1NiIsImtpZCI6InJlbGIifQ.payload.signature";
+        String relayNonceB = "raw-nonce-relay-b-000002";
+        when(oauthProviderClient.verifyAppleIdentityToken(eq(relayTokenB), eq(relayNonceB), isNull()))
+                .thenReturn(new SocialProfile("apple", "apple-relay-b", "b222@privaterelay.appleid.com", true, null));
+        when(oauthProviderClient.exchangeAppleCode(eq("relay-code-b1"), eq("apple-relay-b")))
+                .thenReturn("apple-relay-rt-b1");
+        ResponseEntity<Map> relayUserB = postJson("/v1/auth/oauth/apple", Map.of(
+                "identity_token", relayTokenB, "authorization_code", "relay-code-b1", "nonce", relayNonceB, "nickname", "RelayUserB"
+        ));
+        assertThat(relayUserB.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(((Map<String, Object>) relayUserB.getBody().get("user")).get("id")).isNotEqualTo(relayUserAId);
+
+        // Colliding with existing Private Relay email from another provider returns 409 ["apple"] without leaking relay address
+        when(oauthProviderClient.exchangeGoogle(eq("g-relay-collide"), eq(googleRedirect), isNull()))
+                .thenReturn(new SocialProfile("google", "g-relay-collide-sub", "a111@privaterelay.appleid.com", true, null));
+        ResponseEntity<Map> relayCollision = postJson("/v1/auth/oauth/google", Map.of(
+                "code", "g-relay-collide", "redirect_uri", googleRedirect
+        ));
+        assertThat(relayCollision.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(errorCode(relayCollision)).isEqualTo("account_exists_with_different_method");
+        assertThat(existingProviders(relayCollision)).containsExactly("apple");
+        assertThat(relayCollision.getBody().toString()).doesNotContain("a111@privaterelay.appleid.com");
+
+        // 5. Untrusted/unverified emails matching an existing account neither auto-link, nor leak 409, nor collide on users_email_key
+        when(oauthProviderClient.exchangeKakao(eq("k-unverified-same"), eq(kakaoRedirect), isNull()))
+                .thenReturn(new SocialProfile("kakao", "k-unverified-sub", "shared-b2@example.com", false, "UnverifiedKakao"));
+        ResponseEntity<Map> unverifiedKakao = postJson("/v1/auth/oauth/kakao", Map.of(
+                "code", "k-unverified-same", "redirect_uri", kakaoRedirect, "nickname", "UnverifiedKakao"
+        ));
+        assertThat(unverifiedKakao.getStatusCode()).isEqualTo(HttpStatus.OK);
+        Map<String, Object> unverifiedUser = (Map<String, Object>) unverifiedKakao.getBody().get("user");
+        assertThat(unverifiedUser.get("id")).isNotEqualTo(googleUserId);
+        assertThat(unverifiedUser.get("email")).isNull();
+
+        when(oauthProviderClient.exchangeGoogle(eq("g-untrusted-same"), eq(googleRedirect), isNull()))
+                .thenReturn(new SocialProfile("google", "g-untrusted-sub", "shared-b2@example.com", false, "UntrustedGoogle"));
+        ResponseEntity<Map> untrustedGoogle = postJson("/v1/auth/oauth/google", Map.of(
+                "code", "g-untrusted-same", "redirect_uri", googleRedirect, "nickname", "UntrustedGoogle"
+        ));
+        assertThat(untrustedGoogle.getStatusCode()).isEqualTo(HttpStatus.OK);
+        Map<String, Object> untrustedGoogleUser = (Map<String, Object>) untrustedGoogle.getBody().get("user");
+        assertThat(untrustedGoogleUser.get("id"))
+                .isNotEqualTo(googleUserId)
+                .isNotEqualTo(unverifiedUser.get("id"));
+        assertThat(untrustedGoogleUser.get("email")).isNull();
+
+        // 6. Pending Apple signup whose email gets registered by a verified account before /v1/auth/oauth/complete:
+        //    returns 409, immediately deletes pending_social_signups row, and enqueues Apple token to provider_revoke_outbox
+        String pendingAppleToken = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImIyNiJ9.payload.signature";
+        String pendingAppleNonce = "raw-nonce-b2-pend-000006";
+        when(oauthProviderClient.verifyAppleIdentityToken(eq(pendingAppleToken), eq(pendingAppleNonce), isNull()))
+                .thenReturn(new SocialProfile("apple", "apple-pending-b2-sub", "pending-b2@example.com", true, null));
+        when(oauthProviderClient.exchangeAppleCode(eq("apple-pending-b2-code"), eq("apple-pending-b2-sub")))
+                .thenReturn("apple-pending-b2-rt");
+        String pendingToken = signupToken(postJson("/v1/auth/oauth/apple", Map.of(
+                "identity_token", pendingAppleToken,
+                "authorization_code", "apple-pending-b2-code",
+                "nonce", pendingAppleNonce
+        )));
+        createVerifiedUserAndLogin("pending-b2@example.com", "BeatPending");
+
+        ResponseEntity<Map> completeConflict = completeSignup(pendingToken, "LateAppleUser");
+        assertThat(completeConflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(errorCode(completeConflict)).isEqualTo("account_exists_with_different_method");
+        assertThat(existingProviders(completeConflict)).containsExactly("email");
+        assertThat(socialAccountRepository.findByProviderAndProviderSubject("apple", "apple-pending-b2-sub")).isEmpty();
+        assertThat(jdbcClient.sql("SELECT count(*) FROM pending_social_signups WHERE provider_subject = 'apple-pending-b2-sub'")
+                .query(Long.class).single()).isZero();
+        assertThat(jdbcClient.sql("SELECT count(*) FROM provider_revoke_outbox WHERE token_value = 'apple-pending-b2-rt'")
+                .query(Long.class).single()).isEqualTo(1L);
+        assertInvalidSignupToken(completeSignup(pendingToken, "RetryDeadToken"));
+
+        reset(oauthProviderClient);
+        jdbcClient.sql("DELETE FROM provider_revoke_outbox WHERE token_value <> 'apple-pending-b2-rt'").update();
+        assertThat(authService.processPendingSignupAndRevokeOutbox()).isEqualTo(1);
+        verify(oauthProviderClient).revokeAppleToken("apple-pending-b2-rt");
+        assertThat(jdbcClient.sql("SELECT count(*) FROM provider_revoke_outbox").query(Long.class).single()).isZero();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void concurrentSignupWithSameEmailReturns409AndNeverLeaksEmailToLogs() throws Exception {
+        String googleRedirect = "http://localhost:8081/oauth/google/callback";
+        String kakaoRedirect = "http://localhost:8081/oauth/kakao/callback";
+
+        Logger rootLogger = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        rootLogger.addAppender(appender);
+        try {
+            for (int i = 0; i < 5; i++) {
+                reset(oauthProviderClient);
+                String email = "conc-pii-leak-" + i + "@gmail.com";
+                String gCode = "g-conc-" + i;
+                String kCode = "k-conc-" + i;
+                String gNick = "ConcG_" + i;
+                String kNick = "ConcK_" + i;
+                when(oauthProviderClient.exchangeGoogle(eq(gCode), eq(googleRedirect), isNull()))
+                        .thenReturn(new SocialProfile("google", "g-conc-sub-" + i, email, true, "GoogleConc"));
+                when(oauthProviderClient.exchangeKakao(eq(kCode), eq(kakaoRedirect), isNull()))
+                        .thenReturn(new SocialProfile("kakao", "k-conc-sub-" + i, email, true, "KakaoConc"));
+
+                try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+                    CountDownLatch start = new CountDownLatch(1);
+                    Future<ResponseEntity<Map>> gFuture = pool.submit(() -> {
+                        start.await();
+                        return postJson("/v1/auth/oauth/google", Map.of(
+                                "code", gCode, "redirect_uri", googleRedirect, "nickname", gNick
+                        ));
+                    });
+                    Future<ResponseEntity<Map>> kFuture = pool.submit(() -> {
+                        start.await();
+                        return postJson("/v1/auth/oauth/kakao", Map.of(
+                                "code", kCode, "redirect_uri", kakaoRedirect, "nickname", kNick
+                        ));
+                    });
+                    start.countDown();
+                    ResponseEntity<Map> gResp = gFuture.get(10, TimeUnit.SECONDS);
+                    ResponseEntity<Map> kResp = kFuture.get(10, TimeUnit.SECONDS);
+
+                    assertThat(List.of(gResp.getStatusCode(), kResp.getStatusCode()))
+                            .containsExactlyInAnyOrder(HttpStatus.OK, HttpStatus.CONFLICT);
+                    ResponseEntity<Map> loser = gResp.getStatusCode() == HttpStatus.CONFLICT ? gResp : kResp;
+                    String expectedWinnerProvider = gResp.getStatusCode() == HttpStatus.OK ? "google" : "kakao";
+                    assertThat(errorCode(loser)).isEqualTo("account_exists_with_different_method");
+                    assertThat(existingProviders(loser)).containsExactly(expectedWinnerProvider);
+                    assertThat(loser.getBody().toString()).doesNotContain(email);
+                }
+            }
+
+            String allLogs = appender.list.stream()
+                    .map(ev -> ev.getLoggerName() + " " + ev.getFormattedMessage())
+                    .reduce("", (a, b) -> a + "\n" + b);
+            assertThat(allLogs)
+                    .doesNotContain("conc-pii-leak-")
+                    .doesNotContain("SqlExceptionHelper");
+        } finally {
+            rootLogger.detachAppender(appender);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void concurrentVerifyEmailAndSocialReclaimOfUnverifiedAccountAreLinearizableAndNeverDeadlock() throws Exception {
+        String googleRedirect = "http://localhost:8081/oauth/google/callback";
         for (int i = 0; i < 5; i++) {
             reset(oauthProviderClient);
-            String email = "autolink-race-" + i + "@example.com";
-            String kakaoSub = "kakao-autolink-" + i;
-            Map<String, Object> tokens = createVerifiedUserAndLogin(email, "AutoLinkRace_" + i);
+            String email = "reclaim-race-" + i + "@gmail.com";
+            postJson("/v1/auth/email/signup", Map.of(
+                    "email", email,
+                    "password", "StrongPassword2026!",
+                    "nickname", "UnverNick_" + i
+            ));
+            String verifyToken = lastVerificationToken.get();
+            String unverifiedUserId = userRepository.findByEmail(email).orElseThrow().getId();
+
+            String gCode = "g-reclaim-" + i;
+            String gNick = "SocialClaim_" + i;
+            when(oauthProviderClient.exchangeGoogle(eq(gCode), eq(googleRedirect), isNull()))
+                    .thenReturn(new SocialProfile("google", "g-reclaim-sub-" + i, email, true, "ReclaimUser"));
+
+            try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+                CountDownLatch start = new CountDownLatch(1);
+                Future<ResponseEntity<Map>> verifyFuture = pool.submit(() -> {
+                    start.await();
+                    return postJson("/v1/auth/email/verify", Map.of("token", verifyToken));
+                });
+                Future<ResponseEntity<Map>> socialFuture = pool.submit(() -> {
+                    start.await();
+                    return postJson("/v1/auth/oauth/google", Map.of(
+                            "code", gCode, "redirect_uri", googleRedirect, "nickname", gNick
+                    ));
+                });
+                start.countDown();
+                ResponseEntity<Map> verifyResp = verifyFuture.get(10, TimeUnit.SECONDS);
+                ResponseEntity<Map> socialResp = socialFuture.get(10, TimeUnit.SECONDS);
+
+                if (verifyResp.getStatusCode() == HttpStatus.OK) {
+                    // Email verification committed first -> social signup MUST see 409 ["email"]
+                    assertThat(socialResp.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+                    assertThat(errorCode(socialResp)).isEqualTo("account_exists_with_different_method");
+                    assertThat(existingProviders(socialResp)).containsExactly("email");
+                } else {
+                    // Social signup reclaimed unverified reservation first -> new social user created, verify token rejected
+                    assertThat(socialResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+                    assertThat(((Map<String, Object>) socialResp.getBody().get("user")).get("id"))
+                            .isNotEqualTo(unverifiedUserId);
+                    assertThat(verifyResp.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+                    assertThat(errorCode(verifyResp)).isEqualTo("invalid_or_expired_verification_token");
+                }
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void applePreflightWaitsForInFlightAccountDeletionAndSucceedsAfterCommit() throws Exception {
+        Map<String, Object> existing = createVerifiedUserAndLogin("apple-preflight-del@gmail.com", "PreDelOwner");
+        String existingUserId = (String) ((Map<String, Object>) existing.get("user")).get("id");
+        String existingAccess = (String) existing.get("access_token");
+        socialAccountRepository.saveAndFlush(new SocialAccount(existingUserId, "kakao", "kakao-preflight-del", "apple-preflight-del@gmail.com"));
+
+        CountDownLatch delEntered = new CountDownLatch(1);
+        CountDownLatch delRelease = new CountDownLatch(1);
+        doAnswer(inv -> {
+            delEntered.countDown();
+            delRelease.await(5, TimeUnit.SECONDS);
+            return null;
+        }).when(oauthProviderClient).unlinkKakaoUser("kakao-preflight-del");
+
+        String appleIdToken = "eyJhbGciOiJSUzI1NiIsImtpZCI6InByZWRlbCJ9.payload.signature";
+        String appleNonce = "raw-nonce-predel-000001";
+        when(oauthProviderClient.verifyAppleIdentityToken(eq(appleIdToken), eq(appleNonce), isNull()))
+                .thenReturn(new SocialProfile("apple", "apple-preflight-sub", "apple-preflight-del@gmail.com", true, null));
+        when(oauthProviderClient.exchangeAppleCode(eq("apple-predel-code"), eq("apple-preflight-sub")))
+                .thenReturn("apple-predel-rt");
+
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            Future<ResponseEntity<Void>> delFuture = pool.submit(() -> deleteWithBearerNoBody("/v1/auth/me", existingAccess));
+            assertThat(delEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            Future<ResponseEntity<Map>> appleFuture = pool.submit(() -> postJson("/v1/auth/oauth/apple", Map.of(
+                    "identity_token", appleIdToken,
+                    "authorization_code", "apple-predel-code",
+                    "nonce", appleNonce,
+                    "nickname", "FreshAppleUser"
+            )));
+            Thread.sleep(150);
+            delRelease.countDown();
+
+            ResponseEntity<Void> delResp = delFuture.get(10, TimeUnit.SECONDS);
+            ResponseEntity<Map> appleResp = appleFuture.get(10, TimeUnit.SECONDS);
+            assertThat(delResp.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
+            assertThat(appleResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+            assertThat(((Map<String, Object>) appleResp.getBody().get("user")).get("id")).isNotEqualTo(existingUserId);
+            assertThat(userRepository.findById(existingUserId)).isEmpty();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void applePreflightLockTimeoutReturns503WithoutBurningCodeForBothLinkedAndNewUsers() throws Exception {
+        int prevLockTimeout = authProperties.getAccountDeletion().getLockTimeoutMs();
+        authProperties.getAccountDeletion().setLockTimeoutMs(200);
+        try {
+            // 1. Already-linked Apple user whose deletion holds users(id) FOR UPDATE > lockTimeoutMs:
+            //    MUST return retryable 503 (NEVER 409 ["apple"]) and MUST NOT call exchangeAppleCode
+            String linkedIdToken = "eyJhbGciOiJSUzI1NiIsImtpZCI6Imx0MSJ9.payload.signature";
+            String linkedNonce = "raw-nonce-locktimeout-01";
+            when(oauthProviderClient.verifyAppleIdentityToken(eq(linkedIdToken), eq(linkedNonce), isNull()))
+                    .thenReturn(new SocialProfile("apple", "apple-lt-linked-sub", "lt-linked@privaterelay.appleid.com", true, null));
+            when(oauthProviderClient.exchangeAppleCode(eq("lt-init-code"), eq("apple-lt-linked-sub")))
+                    .thenReturn("apple-lt-linked-rt");
+
+            ResponseEntity<Map> created = postJson("/v1/auth/oauth/apple", Map.of(
+                    "identity_token", linkedIdToken,
+                    "authorization_code", "lt-init-code",
+                    "nonce", linkedNonce,
+                    "nickname", "AppleLtLinked"
+            ));
+            assertThat(created.getStatusCode()).isEqualTo(HttpStatus.OK);
+            String linkedAccess = (String) created.getBody().get("access_token");
+
+            CountDownLatch delEntered = new CountDownLatch(1);
+            CountDownLatch delRelease = new CountDownLatch(1);
+            doAnswer(inv -> {
+                delEntered.countDown();
+                delRelease.await(5, TimeUnit.SECONDS);
+                return null;
+            }).when(oauthProviderClient).revokeAppleToken("apple-lt-linked-rt");
+
+            try (ExecutorService pool = Executors.newFixedThreadPool(1)) {
+                Future<ResponseEntity<Void>> delFuture = pool.submit(() -> deleteWithBearerNoBody("/v1/auth/me", linkedAccess));
+                assertThat(delEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+                ResponseEntity<Map> reloginDuringLock = postJson("/v1/auth/oauth/apple", Map.of(
+                        "identity_token", linkedIdToken,
+                        "authorization_code", "lt-relogin-code",
+                        "nonce", linkedNonce
+                ));
+                assertThat(reloginDuringLock.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+                assertThat(errorCode(reloginDuringLock)).isEqualTo("auth_temporarily_unavailable");
+                assertThat(reloginDuringLock.getHeaders().getCacheControl()).contains("no-store");
+                assertThat(reloginDuringLock.getHeaders().getFirst(HttpHeaders.RETRY_AFTER)).isEqualTo("5");
+                verify(oauthProviderClient, never()).exchangeAppleCode(eq("lt-relogin-code"), anyString());
+
+                delRelease.countDown();
+                assertThat(delFuture.get(10, TimeUnit.SECONDS).getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
+            }
+
+            // 2. Different new Apple user matching an email whose account deletion holds lock > lockTimeoutMs:
+            //    MUST also return retryable 503 (NEVER premature 409) and MUST NOT call exchangeAppleCode
+            reset(oauthProviderClient);
+            Map<String, Object> emailOwner = createVerifiedUserAndLogin("lt-other@gmail.com", "EmailLtOwner");
+            String ownerId = (String) ((Map<String, Object>) emailOwner.get("user")).get("id");
+            String ownerAccess = (String) emailOwner.get("access_token");
+            socialAccountRepository.saveAndFlush(new SocialAccount(ownerId, "kakao", "kakao-lt-other", "lt-other@gmail.com"));
+
+            CountDownLatch del2Entered = new CountDownLatch(1);
+            CountDownLatch del2Release = new CountDownLatch(1);
+            doAnswer(inv -> {
+                del2Entered.countDown();
+                del2Release.await(5, TimeUnit.SECONDS);
+                return null;
+            }).when(oauthProviderClient).unlinkKakaoUser("kakao-lt-other");
+
+            String newAppleToken = "eyJhbGciOiJSUzI1NiIsImtpZCI6Imx0MiJ9.payload.signature";
+            String newAppleNonce = "raw-nonce-locktimeout-02";
+            when(oauthProviderClient.verifyAppleIdentityToken(eq(newAppleToken), eq(newAppleNonce), isNull()))
+                    .thenReturn(new SocialProfile("apple", "apple-lt-new-sub", "lt-other@gmail.com", true, null));
+
+            try (ExecutorService pool = Executors.newFixedThreadPool(1)) {
+                Future<ResponseEntity<Void>> delFuture = pool.submit(() -> deleteWithBearerNoBody("/v1/auth/me", ownerAccess));
+                assertThat(del2Entered.await(5, TimeUnit.SECONDS)).isTrue();
+
+                ResponseEntity<Map> newLoginDuringLock = postJson("/v1/auth/oauth/apple", Map.of(
+                        "identity_token", newAppleToken,
+                        "authorization_code", "lt-new-code",
+                        "nonce", newAppleNonce,
+                        "nickname", "AppleLtNew"
+                ));
+                assertThat(newLoginDuringLock.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+                assertThat(errorCode(newLoginDuringLock)).isEqualTo("auth_temporarily_unavailable");
+                assertThat(newLoginDuringLock.getHeaders().getCacheControl()).contains("no-store");
+                assertThat(newLoginDuringLock.getHeaders().getFirst(HttpHeaders.RETRY_AFTER)).isEqualTo("5");
+                verify(oauthProviderClient, never()).exchangeAppleCode(eq("lt-new-code"), anyString());
+
+                del2Release.countDown();
+                assertThat(delFuture.get(10, TimeUnit.SECONDS).getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
+            }
+        } finally {
+            authProperties.getAccountDeletion().setLockTimeoutMs(prevLockTimeout);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void legacyPendingSocialSignupsWithoutTrustVersionDowngradeGoogleAndKakaoButPreserveApple() {
+        // Seed an existing verified email account and an unverified email reservation
+        Map<String, Object> verified = createVerifiedUserAndLogin("legacy-verified@company.com", "LegacyVerified");
+        String verifiedUserId = (String) ((Map<String, Object>) verified.get("user")).get("id");
+
+        postJson("/v1/auth/email/signup", Map.of(
+                "email", "legacy-unverified@company.com",
+                "password", "StrongPassword2026!",
+                "nickname", "LegacyUnver"
+        ));
+        String unverifiedUserId = userRepository.findByEmail("legacy-unverified@company.com").orElseThrow().getId();
+
+        // 1. Legacy Google pending row (email_trust_version = NULL, stored email_verified = true) matching verified email:
+        //    MUST be treated as untrusted -> creates independent user with email=NULL (no 409, no auto-link)
+        String legacyGoogleRawToken = "legacy-google-token-verified-match";
+        jdbcClient.sql("""
+                INSERT INTO pending_social_signups
+                    (token_hash, provider, provider_subject, email, email_verified, email_trust_version, display_name, expires_at)
+                VALUES
+                    (:h, 'google', 'g-legacy-1', 'legacy-verified@company.com', true, NULL, 'Legacy Google', clock_timestamp() + interval '10 minutes')
+                """)
+                .param("h", authCrypto.tokenDigest(legacyGoogleRawToken))
+                .update();
+
+        ResponseEntity<Map> legacyGoogleResp = completeSignup(legacyGoogleRawToken, "LegacyGoogleNew");
+        assertThat(legacyGoogleResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        Map<String, Object> legacyGoogleUser = (Map<String, Object>) legacyGoogleResp.getBody().get("user");
+        assertThat(legacyGoogleUser.get("id")).isNotEqualTo(verifiedUserId);
+        assertThat(legacyGoogleUser.get("email")).isNull();
+        assertThat(legacyGoogleUser.get("is_email_verified")).isEqualTo(false);
+
+        // 2. Legacy Google pending row (email_trust_version = NULL) matching unverified email reservation:
+        //    MUST NOT reclaim the unverified email reservation; creates independent email=NULL user
+        String legacyGoogleUnverToken = "legacy-google-token-unverified-match";
+        jdbcClient.sql("""
+                INSERT INTO pending_social_signups
+                    (token_hash, provider, provider_subject, email, email_verified, email_trust_version, display_name, expires_at)
+                VALUES
+                    (:h, 'google', 'g-legacy-2', 'legacy-unverified@company.com', true, NULL, 'Legacy Google 2', clock_timestamp() + interval '10 minutes')
+                """)
+                .param("h", authCrypto.tokenDigest(legacyGoogleUnverToken))
+                .update();
+
+        ResponseEntity<Map> legacyGoogleUnverResp = completeSignup(legacyGoogleUnverToken, "LegacyGoogle2");
+        assertThat(legacyGoogleUnverResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(((Map<String, Object>) legacyGoogleUnverResp.getBody().get("user")).get("email")).isNull();
+        // Unverified email account was NOT disturbed
+        User untouchedUnver = userRepository.findById(unverifiedUserId).orElseThrow();
+        assertThat(untouchedUnver.getEmail()).isEqualTo("legacy-unverified@company.com");
+        assertThat(untouchedUnver.isActive()).isTrue();
+
+        // 3. Legacy Kakao pending row (email_trust_version = NULL) matching verified email:
+        //    MUST be treated as untrusted -> independent email=NULL user
+        String legacyKakaoRawToken = "legacy-kakao-token-verified-match";
+        jdbcClient.sql("""
+                INSERT INTO pending_social_signups
+                    (token_hash, provider, provider_subject, email, email_verified, email_trust_version, display_name, expires_at)
+                VALUES
+                    (:h, 'kakao', 'k-legacy-1', 'legacy-verified@company.com', true, NULL, 'Legacy Kakao', clock_timestamp() + interval '10 minutes')
+                """)
+                .param("h", authCrypto.tokenDigest(legacyKakaoRawToken))
+                .update();
+
+        ResponseEntity<Map> legacyKakaoResp = completeSignup(legacyKakaoRawToken, "LegacyKakaoNew");
+        assertThat(legacyKakaoResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(((Map<String, Object>) legacyKakaoResp.getBody().get("user")).get("email")).isNull();
+
+        // 4. Legacy Apple pending row (email_trust_version = NULL, stored email_verified = true):
+        //    Apple trust criteria did NOT change -> still preserves email_verified=true (blocks with 409 & outboxes RT)
+        String legacyAppleRawToken = "legacy-apple-token-verified-match";
+        jdbcClient.sql("""
+                INSERT INTO pending_social_signups
+                    (token_hash, provider, provider_subject, email, email_verified, email_trust_version, provider_refresh_token, expires_at)
+                VALUES
+                    (:h, 'apple', 'a-legacy-1', 'legacy-verified@company.com', true, NULL, 'apple-legacy-rt', clock_timestamp() + interval '10 minutes')
+                """)
+                .param("h", authCrypto.tokenDigest(legacyAppleRawToken))
+                .update();
+
+        ResponseEntity<Map> legacyAppleResp = completeSignup(legacyAppleRawToken, "LegacyAppleNew");
+        assertThat(legacyAppleResp.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(errorCode(legacyAppleResp)).isEqualTo("account_exists_with_different_method");
+        assertThat(existingProviders(legacyAppleResp)).containsExactly("email");
+        assertThat(jdbcClient.sql("SELECT count(*) FROM provider_revoke_outbox WHERE token_value = 'apple-legacy-rt'")
+                .query(Long.class).single()).isEqualTo(1L);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void reclaimingUnverifiedEmailAccountAlsoReleasesItsNicknameForImmediateReuse() {
+        String googleRedirect = "http://localhost:8081/oauth/google/callback";
+
+        // 1. Unverified email account reserves both email and nickname "SameNickOwner"
+        postJson("/v1/auth/email/signup", Map.of(
+                "email", "samenick-reclaim@gmail.com",
+                "password", "StrongPassword2026!",
+                "nickname", "SameNickOwner"
+        ));
+        String squatterId = userRepository.findByEmail("samenick-reclaim@gmail.com").orElseThrow().getId();
+
+        // Third-party nickname to verify rollback when colliding with someone else's nickname
+        createVerifiedUserAndLogin("thirdparty@gmail.com", "ThirdPartyNick");
+
+        // 2. Trusted Google signup trying third-party nickname fails with 409 nickname_already_taken
+        //    and rolls back without touching the unverified account
+        when(oauthProviderClient.exchangeGoogle(eq("g-samenick-1"), eq(googleRedirect), isNull()))
+                .thenReturn(new SocialProfile("google", "g-samenick-sub", "samenick-reclaim@gmail.com", true, "Owner"));
+        ResponseEntity<Map> thirdPartyCollision = postJson("/v1/auth/oauth/google", Map.of(
+                "code", "g-samenick-1", "redirect_uri", googleRedirect, "nickname", "ThirdPartyNick"
+        ));
+        assertThat(thirdPartyCollision.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(errorCode(thirdPartyCollision)).isEqualTo("nickname_already_taken");
+        assertThat(userRepository.findById(squatterId).orElseThrow().getEmail()).isEqualTo("samenick-reclaim@gmail.com");
+        assertThat(userRepository.findById(squatterId).orElseThrow().getNickname()).isEqualTo("SameNickOwner");
+
+        // 3. Trusted Google signup choosing the EXACT same nickname "SameNickOwner" succeeds:
+        //    unverified row loses both email & nickname (tombstone ~...) and new social user gets "SameNickOwner"
+        ResponseEntity<Map> reclaimed = postJson("/v1/auth/oauth/google", Map.of(
+                "code", "g-samenick-1", "redirect_uri", googleRedirect, "nickname", "SameNickOwner"
+        ));
+        assertThat(reclaimed.getStatusCode()).isEqualTo(HttpStatus.OK);
+        Map<String, Object> newUser = (Map<String, Object>) reclaimed.getBody().get("user");
+        assertThat(newUser.get("id")).isNotEqualTo(squatterId);
+        assertThat(newUser.get("nickname")).isEqualTo("SameNickOwner");
+        assertThat(newUser.get("email")).isEqualTo("samenick-reclaim@gmail.com");
+
+        User released = userRepository.findById(squatterId).orElseThrow();
+        assertThat(released.getEmail()).isNull();
+        assertThat(released.getPasswordHash()).isNull();
+        assertThat(released.isActive()).isFalse();
+        assertThat(released.getNickname()).startsWith("~");
+        assertThat(released.getNicknameKey()).startsWith("~");
+
+        // 4. Apple direct signup with the SAME nickname as an unverified email account also passes preflight & succeeds
+        postJson("/v1/auth/email/signup", Map.of(
+                "email", "apple-samenick@gmail.com",
+                "password", "StrongPassword2026!",
+                "nickname", "AppleSameNick"
+        ));
+        String appleSquatterId = userRepository.findByEmail("apple-samenick@gmail.com").orElseThrow().getId();
+        String appleToken = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImFzbjEifQ.payload.signature";
+        String appleNonce = "raw-nonce-applesamenick1";
+        when(oauthProviderClient.verifyAppleIdentityToken(eq(appleToken), eq(appleNonce), isNull()))
+                .thenReturn(new SocialProfile("apple", "apple-samenick-sub", "apple-samenick@gmail.com", true, null));
+        when(oauthProviderClient.exchangeAppleCode(eq("apple-samenick-code"), eq("apple-samenick-sub")))
+                .thenReturn("apple-samenick-rt");
+
+        ResponseEntity<Map> appleReclaimed = postJson("/v1/auth/oauth/apple", Map.of(
+                "identity_token", appleToken,
+                "authorization_code", "apple-samenick-code",
+                "nonce", appleNonce,
+                "nickname", "AppleSameNick"
+        ));
+        assertThat(appleReclaimed.getStatusCode()).isEqualTo(HttpStatus.OK);
+        Map<String, Object> appleUser = (Map<String, Object>) appleReclaimed.getBody().get("user");
+        assertThat(appleUser.get("id")).isNotEqualTo(appleSquatterId);
+        assertThat(appleUser.get("nickname")).isEqualTo("AppleSameNick");
+        assertThat(userRepository.findById(appleSquatterId).orElseThrow().getNickname()).startsWith("~");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void socialLoginWithSameEmailDuringAccountDeletionHandlesRollbackCommitAndConcurrentRace() throws Exception {
+        String kakaoRedirect = "http://localhost:8081/oauth/kakao/callback";
+
+        // 1. Account deletion paused mid-revoke -> ROLLS BACK (503) -> waiting Kakao login with same email gets 409 ["apple"]
+        Map<String, Object> rbUser = createVerifiedUserAndLogin("mid-del-rb@example.com", "MidDelRollback");
+        String rbUserId = (String) ((Map<String, Object>) rbUser.get("user")).get("id");
+        String rbAccess = (String) rbUser.get("access_token");
+        socialAccountRepository.saveAndFlush(new SocialAccount(rbUserId, "apple", "apple-mid-rb", "mid-del-rb@example.com", "rt-mid-rb"));
+
+        CountDownLatch rbEntered = new CountDownLatch(1);
+        CountDownLatch rbRelease = new CountDownLatch(1);
+        doAnswer(inv -> {
+            rbEntered.countDown();
+            rbRelease.await(5, TimeUnit.SECONDS);
+            throw new ProviderRevokeException("apple temp down", "apple", "http_error", 503, false);
+        }).when(oauthProviderClient).revokeAppleToken("rt-mid-rb");
+        when(oauthProviderClient.exchangeKakao(eq("k-mid-rb"), eq(kakaoRedirect), isNull()))
+                .thenReturn(new SocialProfile("kakao", "kakao-mid-rb", "mid-del-rb@example.com", true, "KakaoRb"));
+
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            Future<ResponseEntity<Map>> delFuture = pool.submit(() -> deleteWithBearer("/v1/auth/me", rbAccess));
+            assertThat(rbEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            Future<ResponseEntity<Map>> kakaoFuture = pool.submit(() -> postJson("/v1/auth/oauth/kakao", Map.of(
+                    "redirect_uri", kakaoRedirect, "code", "k-mid-rb", "nickname", "KakaoAfterRb"
+            )));
+            Thread.sleep(150);
+            rbRelease.countDown();
+
+            ResponseEntity<Map> delResp = delFuture.get(10, TimeUnit.SECONDS);
+            ResponseEntity<Map> kakaoResp = kakaoFuture.get(10, TimeUnit.SECONDS);
+            assertThat(delResp.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+            assertThat(kakaoResp.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+            assertThat(errorCode(kakaoResp)).isEqualTo("account_exists_with_different_method");
+            assertThat(existingProviders(kakaoResp)).containsExactly("apple", "email");
+            assertThat(socialAccountRepository.findByProviderAndProviderSubject("kakao", "kakao-mid-rb")).isEmpty();
+        }
+
+        // 2. Account deletion paused mid-revoke -> COMMITS (204) -> waiting Kakao login with same email succeeds as new account
+        reset(oauthProviderClient);
+        Map<String, Object> okUser = createVerifiedUserAndLogin("mid-del-ok@example.com", "MidDelCommit");
+        String okUserId = (String) ((Map<String, Object>) okUser.get("user")).get("id");
+        String okAccess = (String) okUser.get("access_token");
+        socialAccountRepository.saveAndFlush(new SocialAccount(okUserId, "apple", "apple-mid-ok", "mid-del-ok@example.com", "rt-mid-ok"));
+
+        CountDownLatch okEntered = new CountDownLatch(1);
+        CountDownLatch okRelease = new CountDownLatch(1);
+        doAnswer(inv -> {
+            okEntered.countDown();
+            okRelease.await(5, TimeUnit.SECONDS);
+            return null;
+        }).when(oauthProviderClient).revokeAppleToken("rt-mid-ok");
+        when(oauthProviderClient.exchangeKakao(eq("k-mid-ok"), eq(kakaoRedirect), isNull()))
+                .thenReturn(new SocialProfile("kakao", "kakao-mid-ok", "mid-del-ok@example.com", true, "KakaoOk"));
+
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            Future<ResponseEntity<Void>> delFuture = pool.submit(() -> deleteWithBearerNoBody("/v1/auth/me", okAccess));
+            assertThat(okEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            Future<ResponseEntity<Map>> kakaoFuture = pool.submit(() -> postJson("/v1/auth/oauth/kakao", Map.of(
+                    "redirect_uri", kakaoRedirect, "code", "k-mid-ok", "nickname", "KakaoAfterDel"
+            )));
+            Thread.sleep(150);
+            okRelease.countDown();
+
+            ResponseEntity<Void> delResp = delFuture.get(10, TimeUnit.SECONDS);
+            ResponseEntity<Map> kakaoResp = kakaoFuture.get(10, TimeUnit.SECONDS);
+            assertThat(delResp.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
+            assertThat(kakaoResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+            String newUserId = (String) ((Map<String, Object>) kakaoResp.getBody().get("user")).get("id");
+            assertThat(newUserId).isNotEqualTo(okUserId);
+            assertThat(userRepository.findById(okUserId)).isEmpty();
+        }
+
+        // 3. Repeated simultaneous race: deleteAccount vs same-email social login never deadlocks and never auto-links
+        for (int i = 0; i < 5; i++) {
+            reset(oauthProviderClient);
+            String email = "conflict-race-" + i + "@example.com";
+            String kakaoSub = "kakao-conflict-race-" + i;
+            Map<String, Object> tokens = createVerifiedUserAndLogin(email, "ConflictRace_" + i);
             String userId = (String) ((Map<String, Object>) tokens.get("user")).get("id");
             String accessToken = (String) tokens.get("access_token");
 
             String kakaoCode = "k-race-code-" + i;
-            when(oauthProviderClient.exchangeKakao(eq(kakaoCode), eq(redirect), isNull()))
+            when(oauthProviderClient.exchangeKakao(eq(kakaoCode), eq(kakaoRedirect), isNull()))
                     .thenReturn(new SocialProfile("kakao", kakaoSub, email, true, "KakaoRace"));
 
             try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
@@ -1253,25 +1960,26 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
                     start.await();
                     return deleteWithBearerNoBody("/v1/auth/me", accessToken);
                 });
-                Future<ResponseEntity<Map>> linkFuture = pool.submit(() -> {
+                Future<ResponseEntity<Map>> socialFuture = pool.submit(() -> {
                     start.await();
                     return postJson("/v1/auth/oauth/kakao", Map.of(
-                            "redirect_uri", redirect,
+                            "redirect_uri", kakaoRedirect,
                             "code", kakaoCode
                     ));
                 });
                 start.countDown();
                 ResponseEntity<Void> delResp = delFuture.get(10, TimeUnit.SECONDS);
-                ResponseEntity<Map> linkResp = linkFuture.get(10, TimeUnit.SECONDS);
+                ResponseEntity<Map> socialResp = socialFuture.get(10, TimeUnit.SECONDS);
 
                 assertThat(delResp.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
-                assertThat(linkResp.getStatusCode()).isIn(HttpStatus.OK, HttpStatus.UNPROCESSABLE_ENTITY);
-                if (linkResp.getStatusCode() == HttpStatus.OK) {
-                    // Kakao linked before deleteAccount committed -> deleteAccount re-checked and MUST have unlinked Kakao
-                    verify(oauthProviderClient).unlinkKakaoUser(kakaoSub);
+                assertThat(socialResp.getStatusCode()).isIn(HttpStatus.CONFLICT, HttpStatus.UNPROCESSABLE_ENTITY);
+                if (socialResp.getStatusCode() == HttpStatus.CONFLICT) {
+                    assertThat(errorCode(socialResp)).isEqualTo("account_exists_with_different_method");
+                    assertThat(existingProviders(socialResp)).containsExactly("email");
                 }
             }
             assertThat(userRepository.findById(userId)).isEmpty();
+            assertThat(socialAccountRepository.findByProviderAndProviderSubject("kakao", kakaoSub)).isEmpty();
         }
     }
 
@@ -1374,6 +2082,17 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
     private void assertInvalidSignupToken(ResponseEntity<Map> response) {
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(errorCode(response)).isEqualTo("invalid_or_expired_signup_token");
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<String> existingProviders(ResponseEntity<Map> response) {
+        Map<String, Object> body = response.getBody();
+        assertThat(body).isNotNull();
+        Map<String, Object> error = (Map<String, Object>) body.get("error");
+        assertThat(error).isNotNull();
+        Object providers = error.get("existing_providers");
+        assertThat(providers).isInstanceOf(List.class);
+        return (List<String>) providers;
     }
 
     private String errorCode(ResponseEntity<Map> response) {

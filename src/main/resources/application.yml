@@ -90,6 +90,8 @@ logging:
     # OAuth 폼 본문(client_secret, authorization code, Apple refresh token)이 DEBUG 로그에 노출되지 않도록 고정
     org.springframework.web.client: INFO
     org.springframework.http.converter.FormHttpMessageConverter: INFO
+    # PostgreSQL unique 제약 충돌 시 DETAIL(email 등 PII)이 Hibernate SqlExceptionHelper 로그에 남지 않도록 차단
+    org.hibernate.engine.jdbc.spi.SqlExceptionHelper: OFF
 
 app:
   env: ${APP_ENV:development}

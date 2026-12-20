@@ -146,11 +146,17 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
         if (!hasText(subject)) {
             throw new OAuthExchangeException("Google profile missing subject", "userinfo", "missing_subject", null);
         }
+        String email = textOrNull(profile, "email");
+        boolean trustedEmail = isTrustedGoogleEmail(
+                email,
+                profile.path("email_verified").asBoolean(false),
+                textOrNull(profile, "hd")
+        );
         return new SocialProfile(
                 "google",
                 subject,
-                textOrNull(profile, "email"),
-                profile.path("email_verified").asBoolean(false),
+                email,
+                trustedEmail,
                 textOrNull(profile, "name")
         );
     }
@@ -184,14 +190,18 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
             throw new OAuthExchangeException("Kakao profile missing id", "userinfo", "missing_subject", null);
         }
         JsonNode account = profile.path("kakao_account");
-        boolean emailVerified = account.path("is_email_valid").asBoolean(false)
-                && account.path("is_email_verified").asBoolean(false);
+        String email = textOrNull(account, "email");
+        boolean trustedEmail = isTrustedKakaoEmail(
+                email,
+                account.path("is_email_valid").asBoolean(false),
+                account.path("is_email_verified").asBoolean(false)
+        );
         String nickname = textOrNull(account.path("profile"), "nickname");
         return new SocialProfile(
                 "kakao",
                 idNode.asText(),
-                textOrNull(account, "email"),
-                emailVerified,
+                email,
+                trustedEmail,
                 nickname
         );
     }
@@ -656,6 +666,46 @@ public class HttpOAuthProviderClient implements OAuthProviderClient {
         }
         String text = value.asText();
         return text.isEmpty() ? null : text;
+    }
+
+    /**
+     * Google이 현재 시점의 메일함 소유권을 보장하는 주소만 신뢰한다:
+     * {@code email_verified=true}이면서 {@code @gmail.com}이거나, Google Workspace {@code hd} 클레임이
+     * 이메일 도메인과 일치하는 경우에만 {@code true}를 반환한다.
+     */
+    static boolean isTrustedGoogleEmail(String email, boolean rawEmailVerified, String hostedDomain) {
+        if (!rawEmailVerified || !hasText(email)) {
+            return false;
+        }
+        String domain = extractEmailDomain(email);
+        if (domain == null) {
+            return false;
+        }
+        if ("gmail.com".equals(domain)) {
+            return true;
+        }
+        return hasText(hostedDomain) && domain.equals(hostedDomain.strip().toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * Kakao 계정은 외부 도메인 이메일도 등록 가능하며 최초 인증 이후 외부 메일함의 현재 소유권을
+     * Kakao가 통제하지 않으므로, {@code is_email_valid && is_email_verified}이면서 Kakao가 직접
+     * 1:1 발급·운영하는 {@code @kakao.com} 주소만 신뢰한다.
+     */
+    static boolean isTrustedKakaoEmail(String email, boolean isEmailValid, boolean isEmailVerified) {
+        if (!isEmailValid || !isEmailVerified || !hasText(email)) {
+            return false;
+        }
+        return "kakao.com".equals(extractEmailDomain(email));
+    }
+
+    private static String extractEmailDomain(String email) {
+        String normalized = email.strip().toLowerCase(Locale.ROOT);
+        int at = normalized.lastIndexOf('@');
+        if (at <= 0 || at == normalized.length() - 1) {
+            return null;
+        }
+        return normalized.substring(at + 1);
     }
 
     private static boolean hasText(String s) {

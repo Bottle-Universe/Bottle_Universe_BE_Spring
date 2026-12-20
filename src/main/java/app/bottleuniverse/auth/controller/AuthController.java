@@ -2,6 +2,7 @@ package app.bottleuniverse.auth.controller;
 
 import app.bottleuniverse.auth.dto.AuthDtos;
 import app.bottleuniverse.auth.security.AuthenticatedUser;
+import app.bottleuniverse.auth.service.AccountExistsWithDifferentMethodException;
 import app.bottleuniverse.auth.service.AuthService;
 import app.bottleuniverse.auth.service.SocialSignupRequiredException;
 import app.bottleuniverse.common.error.ErrorResponse;
@@ -81,6 +82,15 @@ public class AuthController {
         return ResponseEntity.status(exception.errorCode().status())
                 .cacheControl(CacheControl.noStore())
                 .body(ErrorResponse.signupRequired(exception.signupToken()));
+    }
+
+    @ExceptionHandler(AccountExistsWithDifferentMethodException.class)
+    public ResponseEntity<ErrorResponse> handleAccountExistsWithDifferentMethod(
+            AccountExistsWithDifferentMethodException exception
+    ) {
+        return ResponseEntity.status(exception.errorCode().status())
+                .cacheControl(CacheControl.noStore())
+                .body(ErrorResponse.accountExistsWithDifferentMethod(exception.existingProviders()));
     }
 
     @PostMapping("/refresh")

@@ -46,6 +46,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -53,6 +54,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 /**
  * 이메일·Google/Kakao OAuth·JWT·Refresh Session Family 인증 핵심 서비스.
@@ -61,7 +63,8 @@ import java.util.concurrent.TimeoutException;
  *   <li>외부 I/O(SMTP, OAuth 코드 교환)는 DB 트랜잭션 경계 밖에서 실행</li>
  *   <li>동시 Refresh 경합은 {@code FOR UPDATE} + Grace Window(기본 5초)로 승자 토큰을 보호하고,
  *       Grace 이후 재사용만 커넥션 1개 분리 트랜잭션으로 패밀리 전체 폐기</li>
- *   <li>미인증 이메일 계정에 소셜 자동 연결 시 기존 비밀번호 해시를 무효화해 Pre-Account Takeover 차단</li>
+ *   <li>새 소셜 로그인에서 {@code (provider, provider_subject)}가 미연결이면 이메일 일치만으로 기존 계정에
+ *       자동 연결하지 않고 {@code 409 account_exists_with_different_method}(기존 가입 수단 종류만 포함)를 반환</li>
  *   <li>로그인·재발송에 정규화 이메일 해시 단위 Redis Rate Limit 이중 적용</li>
  * </ul>
  */
@@ -134,9 +137,13 @@ public class AuthService {
         record Rejected(ErrorCode errorCode) implements RefreshOutcome {}
     }
 
-    private sealed interface SocialLoginOutcome permits SocialLoginOutcome.Authenticated, SocialLoginOutcome.SignupRequired {
+    private sealed interface SocialLoginOutcome permits
+            SocialLoginOutcome.Authenticated,
+            SocialLoginOutcome.SignupRequired,
+            SocialLoginOutcome.EmailConflict {
         record Authenticated(AuthDtos.TokenResponse tokens) implements SocialLoginOutcome {}
         record SignupRequired(String signupToken) implements SocialLoginOutcome {}
+        record EmailConflict(List<String> existingProviders) implements SocialLoginOutcome {}
     }
 
     private record SocialIdentityKey(String provider, String subject) implements Comparable<SocialIdentityKey> {
@@ -157,39 +164,41 @@ public class AuthService {
         AuthCrypto.NormalizedNickname nickname = authCrypto.normalizeNickname(request.nickname());
         String passwordHash = authCrypto.hashPassword(request.password());
 
-        String rawToken;
-        try {
-            rawToken = transactionTemplate.execute(status -> {
-                if (userRepository.findByEmail(normalizedEmail).isPresent()) {
-                    throw new ApiException(ErrorCode.EMAIL_ALREADY_REGISTERED);
-                }
-                if (userRepository.existsByNicknameKey(nickname.key())) {
-                    throw new ApiException(ErrorCode.NICKNAME_ALREADY_TAKEN);
-                }
-                User user = User.createEmailUser(
-                        normalizedEmail,
-                        passwordHash,
-                        nickname.value(),
-                        nickname.key(),
-                        request.displayName()
-                );
-                userRepository.saveAndFlush(user);
-
-                String token = authCrypto.generateOpaqueToken();
-                OffsetDateTime expiresAt = nowUtc().plusHours(authProperties.getEmailVerificationHours());
-                emailVerificationRepository.save(new EmailVerification(
-                        user.getId(),
-                        authCrypto.tokenDigest(token),
-                        expiresAt
-                ));
-                return token;
-            });
-        } catch (DataIntegrityViolationException ex) {
+        String rawToken = transactionTemplate.execute(status -> {
+            if (userRepository.findByEmail(normalizedEmail).isPresent()) {
+                throw new ApiException(ErrorCode.EMAIL_ALREADY_REGISTERED);
+            }
             if (userRepository.existsByNicknameKey(nickname.key())) {
                 throw new ApiException(ErrorCode.NICKNAME_ALREADY_TAKEN);
             }
-            throw new ApiException(ErrorCode.EMAIL_ALREADY_REGISTERED);
-        }
+            String userId = UUID.randomUUID().toString();
+            OffsetDateTime now = nowUtc();
+            boolean inserted = insertUserIfAbsent(
+                    userId,
+                    normalizedEmail,
+                    passwordHash,
+                    truncateDisplayName(request.displayName()),
+                    nickname.value(),
+                    nickname.key(),
+                    false,
+                    now
+            );
+            if (!inserted) {
+                if (userRepository.existsByNicknameKey(nickname.key())) {
+                    throw new ApiException(ErrorCode.NICKNAME_ALREADY_TAKEN);
+                }
+                throw new ApiException(ErrorCode.EMAIL_ALREADY_REGISTERED);
+            }
+
+            String token = authCrypto.generateOpaqueToken();
+            OffsetDateTime expiresAt = now.plusHours(authProperties.getEmailVerificationHours());
+            emailVerificationRepository.save(new EmailVerification(
+                    userId,
+                    authCrypto.tokenDigest(token),
+                    expiresAt
+            ));
+            return token;
+        });
 
         verificationMailer.sendVerificationEmail(normalizedEmail, rawToken);
     }
@@ -426,19 +435,49 @@ public class AuthService {
 
     public AuthDtos.TokenResponse completeSocialSignup(AuthDtos.OAuthCompleteRequest request) {
         String digest = authCrypto.tokenDigest(request.signupToken());
+        SocialLoginOutcome outcome;
         try {
-            SocialLoginOutcome outcome = transactionTemplate.execute(status -> {
+            outcome = transactionTemplate.execute(status -> {
                 SocialProfile profile = lockAndConsumeSignupToken(digest);
                 String nickname = authCrypto.normalizeNickname(request.nickname()).value();
-                return authenticateOrRegisterSocial(profile, nickname, false);
+                return executeCompleteWithConflictOutbox(
+                        profile,
+                        () -> authenticateOrRegisterSocial(profile, nickname, false)
+                );
             });
-            if (outcome instanceof SocialLoginOutcome.Authenticated(AuthDtos.TokenResponse tokens)) {
-                return tokens;
-            }
-            throw new ApiException(ErrorCode.NICKNAME_REQUIRED);
         } catch (DataIntegrityViolationException ex) {
-            return transactionTemplate.execute(status ->
-                    recoverSocialIntegrityConflict(lockAndConsumeSignupToken(digest), request.nickname()));
+            outcome = transactionTemplate.execute(status -> {
+                SocialProfile profile = lockAndConsumeSignupToken(digest);
+                return executeCompleteWithConflictOutbox(
+                        profile,
+                        () -> new SocialLoginOutcome.Authenticated(recoverSocialIntegrityConflict(profile, request.nickname()))
+                );
+            });
+        }
+        if (outcome instanceof SocialLoginOutcome.Authenticated(AuthDtos.TokenResponse tokens)) {
+            return tokens;
+        }
+        if (outcome instanceof SocialLoginOutcome.EmailConflict(List<String> existingProviders)) {
+            throw new AccountExistsWithDifferentMethodException(existingProviders);
+        }
+        throw new ApiException(ErrorCode.NICKNAME_REQUIRED);
+    }
+
+    private SocialLoginOutcome executeCompleteWithConflictOutbox(
+            SocialProfile profile,
+            Supplier<SocialLoginOutcome> action
+    ) {
+        try {
+            return action.get();
+        } catch (AccountExistsWithDifferentMethodException conflict) {
+            // Terminal email conflict: keep the consumed pending_social_signups row deleted and
+            // atomically enqueue any Apple refresh token into provider_revoke_outbox in this transaction.
+            if ("apple".equals(profile.provider())
+                    && profile.providerRefreshToken() != null
+                    && !profile.providerRefreshToken().isBlank()) {
+                providerRevokeOutboxRepository.enqueueAppleRevoke(profile.providerRefreshToken());
+            }
+            return new SocialLoginOutcome.EmailConflict(conflict.existingProviders());
         }
     }
 
@@ -651,36 +690,56 @@ public class AuthService {
     }
 
     private boolean preflightSocialLogin(SocialProfile profile, String requestedNickname) {
-        Optional<SocialAccount> existingSocial = socialAccountRepository
-                .findByProviderAndProviderSubject(profile.provider(), profile.subject());
-        if (existingSocial.isPresent()) {
-            User user = userRepository.findById(existingSocial.get().getUserId()).orElse(null);
-            if (user == null || !user.isActive()) {
-                throw new ApiException(ErrorCode.USER_UNAVAILABLE);
-            }
-            return true;
-        }
+        int lockTimeoutMs = Math.max(100, authProperties.getAccountDeletion().getLockTimeoutMs());
+        try {
+            Boolean existing = transactionTemplate.execute(status -> {
+                jdbcClient.sql("SET LOCAL lock_timeout = '" + lockTimeoutMs + "ms'").update();
 
-        String providerEmail = profile.email() != null ? authCrypto.normalizeEmail(profile.email()) : null;
-        String trustedEmail = profile.emailVerified() ? providerEmail : null;
-        if (trustedEmail != null) {
-            Optional<User> existingByEmail = userRepository.findByEmail(trustedEmail);
-            if (existingByEmail.isPresent()) {
-                if (!existingByEmail.get().isActive()) {
-                    throw new ApiException(ErrorCode.USER_UNAVAILABLE);
+                Optional<SocialAccount> existingSocial = socialAccountRepository
+                        .findByProviderAndProviderSubject(profile.provider(), profile.subject());
+                if (existingSocial.isPresent()) {
+                    User user = userRepository.findForUpdateById(existingSocial.get().getUserId()).orElse(null);
+                    if (user == null || !user.isActive()) {
+                        throw new ApiException(ErrorCode.USER_UNAVAILABLE);
+                    }
+                    return true;
                 }
-                return true;
-            }
-        }
 
-        if (requestedNickname == null || requestedNickname.isBlank()) {
-            return false;
+                String providerEmail = profile.email() != null ? authCrypto.normalizeEmail(profile.email()) : null;
+                String trustedEmail = profile.emailVerified() ? providerEmail : null;
+                String reclaimableNicknameKey = null;
+                if (trustedEmail != null) {
+                    // Wait for any in-flight account deletion (bounded by lock_timeout) so a user re-registering
+                    // right as deletion commits does not receive a spurious 409 before Apple code exchange.
+                    Optional<User> existingByEmail = userRepository.findForUpdateByEmail(trustedEmail);
+                    if (existingByEmail.isPresent()) {
+                        if (!isReclaimableUnverifiedEmailAccount(existingByEmail.get())) {
+                            throw new AccountExistsWithDifferentMethodException(resolveExistingAuthMethods(existingByEmail.get()));
+                        }
+                        reclaimableNicknameKey = existingByEmail.get().getNicknameKey();
+                    }
+                }
+
+                if (requestedNickname == null || requestedNickname.isBlank()) {
+                    return false;
+                }
+                AuthCrypto.NormalizedNickname normalized = authCrypto.normalizeNickname(requestedNickname);
+                if (!normalized.key().equals(reclaimableNicknameKey)
+                        && userRepository.existsByNicknameKey(normalized.key())) {
+                    throw new ApiException(ErrorCode.NICKNAME_ALREADY_TAKEN);
+                }
+                return false;
+            });
+            return Boolean.TRUE.equals(existing);
+        } catch (RuntimeException ex) {
+            if (isLockTimeoutException(ex)) {
+                // Never synthesize 409 on lock_timeout: the locked row may belong to this exact (provider, subject)
+                // or to an account currently completing deletion. Return retryable 503 without burning Apple's code.
+                log.warn("Preflight social login lock_timeout provider={}", profile.provider());
+                throw new ApiException(ErrorCode.AUTH_TEMPORARILY_UNAVAILABLE);
+            }
+            throw ex;
         }
-        AuthCrypto.NormalizedNickname normalized = authCrypto.normalizeNickname(requestedNickname);
-        if (userRepository.existsByNicknameKey(normalized.key())) {
-            throw new ApiException(ErrorCode.NICKNAME_ALREADY_TAKEN);
-        }
-        return false;
     }
 
     public AuthDtos.TokenResponse refresh(AuthDtos.RefreshRequest request) {
@@ -807,68 +866,227 @@ public class AuthService {
 
         String providerEmail = profile.email() != null ? authCrypto.normalizeEmail(profile.email()) : null;
         String trustedEmail = profile.emailVerified() ? providerEmail : null;
-        User user = trustedEmail != null ? userRepository.findForUpdateByEmail(trustedEmail).orElse(null) : null;
-
-        if (user == null) {
-            if (expectedExistingAccount) {
-                // Existing account vanished (e.g. concurrently deleted during Apple code exchange).
-                // Refuse to silently convert this login into a pending signup so the Apple token is revoked/outboxed.
-                throw new ApiException(ErrorCode.USER_UNAVAILABLE);
+        User existingByEmail = trustedEmail != null ? userRepository.findForUpdateByEmail(trustedEmail).orElse(null) : null;
+        boolean reclaimableUnverified = false;
+        if (existingByEmail != null) {
+            if (isReclaimableUnverifiedEmailAccount(existingByEmail)) {
+                reclaimableUnverified = true;
+            } else {
+                // Never auto-link a new (provider, subject) solely by matching email, even when the provider asserts
+                // email_verified=true. Return 409 with existing provider types only (no PII).
+                throw new AccountExistsWithDifferentMethodException(resolveExistingAuthMethods(existingByEmail));
             }
-            if (requestedNickname == null || requestedNickname.isBlank()) {
-                String token = authCrypto.generateOpaqueToken();
-                socialSignupRepository.save(authCrypto.tokenDigest(token), profile);
-                return new SocialLoginOutcome.SignupRequired(token);
-            }
-            AuthCrypto.NormalizedNickname normalized = authCrypto.normalizeNickname(requestedNickname);
-            if (userRepository.existsByNicknameKey(normalized.key())) {
-                Optional<SocialAccount> raceWinner = socialAccountRepository
-                        .findByProviderAndProviderSubject(profile.provider(), profile.subject());
-                if (raceWinner.isPresent()) {
-                    User winner = userRepository.findForUpdateById(raceWinner.get().getUserId()).orElse(null);
-                    if (winner == null || !winner.isActive()) {
-                        throw new ApiException(ErrorCode.USER_UNAVAILABLE);
-                    }
-                    if (profile.providerRefreshToken() != null && !profile.providerRefreshToken().isBlank()) {
-                        raceWinner.get().setProviderRefreshToken(profile.providerRefreshToken());
-                        socialAccountRepository.saveAndFlush(raceWinner.get());
-                    }
-                    return new SocialLoginOutcome.Authenticated(issueNewSessionTokens(winner, nowUtc()));
-                }
-                throw new ApiException(ErrorCode.NICKNAME_ALREADY_TAKEN);
-            }
-            String safeDisplayName = truncateDisplayName(profile.displayName());
-            user = User.createSocialUser(trustedEmail, normalized.value(), normalized.key(), safeDisplayName);
-            userRepository.saveAndFlush(user);
-        } else {
-            if (!user.isActive()) {
-                throw new ApiException(ErrorCode.USER_UNAVAILABLE);
-            }
-            // Pre-account takeover defense: if an attacker pre-registered an unverified email/password
-            // account, scrub the unverified password and any pending tokens/sessions before linking.
-            if (!user.isEmailVerified() && user.getPasswordHash() != null) {
-                OffsetDateTime now = nowUtc();
-                user.clearPasswordHash();
-                emailVerificationRepository.invalidateUnusedByUserId(user.getId(), now);
-                refreshSessionRepository.revokeActiveByUserId(user.getId(), now);
-                log.warn("security.pre_account_takeover_mitigated user_id={} provider={}", user.getId(), profile.provider());
-            }
-            user.setEmailVerified(true);
-            String safeDisplayName = truncateDisplayName(profile.displayName());
-            if ((user.getDisplayName() == null || user.getDisplayName().isBlank()) && safeDisplayName != null) {
-                user.setDisplayName(safeDisplayName);
-            }
-            userRepository.saveAndFlush(user);
         }
 
-        socialAccountRepository.saveAndFlush(new SocialAccount(
-                user.getId(),
+        if (expectedExistingAccount) {
+            // Existing account vanished (e.g. concurrently deleted during Apple code exchange).
+            // Refuse to silently convert this login into a pending signup so the Apple token is revoked/outboxed.
+            throw new ApiException(ErrorCode.USER_UNAVAILABLE);
+        }
+        if (requestedNickname == null || requestedNickname.isBlank()) {
+            String token = authCrypto.generateOpaqueToken();
+            socialSignupRepository.save(authCrypto.tokenDigest(token), profile);
+            return new SocialLoginOutcome.SignupRequired(token);
+        }
+        AuthCrypto.NormalizedNickname normalized = authCrypto.normalizeNickname(requestedNickname);
+        if (reclaimableUnverified) {
+            // Release email AND nickname reservation BEFORE nickname uniqueness check so the legitimate
+            // owner can register with the exact same nickname. If a third party owns the nickname,
+            // throwing NICKNAME_ALREADY_TAKEN rolls back this transaction cleanly.
+            releaseUnverifiedEmailReservation(existingByEmail, profile.provider());
+        }
+        if (userRepository.existsByNicknameKey(normalized.key())) {
+            Optional<SocialAccount> raceWinner = socialAccountRepository
+                    .findByProviderAndProviderSubject(profile.provider(), profile.subject());
+            if (raceWinner.isPresent()) {
+                User winner = userRepository.findForUpdateById(raceWinner.get().getUserId()).orElse(null);
+                if (winner == null || !winner.isActive()) {
+                    throw new ApiException(ErrorCode.USER_UNAVAILABLE);
+                }
+                if (profile.providerRefreshToken() != null && !profile.providerRefreshToken().isBlank()) {
+                    raceWinner.get().setProviderRefreshToken(profile.providerRefreshToken());
+                    socialAccountRepository.saveAndFlush(raceWinner.get());
+                }
+                return new SocialLoginOutcome.Authenticated(issueNewSessionTokens(winner, nowUtc()));
+            }
+            throw new ApiException(ErrorCode.NICKNAME_ALREADY_TAKEN);
+        }
+
+        String safeDisplayName = truncateDisplayName(profile.displayName());
+        String newUserId = insertSocialUserResolvingConflicts(
+                profile,
+                trustedEmail,
+                normalized,
+                safeDisplayName
+        );
+        if (newUserId == null) {
+            // Another request with the same (provider, subject) won the race and created the user.
+            SocialAccount winnerSocial = socialAccountRepository
+                    .findByProviderAndProviderSubject(profile.provider(), profile.subject())
+                    .orElseThrow(() -> new ApiException(ErrorCode.SOCIAL_ACCOUNT_CONFLICT));
+            User winner = userRepository.findForUpdateById(winnerSocial.getUserId()).orElse(null);
+            if (winner == null || !winner.isActive()) {
+                throw new ApiException(ErrorCode.USER_UNAVAILABLE);
+            }
+            return new SocialLoginOutcome.Authenticated(issueNewSessionTokens(winner, nowUtc()));
+        }
+
+        boolean socialInserted = insertSocialAccountIfAbsent(
+                newUserId,
                 profile.provider(),
                 profile.subject(),
                 providerEmail,
-                profile.providerRefreshToken()
-        ));
-        return new SocialLoginOutcome.Authenticated(issueNewSessionTokens(user, nowUtc()));
+                profile.providerRefreshToken(),
+                nowUtc()
+        );
+        if (!socialInserted) {
+            throw new ApiException(ErrorCode.SOCIAL_ACCOUNT_CONFLICT);
+        }
+        User createdUser = userRepository.findById(newUserId)
+                .orElseThrow(() -> new ApiException(ErrorCode.SOCIAL_ACCOUNT_CONFLICT));
+        return new SocialLoginOutcome.Authenticated(issueNewSessionTokens(createdUser, nowUtc()));
+    }
+
+    /**
+     * {@code INSERT ... ON CONFLICT DO NOTHING}로 사용자 행을 생성해 동시 가입 경합 시
+     * PostgreSQL unique 예외 및 Hibernate {@code SqlExceptionHelper} 로그(이메일 PII 포함)를 원천 차단한다.
+     *
+     * @return 새로 생성된 {@code user_id}, 또는 동일 {@code (provider, subject)}가 이미 승리한 경우 {@code null}
+     */
+    private String insertSocialUserResolvingConflicts(
+            SocialProfile profile,
+            String trustedEmail,
+            AuthCrypto.NormalizedNickname normalizedNickname,
+            String safeDisplayName
+    ) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            String candidateId = UUID.randomUUID().toString();
+            OffsetDateTime now = nowUtc();
+            boolean inserted = insertUserIfAbsent(
+                    candidateId,
+                    trustedEmail,
+                    null,
+                    safeDisplayName,
+                    normalizedNickname.value(),
+                    normalizedNickname.key(),
+                    trustedEmail != null,
+                    now
+            );
+            if (inserted) {
+                return candidateId;
+            }
+
+            if (socialAccountRepository.findByProviderAndProviderSubject(profile.provider(), profile.subject()).isPresent()) {
+                return null;
+            }
+            if (trustedEmail != null) {
+                Optional<User> conflictingByEmail = userRepository.findForUpdateByEmail(trustedEmail);
+                if (conflictingByEmail.isPresent()) {
+                    if (attempt == 0 && isReclaimableUnverifiedEmailAccount(conflictingByEmail.get())) {
+                        releaseUnverifiedEmailReservation(conflictingByEmail.get(), profile.provider());
+                        continue;
+                    }
+                    throw new AccountExistsWithDifferentMethodException(resolveExistingAuthMethods(conflictingByEmail.get()));
+                }
+            }
+            if (userRepository.existsByNicknameKey(normalizedNickname.key())) {
+                throw new ApiException(ErrorCode.NICKNAME_ALREADY_TAKEN);
+            }
+            throw new ApiException(ErrorCode.SOCIAL_ACCOUNT_CONFLICT);
+        }
+        throw new ApiException(ErrorCode.SOCIAL_ACCOUNT_CONFLICT);
+    }
+
+    private boolean insertUserIfAbsent(
+            String id,
+            String email,
+            String passwordHash,
+            String displayName,
+            String nickname,
+            String nicknameKey,
+            boolean emailVerified,
+            OffsetDateTime now
+    ) {
+        return jdbcClient.sql("""
+                INSERT INTO users
+                    (id, email, password_hash, display_name, nickname, nickname_key,
+                     is_email_verified, is_active, created_at, updated_at)
+                VALUES
+                    (:id, :email, :passwordHash, :displayName, :nickname, :nicknameKey,
+                     :emailVerified, true, :createdAt, :updatedAt)
+                ON CONFLICT DO NOTHING
+                RETURNING id
+                """)
+                .param("id", id)
+                .param("email", email)
+                .param("passwordHash", passwordHash)
+                .param("displayName", displayName)
+                .param("nickname", nickname)
+                .param("nicknameKey", nicknameKey)
+                .param("emailVerified", emailVerified)
+                .param("createdAt", now)
+                .param("updatedAt", now)
+                .query(String.class)
+                .optional()
+                .isPresent();
+    }
+
+    private boolean insertSocialAccountIfAbsent(
+            String userId,
+            String provider,
+            String providerSubject,
+            String providerEmail,
+            String providerRefreshToken,
+            OffsetDateTime now
+    ) {
+        return jdbcClient.sql("""
+                INSERT INTO social_accounts
+                    (id, user_id, provider, provider_subject, email, provider_refresh_token, created_at)
+                VALUES
+                    (:id, :userId, :provider, :providerSubject, :email, :refreshToken, :createdAt)
+                ON CONFLICT (provider, provider_subject) DO NOTHING
+                RETURNING id
+                """)
+                .param("id", UUID.randomUUID().toString())
+                .param("userId", userId)
+                .param("provider", provider)
+                .param("providerSubject", providerSubject)
+                .param("email", providerEmail)
+                .param("refreshToken", providerRefreshToken)
+                .param("createdAt", now)
+                .query(String.class)
+                .optional()
+                .isPresent();
+    }
+
+    private boolean isReclaimableUnverifiedEmailAccount(User existingUser) {
+        return !existingUser.isEmailVerified()
+                && socialAccountRepository.findAllByUserId(existingUser.getId()).isEmpty();
+    }
+
+    private void releaseUnverifiedEmailReservation(User existingUser, String provider) {
+        OffsetDateTime now = nowUtc();
+        emailVerificationRepository.invalidateUnusedByUserId(existingUser.getId(), now);
+        refreshSessionRepository.revokeActiveByUserId(existingUser.getId(), now);
+        // Tombstone nickname/nickname_key uses leading '~' (disallowed in user nicknames) + 19 hex chars of SHA-256(id)
+        // so it satisfies VARCHAR(20) NOT NULL UNIQUE while immediately freeing the original nickname for reuse.
+        String tombstoneNickname = "~" + authCrypto.tokenDigest(existingUser.getId()).substring(0, 19);
+        jdbcClient.sql("""
+                UPDATE users
+                SET email = NULL,
+                    password_hash = NULL,
+                    nickname = :tombstone,
+                    nickname_key = :tombstone,
+                    is_active = false,
+                    updated_at = :now
+                WHERE id = :id
+                """)
+                .param("tombstone", tombstoneNickname)
+                .param("now", now)
+                .param("id", existingUser.getId())
+                .update();
+        log.info("security.unverified_email_reservation_released reclaimed_user_id={} provider={}",
+                existingUser.getId(), provider);
     }
 
     private AuthDtos.TokenResponse recoverSocialIntegrityConflict(SocialProfile profile, String requestedNickname) {
@@ -888,6 +1106,14 @@ public class AuthService {
             }
             return issueNewSessionTokens(user, nowUtc());
         }
+        String providerEmail = profile.email() != null ? authCrypto.normalizeEmail(profile.email()) : null;
+        String trustedEmail = profile.emailVerified() ? providerEmail : null;
+        if (trustedEmail != null) {
+            Optional<User> existingByEmail = userRepository.findForUpdateByEmail(trustedEmail);
+            if (existingByEmail.isPresent()) {
+                throw new AccountExistsWithDifferentMethodException(resolveExistingAuthMethods(existingByEmail.get()));
+            }
+        }
         if (requestedNickname != null && !requestedNickname.isBlank()) {
             AuthCrypto.NormalizedNickname normalized = authCrypto.normalizeNickname(requestedNickname);
             if (userRepository.existsByNicknameKey(normalized.key())) {
@@ -895,6 +1121,19 @@ public class AuthService {
             }
         }
         throw new ApiException(ErrorCode.SOCIAL_ACCOUNT_CONFLICT);
+    }
+
+    private List<String> resolveExistingAuthMethods(User existingUser) {
+        TreeSet<String> methods = new TreeSet<>();
+        if (existingUser.getPasswordHash() != null && !existingUser.getPasswordHash().isBlank()) {
+            methods.add("email");
+        }
+        for (SocialAccount social : socialAccountRepository.findAllByUserId(existingUser.getId())) {
+            if (social.getProvider() != null && !social.getProvider().isBlank()) {
+                methods.add(social.getProvider());
+            }
+        }
+        return List.copyOf(methods);
     }
 
     private AuthDtos.TokenResponse issueNewSessionTokens(User user, OffsetDateTime now) {

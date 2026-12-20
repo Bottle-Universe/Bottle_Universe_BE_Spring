@@ -10,6 +10,14 @@ import java.util.Optional;
 @Repository
 public class SocialSignupRepository {
 
+    /**
+     * 신뢰 가능 이메일 정책 버전.
+     * 버전 2: Google(@gmail.com 또는 일치하는 hd) / Kakao(@kakao.com) 기준 적용.
+     * 롤링 배포 중 구버전이 생성한 행(email_trust_version IS NULL 또는 < 2)은
+     * Google·Kakao에 한해 email_verified=false로 강등한다(Apple 기준은 동일하므로 유지).
+     */
+    public static final int CURRENT_EMAIL_TRUST_VERSION = 2;
+
     public record PendingIdentity(String provider, String providerSubject, String email, boolean emailVerified) {}
 
     public record ExpiredMoveResult(long deletedCount, long enqueuedCount) {}
@@ -37,16 +45,17 @@ public class SocialSignupRepository {
     public void save(String tokenHash, SocialProfile profile) {
         jdbcClient.sql("""
                 INSERT INTO pending_social_signups
-                    (token_hash, provider, provider_subject, email, email_verified, display_name,
-                     provider_refresh_token, expires_at)
-                VALUES (:hash, :provider, :subject, :email, :verified, :name, :refresh,
-                        clock_timestamp() + interval '10 minutes')
+                    (token_hash, provider, provider_subject, email, email_verified, email_trust_version,
+                     display_name, provider_refresh_token, expires_at)
+                VALUES (:hash, :provider, :subject, :email, :verified, :trustVersion,
+                        :name, :refresh, clock_timestamp() + interval '10 minutes')
                 """)
                 .param("hash", tokenHash)
                 .param("provider", profile.provider())
                 .param("subject", profile.subject())
                 .param("email", profile.email())
                 .param("verified", profile.emailVerified())
+                .param("trustVersion", CURRENT_EMAIL_TRUST_VERSION)
                 .param("name", profile.displayName())
                 .param("refresh", profile.providerRefreshToken())
                 .update();
@@ -54,16 +63,25 @@ public class SocialSignupRepository {
 
     public Optional<PendingIdentity> findPendingIdentityByTokenHash(String tokenHash) {
         return jdbcClient.sql("""
-                SELECT provider, provider_subject, email, email_verified
+                SELECT provider, provider_subject, email, email_verified, email_trust_version
                 FROM pending_social_signups
                 WHERE token_hash = :hash AND expires_at > clock_timestamp()
                 """)
                 .param("hash", tokenHash)
-                .query((rs, rowNum) -> new PendingIdentity(
-                        rs.getString("provider"),
-                        rs.getString("provider_subject"),
-                        rs.getString("email"),
-                        rs.getBoolean("email_verified")))
+                .query((rs, rowNum) -> {
+                    String provider = rs.getString("provider");
+                    Integer trustVersion = (Integer) rs.getObject("email_trust_version", Integer.class);
+                    boolean effectiveVerified = resolveEffectiveEmailVerified(
+                            provider,
+                            rs.getBoolean("email_verified"),
+                            trustVersion
+                    );
+                    return new PendingIdentity(
+                            provider,
+                            rs.getString("provider_subject"),
+                            rs.getString("email"),
+                            effectiveVerified);
+                })
                 .optional();
     }
 
@@ -72,17 +90,37 @@ public class SocialSignupRepository {
         return jdbcClient.sql("""
                 DELETE FROM pending_social_signups
                 WHERE token_hash = :hash AND expires_at > clock_timestamp()
-                RETURNING provider, provider_subject, email, email_verified, display_name, provider_refresh_token
+                RETURNING provider, provider_subject, email, email_verified, email_trust_version,
+                          display_name, provider_refresh_token
                 """)
                 .param("hash", tokenHash)
-                .query((rs, rowNum) -> new SocialProfile(
-                        rs.getString("provider"),
-                        rs.getString("provider_subject"),
-                        rs.getString("email"),
-                        rs.getBoolean("email_verified"),
-                        rs.getString("display_name"),
-                        rs.getString("provider_refresh_token")))
+                .query((rs, rowNum) -> {
+                    String provider = rs.getString("provider");
+                    Integer trustVersion = (Integer) rs.getObject("email_trust_version", Integer.class);
+                    boolean effectiveVerified = resolveEffectiveEmailVerified(
+                            provider,
+                            rs.getBoolean("email_verified"),
+                            trustVersion
+                    );
+                    return new SocialProfile(
+                            provider,
+                            rs.getString("provider_subject"),
+                            rs.getString("email"),
+                            effectiveVerified,
+                            rs.getString("display_name"),
+                            rs.getString("provider_refresh_token"));
+                })
                 .optional();
+    }
+
+    static boolean resolveEffectiveEmailVerified(String provider, boolean storedVerified, Integer trustVersion) {
+        if (!storedVerified) {
+            return false;
+        }
+        if ("apple".equals(provider)) {
+            return true;
+        }
+        return trustVersion != null && trustVersion >= CURRENT_EMAIL_TRUST_VERSION;
     }
 
     public List<String> deleteByProviderAndSubjectReturningAppleTokens(String provider, String providerSubject) {

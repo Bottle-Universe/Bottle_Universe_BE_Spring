@@ -579,4 +579,83 @@ class AppleOAuthAndConfigTest {
         assertThatThrownBy(() -> badPem.assertSafe("production"))
                 .isInstanceOf(IllegalStateException.class);
     }
+
+    @Test
+    void googleAndKakaoEmailTrustRulesRestrictAuthoritativeOwnership() throws Exception {
+        // Direct predicate checks
+        assertThat(HttpOAuthProviderClient.isTrustedGoogleEmail("alice@gmail.com", true, null)).isTrue();
+        assertThat(HttpOAuthProviderClient.isTrustedGoogleEmail("alice@acme.com", true, "acme.com")).isTrue();
+        assertThat(HttpOAuthProviderClient.isTrustedGoogleEmail("alice@acme.com", true, null)).isFalse();
+        assertThat(HttpOAuthProviderClient.isTrustedGoogleEmail("alice@acme.com", true, "other.com")).isFalse();
+        assertThat(HttpOAuthProviderClient.isTrustedGoogleEmail("alice@gmail.com", false, null)).isFalse();
+
+        assertThat(HttpOAuthProviderClient.isTrustedKakaoEmail("alice@kakao.com", true, true)).isTrue();
+        assertThat(HttpOAuthProviderClient.isTrustedKakaoEmail("alice@naver.com", true, true)).isFalse();
+        assertThat(HttpOAuthProviderClient.isTrustedKakaoEmail("alice@gmail.com", true, true)).isFalse();
+        assertThat(HttpOAuthProviderClient.isTrustedKakaoEmail("alice@kakao.com", false, true)).isFalse();
+        assertThat(HttpOAuthProviderClient.isTrustedKakaoEmail("alice@kakao.com", true, false)).isFalse();
+
+        // End-to-end exchangeGoogle & exchangeKakao with MockRestServiceServer
+        AuthProperties props = configuredAppleProps();
+        props.setGoogleClientId("g-client");
+        props.setGoogleClientSecret("g-secret");
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+
+        // 1) Google personal non-Gmail without hd -> emailVerified MUST be false
+        server.expect(requestTo("https://oauth2.googleapis.com/token"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess("{\"access_token\":\"g-at-1\"}", MediaType.APPLICATION_JSON));
+        server.expect(requestTo("https://openidconnect.googleapis.com/v1/userinfo"))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess("{\"sub\":\"g-ext-1\",\"email\":\"alice@company.com\",\"email_verified\":true,\"name\":\"Alice\"}",
+                        MediaType.APPLICATION_JSON));
+
+        // 2) Google Workspace matching hd -> emailVerified MUST be true
+        server.expect(requestTo("https://oauth2.googleapis.com/token"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess("{\"access_token\":\"g-at-2\"}", MediaType.APPLICATION_JSON));
+        server.expect(requestTo("https://openidconnect.googleapis.com/v1/userinfo"))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess("{\"sub\":\"g-ws-1\",\"email\":\"alice@company.com\",\"email_verified\":true,\"hd\":\"company.com\"}",
+                        MediaType.APPLICATION_JSON));
+
+        // 3) Kakao external domain with is_email_valid+is_email_verified -> emailVerified MUST be false
+        server.expect(requestTo("https://kauth.kakao.com/oauth/token"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess("{\"access_token\":\"k-at-1\"}", MediaType.APPLICATION_JSON));
+        server.expect(requestTo("https://kapi.kakao.com/v2/user/me"))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess("{\"id\":1001,\"kakao_account\":{\"email\":\"alice@naver.com\",\"is_email_valid\":true,\"is_email_verified\":true}}",
+                        MediaType.APPLICATION_JSON));
+
+        // 4) Kakao @kakao.com with is_email_valid+is_email_verified -> emailVerified MUST be true
+        server.expect(requestTo("https://kauth.kakao.com/oauth/token"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess("{\"access_token\":\"k-at-2\"}", MediaType.APPLICATION_JSON));
+        server.expect(requestTo("https://kapi.kakao.com/v2/user/me"))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess("{\"id\":1002,\"kakao_account\":{\"email\":\"alice@kakao.com\",\"is_email_valid\":true,\"is_email_verified\":true}}",
+                        MediaType.APPLICATION_JSON));
+
+        HttpOAuthProviderClient client = new HttpOAuthProviderClient(props, objectMapper, builder.build());
+
+        SocialProfile googleExt = client.exchangeGoogle("c1", "http://localhost:8081/oauth/google/callback", null);
+        assertThat(googleExt.email()).isEqualTo("alice@company.com");
+        assertThat(googleExt.emailVerified()).isFalse();
+
+        SocialProfile googleWs = client.exchangeGoogle("c2", "http://localhost:8081/oauth/google/callback", null);
+        assertThat(googleWs.email()).isEqualTo("alice@company.com");
+        assertThat(googleWs.emailVerified()).isTrue();
+
+        SocialProfile kakaoExt = client.exchangeKakao("c3", "http://localhost:8081/oauth/kakao/callback", null);
+        assertThat(kakaoExt.email()).isEqualTo("alice@naver.com");
+        assertThat(kakaoExt.emailVerified()).isFalse();
+
+        SocialProfile kakaoOwned = client.exchangeKakao("c4", "http://localhost:8081/oauth/kakao/callback", null);
+        assertThat(kakaoOwned.email()).isEqualTo("alice@kakao.com");
+        assertThat(kakaoOwned.emailVerified()).isTrue();
+
+        server.verify();
+    }
 }

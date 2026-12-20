@@ -246,3 +246,27 @@ HTTP 400 `invalid_or_expired_signup_token`을 반환한다.
        커밋 후 `AuthCleanupScheduler`가 `provider_revoke_outbox`의 토큰을 `200`으로 소진하는지 `SELECT id, provider, attempts, last_error_reason, next_attempt_at FROM provider_revoke_outbox;`로 확인한다.
 - **기존 Apple 연결 중 `provider_refresh_token`이 없는 계정 수동 철회 안내**:
   - `V5` 마이그레이션 이전 또는 수동 복구/다운그레이드 등으로 `social_accounts.provider_refresh_token`이 비어 있는 Apple 연결 계정은 서버가 Apple `/auth/revoke`를 호출할 수 없다. 해당 사용자는 탈퇴 후 iPhone `설정 → Apple 계정 → Apple로 로그인 → Bottle Universe → Apple 계정 사용 중단`에서 직접 연결을 철회하도록 운영·고객지원 가이드로 안내한다.
+
+## 소셜 이메일 자동 연결 차단 (B2)
+
+- **정책**: 새 소셜 로그인(Google·Kakao·Apple)에서 `(provider, provider_subject)`로 연결된 계정이 없을 때, 공급자가 `email_verified=true`를 주장하더라도 이메일 일치만으로 기존 계정에 자동 연결하지 않는다.
+- **오류 계약 (`409 Conflict`, `Cache-Control: no-store`)**:
+  ```json
+  {
+    "error": {
+      "code": "account_exists_with_different_method",
+      "message": "An account with this email already exists; sign in with your existing method",
+      "existing_providers": ["google"]
+    }
+  }
+  ```
+  - `error.existing_providers`: 기존 계정에 등록된 로그인 수단 종류만 정렬해 반환한다(`"email"`, `"apple"`, `"google"`, `"kakao"`). 이메일·닉네임·사용자 ID 등 개인정보는 절대 포함하지 않는다.
+  - Apple 로그인은 `preflightSocialLogin`에서 `exchangeAppleCode` 전에 먼저 이메일 중복을 차단해 불필요한 코드 소모와 고아 토큰 생성을 막고, 코드 교환 중 동시 경합으로 충돌한 경우에는 새 Apple refresh token을 즉시 폐기(실패 시 `provider_revoke_outbox` 이관)한 뒤 `409`를 반환한다.
+- **경계 케이스 처리**:
+  - 이미 `(provider, provider_subject)`로 연결된 기존 사용자는 `social_accounts` 조회로 바로 로그인되므로 영향이 없다(운영 DB 실측: 총 2명, 복수 소셜/이메일+소셜 복합 계정 0건 → 데이터 마이그레이션 불필요).
+  - Kakao 이메일 미제공(`email=null`) 또는 미인증 이메일(`email_verified=false`)은 `users.email = NULL`로 독립 계정을 생성하며, 미인증 이메일로 기존 계정 존재 여부를 조회하거나 `409`를 반환하지 않는다.
+  - Apple 비공개 릴레이 이메일(`@privaterelay.appleid.com`)은 고유 주소별로 독립 계정이 생성되고, 동일 릴레이 주소로 재로그인 시 `(apple, sub)`로 정상 로그인된다.
+  - 탈퇴가 진행 중인 계정(`users(id) FOR UPDATE` 점유)과 같은 이메일로 다른 소셜 로그인이 동시에 들어오면 잠금 해제까지 대기한 뒤, 탈퇴가 커밋되면 신규 가입으로 진행하고 롤백되면 `409`를 반환한다.
+- **계정 존재 여부 노출(열거) 위험 평가**:
+  - **완화 요인**: (1) `409`는 OAuth 공급자가 인증을 마치고 `email_verified=true`로 확인한 이메일에 한해서만 반환되므로, 공격자가 타인 이메일을 임의로 대입해 탐색할 수 없다. (2) 미인증 이메일(`email_verified=false`)은 `409`를 유발하지 않는다. (3) 응답에는 수단 종류만 담고 PII·활성/정지 상태는 노출하지 않으며 `Cache-Control: no-store`와 Redis IP Rate Limit이 적용된다.
+  - **잔여 위험 및 후속 과제**: 공격자가 타인 OAuth 계정을 탈취했거나 재활용 이메일을 확보한 경우 기존 가입 수단 종류를 알 수 있으나 기존 계정 접근·연결은 불가능하다. 또한 미인증 이메일 사전 등록(email squatting)이 소셜 가입을 `409 ["email"]`로 막을 수 있으므로, 출시 후 인증 만료(24시간) 미인증 이메일 계정의 자동 정리 또는 명시적 로그인 후 소셜 연결 기능을 검토한다.

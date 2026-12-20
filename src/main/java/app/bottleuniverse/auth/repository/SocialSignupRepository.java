@@ -2,9 +2,9 @@ package app.bottleuniverse.auth.repository;
 
 import app.bottleuniverse.auth.external.SocialProfile;
 import org.springframework.jdbc.core.simple.JdbcClient;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Repository;
 
+import java.util.List;
 import java.util.Optional;
 
 @Repository
@@ -52,8 +52,18 @@ public class SocialSignupRepository {
                 .optional();
     }
 
-    @Scheduled(fixedDelay = 60_000)
-    public void deleteExpired() {
-        jdbcClient.sql("DELETE FROM pending_social_signups WHERE expires_at <= CURRENT_TIMESTAMP").update();
+    public List<String> deleteExpiredReturningAppleRefreshTokens() {
+        return jdbcClient.sql("""
+                DELETE FROM pending_social_signups
+                WHERE expires_at <= CURRENT_TIMESTAMP
+                RETURNING provider, provider_refresh_token
+                """)
+                .query((rs, rowNum) -> "apple".equals(rs.getString("provider"))
+                        ? rs.getString("provider_refresh_token")
+                        : null)
+                .list()
+                .stream()
+                .filter(token -> token != null && !token.isBlank())
+                .toList();
     }
 }

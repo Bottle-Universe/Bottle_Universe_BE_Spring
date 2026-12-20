@@ -24,6 +24,7 @@ import app.bottleuniverse.common.error.ErrorCode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -268,7 +269,32 @@ public class AuthService {
             throw new ApiException(ErrorCode.OAUTH_EXCHANGE_FAILED);
         }
 
-        return loginVerifiedSocial(verifiedProfile.withProviderRefreshToken(appleRefreshToken), request.nickname());
+        SocialProfile profileWithToken = verifiedProfile.withProviderRefreshToken(appleRefreshToken);
+        try {
+            return loginVerifiedSocial(profileWithToken, request.nickname());
+        } catch (SocialSignupRequiredException ex) {
+            // Refresh token is safely stored in pending_social_signups until signup completes or expires.
+            throw ex;
+        } catch (RuntimeException ex) {
+            revokeOrphanedAppleToken(appleRefreshToken);
+            throw ex;
+        }
+    }
+
+    private void revokeOrphanedAppleToken(String appleRefreshToken) {
+        try {
+            oauthProviderClient.revokeAppleToken(appleRefreshToken);
+        } catch (ProviderRevokeException revokeEx) {
+            log.warn("Failed to revoke orphaned Apple token after login persistence failure reason={} http_status={}",
+                    revokeEx.reason(), revokeEx.httpStatus());
+        }
+    }
+
+    @Scheduled(fixedDelay = 60_000)
+    public void cleanupExpiredPendingSignups() {
+        for (String expiredAppleToken : socialSignupRepository.deleteExpiredReturningAppleRefreshTokens()) {
+            revokeOrphanedAppleToken(expiredAppleToken);
+        }
     }
 
     private AuthDtos.TokenResponse loginVerifiedSocial(SocialProfile profile, String nickname) {
@@ -307,58 +333,59 @@ public class AuthService {
     }
 
     public void deleteAccount(String userId) {
-        // 1. Revoke known Apple refresh tokens BEFORE holding DB row locks.
-        List<SocialAccount> initialSocials = socialAccountRepository.findAllByUserId(userId);
-        Set<String> revokedAppleTokens = new HashSet<>();
-        revokePendingAppleTokens(initialSocials, revokedAppleTokens);
-
-        // 2. Lock user row to serialize against concurrent logins, revoke any newly stored Apple token,
-        //    run best-effort Kakao unlink only after Apple revocations succeed, then delete user (ON DELETE CASCADE).
-        List<String> kakaoSubjectsToUnlink = transactionTemplate.execute(status -> {
+        // Canonical lock order: ALWAYS lock users(id) FOR UPDATE BEFORE external revocations or child rows
+        // so deleteAccount cannot deadlock with refresh/logout and never performs irreversible revocation
+        // before acquiring exclusive ownership of the user row.
+        transactionTemplate.executeWithoutResult(status -> {
             User lockedUser = userRepository.findForUpdateById(userId).orElse(null);
             if (lockedUser == null) {
-                return List.<String>of();
+                return;
             }
             List<SocialAccount> currentSocials = socialAccountRepository.findAllByUserId(userId);
-            revokePendingAppleTokens(currentSocials, revokedAppleTokens);
-
-            List<String> kakaoSubjects = currentSocials.stream()
-                    .filter(s -> "kakao".equals(s.getProvider()))
-                    .map(SocialAccount::getProviderSubject)
-                    .toList();
+            revokeRequiredExternalLinks(currentSocials);
 
             userRepository.delete(lockedUser);
             userRepository.flush();
-            return kakaoSubjects;
         });
+    }
 
-        // 3. Best-effort Kakao unlink outside DB transaction after local deletion commits.
-        if (kakaoSubjectsToUnlink != null) {
-            for (String kakaoSubject : kakaoSubjectsToUnlink) {
+    private void revokeRequiredExternalLinks(List<SocialAccount> socials) {
+        Set<String> revokedAppleTokens = new HashSet<>();
+        for (SocialAccount social : socials) {
+            String rt = social.getProviderRefreshToken();
+            if ("apple".equals(social.getProvider()) && rt != null && !rt.isBlank() && !revokedAppleTokens.contains(rt)) {
                 try {
-                    oauthProviderClient.unlinkKakaoUser(kakaoSubject);
+                    oauthProviderClient.revokeAppleToken(rt);
                 } catch (ProviderRevokeException ex) {
-                    log.warn("Best-effort Kakao unlink failed during account deletion reason={} http_status={}",
-                            ex.reason(), ex.httpStatus());
+                    throw mapRevokeFailure(ex);
                 }
+                revokedAppleTokens.add(rt);
+            }
+        }
+        Set<String> unlinkedKakaoSubjects = new HashSet<>();
+        for (SocialAccount social : socials) {
+            String subject = social.getProviderSubject();
+            if ("kakao".equals(social.getProvider()) && subject != null && !subject.isBlank()
+                    && !unlinkedKakaoSubjects.contains(subject)) {
+                try {
+                    oauthProviderClient.unlinkKakaoUser(subject);
+                } catch (ProviderRevokeException ex) {
+                    throw mapRevokeFailure(ex);
+                }
+                unlinkedKakaoSubjects.add(subject);
             }
         }
     }
 
-    private void revokePendingAppleTokens(List<SocialAccount> socials, Set<String> alreadyRevoked) {
-        for (SocialAccount social : socials) {
-            String rt = social.getProviderRefreshToken();
-            if ("apple".equals(social.getProvider()) && rt != null && !rt.isBlank() && !alreadyRevoked.contains(rt)) {
-                try {
-                    oauthProviderClient.revokeAppleToken(rt);
-                } catch (ProviderRevokeException ex) {
-                    log.warn("Apple token revocation failed during account deletion reason={} http_status={}",
-                            ex.reason(), ex.httpStatus());
-                    throw new ApiException(ErrorCode.PROVIDER_REVOKE_FAILED);
-                }
-                alreadyRevoked.add(rt);
-            }
+    private ApiException mapRevokeFailure(ProviderRevokeException ex) {
+        if (ex.permanent()) {
+            log.error("ops.provider_revoke_misconfigured provider={} reason={} http_status={}",
+                    ex.provider(), ex.reason(), ex.httpStatus());
+            return new ApiException(ErrorCode.PROVIDER_REVOKE_MISCONFIGURED);
         }
+        log.warn("Provider revocation failed during account deletion provider={} reason={} http_status={}",
+                ex.provider(), ex.reason(), ex.httpStatus());
+        return new ApiException(ErrorCode.PROVIDER_REVOKE_FAILED);
     }
 
     private void preflightSocialLogin(SocialProfile profile, String requestedNickname) {
@@ -396,15 +423,24 @@ public class AuthService {
     public AuthDtos.TokenResponse refresh(AuthDtos.RefreshRequest request) {
         String digest = authCrypto.tokenDigest(request.refreshToken());
         RefreshOutcome outcome = transactionTemplate.execute(status -> {
-            String initialSessionId = refreshSessionRepository.findIdByTokenHash(digest).orElse(null);
-            if (initialSessionId == null) {
+            RefreshSessionRepository.SessionLookup lookup = refreshSessionRepository
+                    .findIdAndUserIdByTokenHash(digest)
+                    .orElse(null);
+            if (lookup == null) {
                 return new RefreshOutcome.Rejected(ErrorCode.INVALID_REFRESH_TOKEN);
             }
 
-            // Acquire family-scoped advisory lock BEFORE loading the entity into Hibernate's 1st-level cache
-            // so concurrent rotation (R2->R3) and delayed ancestor reuse revocation (R1) serialize strictly.
-            String rootFamilyId = refreshSessionRepository.resolveRootFamilyId(initialSessionId)
-                    .orElse(initialSessionId);
+            // Canonical lock order: lock users(id) FOR UPDATE BEFORE family advisory lock / refresh_sessions
+            // so concurrent refresh rotation and deleteAccount(users -> CASCADE refresh_sessions) never deadlock.
+            User user = userRepository.findForUpdateById(lookup.getUserId()).orElse(null);
+            if (user == null) {
+                return new RefreshOutcome.Rejected(ErrorCode.INVALID_REFRESH_TOKEN);
+            }
+
+            // Acquire family-scoped advisory lock BEFORE loading the RefreshSession entity into Hibernate's
+            // 1st-level cache so concurrent rotation (R2->R3) and ancestor reuse revocation serialize strictly.
+            String rootFamilyId = refreshSessionRepository.resolveRootFamilyId(lookup.getId())
+                    .orElse(lookup.getId());
             refreshSessionRepository.lockFamily(rootFamilyId);
 
             RefreshSession session = refreshSessionRepository.findForUpdateByTokenHash(digest).orElse(null);
@@ -430,8 +466,7 @@ public class AuthService {
                 return new RefreshOutcome.Rejected(ErrorCode.INVALID_REFRESH_TOKEN);
             }
 
-            User user = userRepository.findById(session.getUserId()).orElse(null);
-            if (user == null || !user.isActive()) {
+            if (!user.isActive()) {
                 return new RefreshOutcome.Rejected(ErrorCode.USER_UNAVAILABLE);
             }
 
@@ -466,6 +501,16 @@ public class AuthService {
     public void logout(AuthDtos.RefreshRequest request) {
         String digest = authCrypto.tokenDigest(request.refreshToken());
         transactionTemplate.executeWithoutResult(status -> {
+            RefreshSessionRepository.SessionLookup lookup = refreshSessionRepository
+                    .findIdAndUserIdByTokenHash(digest)
+                    .orElse(null);
+            if (lookup == null) {
+                return;
+            }
+            // Canonical lock order: lock users(id) FOR UPDATE before refresh_sessions.
+            if (userRepository.findForUpdateById(lookup.getUserId()).isEmpty()) {
+                return;
+            }
             Optional<RefreshSession> found = refreshSessionRepository.findForUpdateByTokenHash(digest);
             found.ifPresent(session -> session.revoke(nowUtc()));
         });

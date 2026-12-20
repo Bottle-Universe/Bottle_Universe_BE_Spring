@@ -23,6 +23,7 @@ public enum ErrorCode {
     INVALID_REDIRECT_URI(HttpStatus.BAD_REQUEST, "invalid_redirect_uri", "Redirect URI is not allowed for this provider"),
     OAUTH_EXCHANGE_FAILED(HttpStatus.UNAUTHORIZED, "oauth_exchange_failed", "OAuth authentication failed; please start again"),
     PROVIDER_REVOKE_FAILED(HttpStatus.SERVICE_UNAVAILABLE, "provider_revoke_failed", "External sign-in provider revocation failed; please try again"),
+    PROVIDER_REVOKE_MISCONFIGURED(HttpStatus.INTERNAL_SERVER_ERROR, "provider_revoke_misconfigured", "Account deletion is temporarily unavailable due to a server configuration error; please contact support"),
     SOCIAL_ACCOUNT_CONFLICT(HttpStatus.CONFLICT, "social_account_conflict", "Social account could not be linked"),
     EMAIL_DELIVERY_FAILED(HttpStatus.SERVICE_UNAVAILABLE, "email_delivery_failed", "Verification email could not be sent; please request a resend"),
     RATE_LIMIT_EXCEEDED(HttpStatus.TOO_MANY_REQUESTS, "rate_limit_exceeded", "Too many requests; please try again later"),

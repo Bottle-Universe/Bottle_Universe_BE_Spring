@@ -6,9 +6,12 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.security.AlgorithmParameters;
 import java.security.KeyFactory;
 import java.security.PrivateKey;
 import java.security.interfaces.ECPrivateKey;
+import java.security.spec.ECGenParameterSpec;
+import java.security.spec.ECParameterSpec;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.Base64;
 import java.util.List;
@@ -40,6 +43,19 @@ public class AuthProperties {
             "http://localhost:8000/docs",
             KAKAO_LOCAL_WEB_CALLBACK
     );
+
+    private static final String EXPECTED_APPLE_CLIENT_ID = "com.bottleuniverse.app";
+    private static final ECParameterSpec P256_SPEC = resolveP256Spec();
+
+    private static ECParameterSpec resolveP256Spec() {
+        try {
+            AlgorithmParameters params = AlgorithmParameters.getInstance("EC");
+            params.init(new ECGenParameterSpec("secp256r1"));
+            return params.getParameterSpec(ECParameterSpec.class);
+        } catch (Exception ex) {
+            throw new IllegalStateException("secp256r1 EC parameter spec unavailable", ex);
+        }
+    }
 
     private String jwtSecret = DEVELOPMENT_JWT_SECRET;
     private int accessTokenMinutes = 15;
@@ -87,6 +103,9 @@ public class AuthProperties {
         if (production && hasText(kakaoClientId) && redirectUrisFor("kakao", env).isEmpty()) {
             throw new IllegalStateException("KAKAO_REDIRECT_URIS is required in production when KAKAO_CLIENT_ID is set");
         }
+        if (production && hasText(kakaoClientId) && !hasText(kakaoAdminKey)) {
+            throw new IllegalStateException("KAKAO_ADMIN_KEY is required in production when KAKAO_CLIENT_ID is set");
+        }
         for (String uri : redirectUrisFor("google", env)) {
             validateWebUrl(uri, production && !(allowLocalWebCallbacks && GOOGLE_LOCAL_WEB_CALLBACK.equals(uri)));
         }
@@ -111,6 +130,11 @@ public class AuthProperties {
             if (!isAppleConfigured()) {
                 throw new IllegalStateException(
                         "APPLE_CLIENT_ID, APPLE_TEAM_ID, APPLE_KEY_ID, and APPLE_PRIVATE_KEY must all be configured together"
+                );
+            }
+            if (!EXPECTED_APPLE_CLIENT_ID.equals(appleClientId.strip())) {
+                throw new IllegalStateException(
+                        "APPLE_CLIENT_ID must be " + EXPECTED_APPLE_CLIENT_ID + " in production"
                 );
             }
             parseAppleEcPrivateKey();
@@ -142,6 +166,13 @@ public class AuthProperties {
             PrivateKey key = KeyFactory.getInstance("EC").generatePrivate(new PKCS8EncodedKeySpec(der));
             if (!(key instanceof ECPrivateKey ecKey)) {
                 throw new IllegalStateException("APPLE_PRIVATE_KEY must be an EC private key for ES256 signing");
+            }
+            ECParameterSpec keyParams = ecKey.getParams();
+            if (!P256_SPEC.getCurve().equals(keyParams.getCurve())
+                    || !P256_SPEC.getOrder().equals(keyParams.getOrder())
+                    || !P256_SPEC.getGenerator().equals(keyParams.getGenerator())
+                    || P256_SPEC.getCofactor() != keyParams.getCofactor()) {
+                throw new IllegalStateException("APPLE_PRIVATE_KEY must use the P-256 (secp256r1) curve for ES256 signing");
             }
             return ecKey;
         } catch (IllegalStateException ex) {

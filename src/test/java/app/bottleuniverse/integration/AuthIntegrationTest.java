@@ -64,6 +64,9 @@ import static org.mockito.Mockito.when;
 class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
 
     @Autowired
+    private app.bottleuniverse.auth.service.AuthService authService;
+
+    @Autowired
     private TestRestTemplate restTemplate;
 
     @Autowired
@@ -757,8 +760,8 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
         ResponseEntity<Map> unauth = restTemplate.exchange("/v1/auth/me", HttpMethod.DELETE, HttpEntity.EMPTY, Map.class);
         assertThat(unauth.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
 
-        // 2. If Apple revoke fails -> 503 provider_revoke_failed, account preserved, Kakao NOT unlinked
-        doThrow(new ProviderRevokeException("apple down", "apple", "http_error", 503))
+        // 2. Transient Apple revoke failure -> 503 provider_revoke_failed, account preserved, Kakao NOT unlinked
+        doThrow(new ProviderRevokeException("apple down", "apple", "http_error", 503, false))
                 .when(oauthProviderClient).revokeAppleToken("apple-del-rt");
         ResponseEntity<Map> failedDel = deleteWithBearer("/v1/auth/me", targetAccess);
         assertThat(failedDel.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
@@ -766,17 +769,42 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
         assertThat(userRepository.findById(targetUserId)).isPresent();
         verify(oauthProviderClient, never()).unlinkKakaoUser(anyString());
 
-        // 3. Retry after Apple recovers (even if Kakao best-effort unlink fails) -> 204 No Content
+        // 3. Permanent Apple config failure -> 500 provider_revoke_misconfigured, account preserved
         reset(oauthProviderClient);
-        doThrow(new ProviderRevokeException("kakao temp err", "kakao", "http_error", 500))
-                .when(oauthProviderClient).unlinkKakaoUser("kakao-del-999");
+        doThrow(new ProviderRevokeException("bad client", "apple", "invalid_client", 400, true))
+                .when(oauthProviderClient).revokeAppleToken("apple-del-rt");
+        ResponseEntity<Map> misconfiguredApple = deleteWithBearer("/v1/auth/me", targetAccess);
+        assertThat(misconfiguredApple.getStatusCode()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
+        assertThat(errorCode(misconfiguredApple)).isEqualTo("provider_revoke_misconfigured");
+        assertThat(userRepository.findById(targetUserId)).isPresent();
+        verify(oauthProviderClient, never()).unlinkKakaoUser(anyString());
 
+        // 4. Transient Kakao unlink failure -> 503 provider_revoke_failed, account preserved (A1: required contract)
+        reset(oauthProviderClient);
+        doThrow(new ProviderRevokeException("kakao temp err", "kakao", "http_error", 503, false))
+                .when(oauthProviderClient).unlinkKakaoUser("kakao-del-999");
+        ResponseEntity<Map> failedKakao = deleteWithBearer("/v1/auth/me", targetAccess);
+        assertThat(failedKakao.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        assertThat(errorCode(failedKakao)).isEqualTo("provider_revoke_failed");
+        assertThat(userRepository.findById(targetUserId)).isPresent();
+
+        // 5. Permanent Kakao config failure -> 500 provider_revoke_misconfigured, account preserved
+        reset(oauthProviderClient);
+        doThrow(new ProviderRevokeException("missing key", "kakao", "missing_credentials", null, true))
+                .when(oauthProviderClient).unlinkKakaoUser("kakao-del-999");
+        ResponseEntity<Map> misconfiguredKakao = deleteWithBearer("/v1/auth/me", targetAccess);
+        assertThat(misconfiguredKakao.getStatusCode()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
+        assertThat(errorCode(misconfiguredKakao)).isEqualTo("provider_revoke_misconfigured");
+        assertThat(userRepository.findById(targetUserId)).isPresent();
+
+        // 6. Retry after both Apple revoke and Kakao unlink succeed -> 204 No Content
+        reset(oauthProviderClient);
         ResponseEntity<Void> deleted = deleteWithBearerNoBody("/v1/auth/me", targetAccess);
         assertThat(deleted.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
         verify(oauthProviderClient).revokeAppleToken("apple-del-rt");
         verify(oauthProviderClient).unlinkKakaoUser("kakao-del-999");
 
-        // All target user rows cascaded away, tokens rejected, other user & product intact
+        // All target user rows cascaded away, tokens rejected (including retry after lost 204), other user & product intact
         assertThat(userRepository.findById(targetUserId)).isEmpty();
         assertThat(jdbcClient.sql("SELECT count(*) FROM social_accounts WHERE user_id = :u").param("u", targetUserId).query(Long.class).single()).isZero();
         assertThat(jdbcClient.sql("SELECT count(*) FROM refresh_sessions WHERE user_id = :u").param("u", targetUserId).query(Long.class).single()).isZero();
@@ -785,11 +813,105 @@ class AuthIntegrationTest extends PostgresRedisTestcontainersBase {
         assertThat(jdbcClient.sql("SELECT count(*) FROM product_reviews WHERE user_id = :u").param("u", targetUserId).query(Long.class).single()).isZero();
         assertThat(jdbcClient.sql("SELECT count(*) FROM flavor_observations WHERE review_id = :rid").param("rid", reviewId).query(Long.class).single()).isZero();
 
+        ResponseEntity<Map> retryDeleted = deleteWithBearer("/v1/auth/me", targetAccess);
+        assertThat(retryDeleted.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(errorCode(retryDeleted)).isEqualTo("invalid_access_token");
         assertThat(getWithBearer("/v1/auth/me", targetAccess).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
         assertThat(postJson("/v1/auth/refresh", Map.of("refresh_token", targetRefresh)).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
 
         assertThat(userRepository.findById(otherUserId)).isPresent();
         assertThat(jdbcClient.sql("SELECT count(*) FROM products WHERE id = 'del-prod-1'").query(Long.class).single()).isEqualTo(1L);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void appleLoginRevokesOrphanedRefreshTokenWhenDbPersistenceFailsAndOnPendingSignupExpiry() {
+        // 1. Existing Apple user is deactivated between preflight and DB commit -> freshly exchanged token is revoked
+        String idToken = "eyJhbGciOiJSUzI1NiIsImtpZCI6Im9ycGhhbiJ9.payload.signature";
+        String nonce = "raw-nonce-value-orphan01";
+        when(oauthProviderClient.verifyAppleIdentityToken(eq(idToken), eq(nonce), isNull()))
+                .thenReturn(new SocialProfile("apple", "apple-orphan-sub", "orphan@example.com", true, null));
+        when(oauthProviderClient.exchangeAppleCode(eq("orphan-code-1"), eq("apple-orphan-sub")))
+                .thenReturn("apple-orphan-rt-1");
+
+        ResponseEntity<Map> created = postJson("/v1/auth/oauth/apple", Map.of(
+                "identity_token", idToken,
+                "authorization_code", "orphan-code-1",
+                "nonce", nonce,
+                "nickname", "OrphanUser"
+        ));
+        assertThat(created.getStatusCode()).isEqualTo(HttpStatus.OK);
+        String userId = (String) ((Map<String, Object>) created.getBody().get("user")).get("id");
+
+        // Simulate concurrent deletion/deactivation occurring DURING exchangeAppleCode()
+        when(oauthProviderClient.exchangeAppleCode(eq("orphan-code-2"), eq("apple-orphan-sub")))
+                .thenAnswer(inv -> {
+                    jdbcClient.sql("UPDATE users SET is_active = false WHERE id = :id").param("id", userId).update();
+                    return "apple-orphan-rt-2";
+                });
+        ResponseEntity<Map> blocked = postJson("/v1/auth/oauth/apple", Map.of(
+                "identity_token", idToken,
+                "authorization_code", "orphan-code-2",
+                "nonce", nonce
+        ));
+        assertThat(blocked.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(errorCode(blocked)).isEqualTo("user_unavailable");
+        verify(oauthProviderClient).revokeAppleToken("apple-orphan-rt-2");
+
+        // 2. Expired pending Apple signup revokes its stored refresh token during scheduled cleanup
+        String pendingIdToken = "eyJhbGciOiJSUzI1NiIsImtpZCI6InBlbmRpbmcifQ.payload.signature";
+        String pendingNonce = "raw-nonce-value-pending1";
+        when(oauthProviderClient.verifyAppleIdentityToken(eq(pendingIdToken), eq(pendingNonce), isNull()))
+                .thenReturn(new SocialProfile("apple", "apple-pending-sub", null, false, null));
+        when(oauthProviderClient.exchangeAppleCode(eq("pending-code-1"), eq("apple-pending-sub")))
+                .thenReturn("apple-pending-expired-rt");
+
+        ResponseEntity<Map> pendingResp = postJson("/v1/auth/oauth/apple", Map.of(
+                "identity_token", pendingIdToken,
+                "authorization_code", "pending-code-1",
+                "nonce", pendingNonce
+        ));
+        assertThat(pendingResp.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+        String pendingToken = signupToken(pendingResp);
+        jdbcClient.sql("UPDATE pending_social_signups SET expires_at = CURRENT_TIMESTAMP - interval '1 minute' WHERE token_hash = :h")
+                .param("h", authCrypto.tokenDigest(pendingToken)).update();
+
+        authService.cleanupExpiredPendingSignups();
+        verify(oauthProviderClient).revokeAppleToken("apple-pending-expired-rt");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void concurrentDeleteAccountAndRefreshRotationNeverDeadlock() throws Exception {
+        for (int i = 0; i < 5; i++) {
+            Map<String, Object> tokens = createVerifiedUserAndLogin("race" + i + "@example.com", "RaceUser_" + i);
+            String access = (String) tokens.get("access_token");
+            String refresh = (String) tokens.get("refresh_token");
+
+            try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+                CountDownLatch start = new CountDownLatch(1);
+                Future<ResponseEntity<Void>> delFuture = pool.submit(() -> {
+                    start.await();
+                    return deleteWithBearerNoBody("/v1/auth/me", access);
+                });
+                Future<ResponseEntity<Map>> refFuture = pool.submit(() -> {
+                    start.await();
+                    return postJson("/v1/auth/refresh", Map.of("refresh_token", refresh));
+                });
+                start.countDown();
+                ResponseEntity<Void> delResp = delFuture.get();
+                ResponseEntity<Map> refResp = refFuture.get();
+
+                assertThat(delResp.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
+                // Refresh either succeeded just before delete committed (200) or saw deletion cleanly (401); NEVER 500 deadlock
+                assertThat(refResp.getStatusCode()).isIn(HttpStatus.OK, HttpStatus.UNAUTHORIZED);
+                if (refResp.getStatusCode() == HttpStatus.OK) {
+                    String rotatedRefresh = (String) refResp.getBody().get("refresh_token");
+                    assertThat(postJson("/v1/auth/refresh", Map.of("refresh_token", rotatedRefresh)).getStatusCode())
+                            .isEqualTo(HttpStatus.UNAUTHORIZED);
+                }
+            }
+        }
     }
 
     @SuppressWarnings("rawtypes")

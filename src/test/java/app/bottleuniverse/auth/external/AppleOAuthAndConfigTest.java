@@ -1,12 +1,18 @@
 package app.bottleuniverse.auth.external;
 
 import app.bottleuniverse.auth.config.AuthProperties;
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jwts;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestClient;
@@ -20,12 +26,16 @@ import java.security.interfaces.ECPublicKey;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
 import java.security.spec.ECGenParameterSpec;
+import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.Base64;
 import java.util.Date;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -35,6 +45,7 @@ import static org.springframework.test.web.client.match.MockRestRequestMatchers.
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withBadRequest;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 class AppleOAuthAndConfigTest {
@@ -44,6 +55,7 @@ class AppleOAuthAndConfigTest {
     private static ECPrivateKey ecPrivate;
     private static ECPublicKey ecPublic;
     private static String ecPrivatePemEscaped;
+    private static String ecP384PemEscaped;
     private static String jwksJson;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -61,15 +73,22 @@ class AppleOAuthAndConfigTest {
         KeyPair ecPair = ecGen.generateKeyPair();
         ecPrivate = (ECPrivateKey) ecPair.getPrivate();
         ecPublic = (ECPublicKey) ecPair.getPublic();
+        ecPrivatePemEscaped = toEscapedPem(ecPrivate.getEncoded());
 
-        String b64 = Base64.getEncoder().encodeToString(ecPrivate.getEncoded());
-        ecPrivatePemEscaped = "-----BEGIN PRIVATE KEY-----\\n" + b64 + "\\n-----END PRIVATE KEY-----\\n";
+        KeyPairGenerator ec384Gen = KeyPairGenerator.getInstance("EC");
+        ec384Gen.initialize(new ECGenParameterSpec("secp384r1"));
+        ecP384PemEscaped = toEscapedPem(ec384Gen.generateKeyPair().getPrivate().getEncoded());
 
         String n = Base64.getUrlEncoder().withoutPadding().encodeToString(unsignedBytes(rsaPublic.getModulus().toByteArray()));
         String e = Base64.getUrlEncoder().withoutPadding().encodeToString(unsignedBytes(rsaPublic.getPublicExponent().toByteArray()));
         jwksJson = new ObjectMapper().writeValueAsString(Map.of(
                 "keys", List.of(Map.of("kty", "RSA", "kid", "apple-kid-1", "alg", "RS256", "use", "sig", "n", n, "e", e))
         ));
+    }
+
+    private static String toEscapedPem(byte[] encoded) {
+        String b64 = Base64.getEncoder().encodeToString(encoded);
+        return "-----BEGIN PRIVATE KEY-----\\n" + b64 + "\\n-----END PRIVATE KEY-----\\n";
     }
 
     private static byte[] unsignedBytes(byte[] bytes) {
@@ -87,18 +106,29 @@ class AppleOAuthAndConfigTest {
         props.setEmailBackend("smtp");
         props.setSmtpHost("smtp.example.com");
         props.setEmailVerificationUrl("https://auth.bottleuniverse.app/verify");
+        props.setKakaoClientId("kakao-client-id");
+        props.setKakaoRedirectUris(List.of("https://auth.bottleuniverse.app/oauth/kakao/callback"));
+        props.setKakaoAdminKey("kakao-admin-test-key");
         props.setAppleClientId("com.bottleuniverse.app");
         props.setAppleTeamId("34JRG7SP43");
         props.setAppleKeyId("B247BF9QJ5");
         props.setApplePrivateKey(ecPrivatePemEscaped);
-        props.setKakaoAdminKey("kakao-admin-test-key");
         return props;
     }
 
-    private static String signAppleIdToken(String sub, String aud, String iss, String rawNonce, String email, Object emailVerified, long expOffsetSec) throws Exception {
+    private static String signAppleIdToken(
+            String kid,
+            String sub,
+            String aud,
+            String iss,
+            String rawNonce,
+            String email,
+            Object emailVerified,
+            long expOffsetSec
+    ) throws Exception {
         Instant now = Instant.now();
         var builder = Jwts.builder()
-                .header().keyId("apple-kid-1").and()
+                .header().keyId(kid).and()
                 .issuer(iss)
                 .subject(sub)
                 .audience().add(aud).and()
@@ -115,6 +145,10 @@ class AppleOAuthAndConfigTest {
             builder.claim("email_verified", emailVerified);
         }
         return builder.signWith(rsaPrivate, Jwts.SIG.RS256).compact();
+    }
+
+    private static String signAppleIdToken(String sub, String aud, String iss, String rawNonce, String email, Object emailVerified, long expOffsetSec) throws Exception {
+        return signAppleIdToken("apple-kid-1", sub, aud, iss, rawNonce, email, emailVerified, expOffsetSec);
     }
 
     @Test
@@ -163,7 +197,66 @@ class AppleOAuthAndConfigTest {
     }
 
     @Test
-    void appleClientSecretAndCodeExchangeVerifySubjectAndRevokeAndKakaoUnlink() throws Exception {
+    void jwksCacheMissEnforcesMinimum30SecondRefreshCooldown() throws Exception {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.now());
+        Clock mutableClock = new Clock() {
+            @Override
+            public ZoneId getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return nowRef.get();
+            }
+        };
+
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        // Expect exactly TWO JWKS fetches: initial + 1 after 31s cooldown (NOT on repeated misses within 30s)
+        server.expect(requestTo(HttpOAuthProviderClient.APPLE_JWKS_URL))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess(jwksJson, MediaType.APPLICATION_JSON));
+        server.expect(requestTo(HttpOAuthProviderClient.APPLE_JWKS_URL))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess(jwksJson, MediaType.APPLICATION_JSON));
+
+        HttpOAuthProviderClient client = new HttpOAuthProviderClient(
+                configuredAppleProps(), objectMapper, builder.build(), mutableClock
+        );
+
+        String validToken = signAppleIdToken("apple-kid-1", "sub-1", "com.bottleuniverse.app",
+                HttpOAuthProviderClient.APPLE_ISSUER, "raw-nonce-cooldown-0001", null, null, 600);
+        client.verifyAppleIdentityToken(validToken, "raw-nonce-cooldown-0001", null);
+
+        // Unknown kid at +5s and +20s must NOT hit Apple JWKS
+        nowRef.set(nowRef.get().plusSeconds(5));
+        String unknown1 = signAppleIdToken("unknown-kid-a", "sub-1", "com.bottleuniverse.app",
+                HttpOAuthProviderClient.APPLE_ISSUER, "raw-nonce-cooldown-0001", null, null, 600);
+        assertThatThrownBy(() -> client.verifyAppleIdentityToken(unknown1, "raw-nonce-cooldown-0001", null))
+                .isInstanceOf(OAuthExchangeException.class);
+
+        nowRef.set(nowRef.get().plusSeconds(15));
+        String unknown2 = signAppleIdToken("unknown-kid-b", "sub-1", "com.bottleuniverse.app",
+                HttpOAuthProviderClient.APPLE_ISSUER, "raw-nonce-cooldown-0001", null, null, 600);
+        assertThatThrownBy(() -> client.verifyAppleIdentityToken(unknown2, "raw-nonce-cooldown-0001", null))
+                .isInstanceOf(OAuthExchangeException.class);
+
+        // After >= 30s from initial fetch (+31s total), a cache miss triggers one refresh
+        nowRef.set(nowRef.get().plusSeconds(11));
+        assertThatThrownBy(() -> client.verifyAppleIdentityToken(unknown2, "raw-nonce-cooldown-0001", null))
+                .isInstanceOf(OAuthExchangeException.class);
+
+        server.verify();
+    }
+
+    @Test
+    void appleRevokeAndKakaoUnlinkDistinguishPermanentTransientAndAlreadyUnlinkedAndNeverLogSecrets() throws Exception {
         RestClient.Builder builder = RestClient.builder();
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
 
@@ -177,7 +270,7 @@ class AppleOAuthAndConfigTest {
                 .andExpect(content().string(containsString("grant_type=authorization_code")))
                 .andRespond(withSuccess(objectMapper.writeValueAsString(Map.of(
                         "access_token", "at",
-                        "refresh_token", "apple-rt-99",
+                        "refresh_token", "apple-rt-secret-99",
                         "id_token", matchingIdToken
                 )), MediaType.APPLICATION_JSON));
         server.expect(requestTo(HttpOAuthProviderClient.APPLE_JWKS_URL))
@@ -192,63 +285,147 @@ class AppleOAuthAndConfigTest {
                         "id_token", mismatchIdToken
                 )), MediaType.APPLICATION_JSON));
 
+        // Apple revoke: 200 OK, 400 invalid_client (permanent), 503 (transient), 429 (transient)
         server.expect(requestTo(HttpOAuthProviderClient.APPLE_REVOKE_URL))
                 .andExpect(method(HttpMethod.POST))
                 .andExpect(content().string(containsString("token_type_hint=refresh_token")))
                 .andRespond(withSuccess("", MediaType.TEXT_PLAIN));
-
         server.expect(requestTo(HttpOAuthProviderClient.APPLE_REVOKE_URL))
                 .andExpect(method(HttpMethod.POST))
-                .andRespond(withBadRequest());
+                .andRespond(withBadRequest().contentType(MediaType.APPLICATION_JSON).body("{\"error\":\"invalid_client\"}"));
+        server.expect(requestTo(HttpOAuthProviderClient.APPLE_REVOKE_URL))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
+        server.expect(requestTo(HttpOAuthProviderClient.APPLE_REVOKE_URL))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withStatus(HttpStatus.TOO_MANY_REQUESTS));
 
+        // Kakao unlink: 200 OK, 400 -101 (idempotent success), 401 -401 (permanent), 503 (transient)
         server.expect(requestTo(HttpOAuthProviderClient.KAKAO_UNLINK_URL))
                 .andExpect(method(HttpMethod.POST))
                 .andExpect(header("Authorization", "KakaoAK kakao-admin-test-key"))
                 .andExpect(content().string(containsString("target_id=778899")))
                 .andRespond(withSuccess("{\"id\":778899}", MediaType.APPLICATION_JSON));
+        server.expect(requestTo(HttpOAuthProviderClient.KAKAO_UNLINK_URL))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withBadRequest().contentType(MediaType.APPLICATION_JSON)
+                        .body("{\"code\":-101,\"msg\":\"NotRegisteredUserException\"}"));
+        server.expect(requestTo(HttpOAuthProviderClient.KAKAO_UNLINK_URL))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withStatus(HttpStatus.UNAUTHORIZED).contentType(MediaType.APPLICATION_JSON)
+                        .body("{\"code\":-401,\"msg\":\"wrong appKey\"}"));
+        server.expect(requestTo(HttpOAuthProviderClient.KAKAO_UNLINK_URL))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
 
-        HttpOAuthProviderClient client = new HttpOAuthProviderClient(configuredAppleProps(), objectMapper, builder.build());
+        Logger webLogger = (Logger) LoggerFactory.getLogger("org.springframework.web");
+        Logger httpLogger = (Logger) LoggerFactory.getLogger("org.springframework.http");
+        Level prevWeb = webLogger.getLevel();
+        Level prevHttp = httpLogger.getLevel();
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        webLogger.addAppender(appender);
+        httpLogger.addAppender(appender);
+        webLogger.setLevel(Level.DEBUG);
+        httpLogger.setLevel(Level.DEBUG);
 
-        // ES256 client secret verifies with matching EC public key
-        String clientSecret = client.generateAppleClientSecret();
-        Claims secretClaims = Jwts.parser()
-                .verifyWith(ecPublic)
-                .requireIssuer("34JRG7SP43")
-                .requireSubject("com.bottleuniverse.app")
-                .requireAudience(HttpOAuthProviderClient.APPLE_ISSUER)
-                .build()
-                .parseSignedClaims(clientSecret)
-                .getPayload();
-        assertThat(secretClaims.getExpiration()).isAfter(secretClaims.getIssuedAt());
+        try {
+            HttpOAuthProviderClient client = new HttpOAuthProviderClient(configuredAppleProps(), objectMapper, builder.build());
 
-        // Matching code exchange succeeds
-        String rt = client.exchangeAppleCode("code-ok", "apple-sub-99");
-        assertThat(rt).isEqualTo("apple-rt-99");
+            String clientSecret = client.generateAppleClientSecret();
+            Claims secretClaims = Jwts.parser()
+                    .verifyWith(ecPublic)
+                    .requireIssuer("34JRG7SP43")
+                    .requireSubject("com.bottleuniverse.app")
+                    .requireAudience(HttpOAuthProviderClient.APPLE_ISSUER)
+                    .build()
+                    .parseSignedClaims(clientSecret)
+                    .getPayload();
+            assertThat(secretClaims.getExpiration()).isAfter(secretClaims.getIssuedAt());
 
-        // Mismatched sub in exchanged id_token is rejected
-        assertThatThrownBy(() -> client.exchangeAppleCode("code-mismatch", "apple-sub-99"))
-                .isInstanceOf(OAuthExchangeException.class);
+            String rt = client.exchangeAppleCode("apple-code-secret-123", "apple-sub-99");
+            assertThat(rt).isEqualTo("apple-rt-secret-99");
 
-        // Revoke succeeds then fails with ProviderRevokeException
-        client.revokeAppleToken("apple-rt-99");
-        assertThatThrownBy(() -> client.revokeAppleToken("apple-rt-99"))
-                .isInstanceOf(ProviderRevokeException.class);
+            assertThatThrownBy(() -> client.exchangeAppleCode("code-mismatch", "apple-sub-99"))
+                    .isInstanceOf(OAuthExchangeException.class);
 
-        // Kakao unlink succeeds
-        client.unlinkKakaoUser("778899");
+            client.revokeAppleToken("apple-rt-secret-99");
+            assertThatThrownBy(() -> client.revokeAppleToken("apple-rt-secret-99"))
+                    .isInstanceOf(ProviderRevokeException.class)
+                    .satisfies(ex -> {
+                        ProviderRevokeException pre = (ProviderRevokeException) ex;
+                        assertThat(pre.permanent()).isTrue();
+                        assertThat(pre.reason()).isEqualTo("invalid_client");
+                    });
+            assertThatThrownBy(() -> client.revokeAppleToken("apple-rt-secret-99"))
+                    .isInstanceOf(ProviderRevokeException.class)
+                    .satisfies(ex -> assertThat(((ProviderRevokeException) ex).permanent()).isFalse());
+            assertThatThrownBy(() -> client.revokeAppleToken("apple-rt-secret-99"))
+                    .isInstanceOf(ProviderRevokeException.class)
+                    .satisfies(ex -> assertThat(((ProviderRevokeException) ex).permanent()).isFalse());
+
+            client.unlinkKakaoUser("778899");
+            // Already unlinked (-101) succeeds idempotently
+            client.unlinkKakaoUser("778899");
+            assertThatThrownBy(() -> client.unlinkKakaoUser("778899"))
+                    .isInstanceOf(ProviderRevokeException.class)
+                    .satisfies(ex -> assertThat(((ProviderRevokeException) ex).permanent()).isTrue());
+            assertThatThrownBy(() -> client.unlinkKakaoUser("778899"))
+                    .isInstanceOf(ProviderRevokeException.class)
+                    .satisfies(ex -> assertThat(((ProviderRevokeException) ex).permanent()).isFalse());
+
+            // Missing Kakao Admin Key must fail as permanent misconfiguration (never silently skipped)
+            AuthProperties noKakaoAdmin = configuredAppleProps();
+            noKakaoAdmin.setKakaoAdminKey("");
+            HttpOAuthProviderClient noKakaoClient = new HttpOAuthProviderClient(noKakaoAdmin, objectMapper, builder.build());
+            assertThatThrownBy(() -> noKakaoClient.unlinkKakaoUser("778899"))
+                    .isInstanceOf(ProviderRevokeException.class)
+                    .satisfies(ex -> assertThat(((ProviderRevokeException) ex).permanent()).isTrue());
+
+            // A2: Even with Spring Web/HTTP DEBUG enabled, no form secrets may appear in any log line
+            String allLogs = appender.list.stream().map(ILoggingEvent::getFormattedMessage).reduce("", (a, b) -> a + "\n" + b);
+            assertThat(allLogs)
+                    .doesNotContain("apple-code-secret-123")
+                    .doesNotContain("apple-rt-secret-99")
+                    .doesNotContain("client_secret=")
+                    .doesNotContain("kakao-admin-test-key");
+        } finally {
+            webLogger.detachAppender(appender);
+            httpLogger.detachAppender(appender);
+            webLogger.setLevel(prevWeb);
+            httpLogger.setLevel(prevHttp);
+        }
 
         server.verify();
     }
 
     @Test
-    void productionSettingsValidateAppleConfigCompletenessAndKeyFormat() {
+    void productionSettingsValidateAppleP256ClientIdAndKakaoAdminKey() {
         AuthProperties valid = configuredAppleProps();
         valid.assertSafe("production");
 
-        AuthProperties partial = configuredAppleProps();
-        partial.setApplePrivateKey("");
-        assertThatThrownBy(() -> partial.assertSafe("production"))
+        AuthProperties missingKakaoAdmin = configuredAppleProps();
+        missingKakaoAdmin.setKakaoAdminKey("");
+        assertThatThrownBy(() -> missingKakaoAdmin.assertSafe("production"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("KAKAO_ADMIN_KEY");
+
+        AuthProperties partialApple = configuredAppleProps();
+        partialApple.setApplePrivateKey("");
+        assertThatThrownBy(() -> partialApple.assertSafe("production"))
                 .isInstanceOf(IllegalStateException.class);
+
+        AuthProperties wrongAppleClientId = configuredAppleProps();
+        wrongAppleClientId.setAppleClientId("com.other.app");
+        assertThatThrownBy(() -> wrongAppleClientId.assertSafe("production"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("com.bottleuniverse.app");
+
+        AuthProperties nonP256Key = configuredAppleProps();
+        nonP256Key.setApplePrivateKey(ecP384PemEscaped);
+        assertThatThrownBy(() -> nonP256Key.assertSafe("production"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("P-256");
 
         AuthProperties badPem = configuredAppleProps();
         badPem.setApplePrivateKey("-----BEGIN PRIVATE KEY-----\\nnot-valid-ec-key\\n-----END PRIVATE KEY-----");

@@ -95,3 +95,16 @@ HTTP 400 `invalid_or_expired_signup_token`을 반환한다.
 가입 토큰은 원문 대신 해시를 저장하고, 검증된 소셜 프로필 및 Apple 갱신 토큰은
 가입 완료 시까지 PostgreSQL에 보관한다. 완료 요청에서는 토큰 삭제와 계정·세션 저장을
 하나의 트랜잭션으로 묶는다. 만료된 대기 행은 주기적으로 삭제한다.
+
+## Apple 로그인 및 계정 삭제 (`DELETE /v1/auth/me`) 운영·API 명세
+
+- **외부 연동 해지 계약(Apple·Kakao 공통)**:
+  - `DELETE /v1/auth/me`는 `users` 행을 `FOR UPDATE`로 먼저 잠근 뒤 Apple `/auth/revoke`와 Kakao `/v1/user/unlink`를 모두 성공시켜야 로컬 계정 삭제를 커밋한다.
+  - 일시적 장애(타임아웃·네트워크·429·5xx) 시 HTTP `503` (`error.code = provider_revoke_failed`)을 반환하며 로컬 계정을 보존한다(앱에서 잠시 후 재시도 안내).
+  - 서버 설정 오류(자격 증명 누락, Apple `invalid_client` 등 영구 4xx, Kakao Admin Key 오류 등) 시 서버 `ERROR` 로그(`ops.provider_revoke_misconfigured`)를 기록하고 HTTP `500` (`error.code = provider_revoke_misconfigured`)을 반환하며 로컬 계정을 보존한다(앱에서 고객센터 문의 안내).
+  - Kakao에서 이미 연결 해제된 사용자(`HTTP 400`, `code = -101`)는 멱등 성공으로 처리한다.
+  - 운영(`APP_ENV=production`)에서는 `KAKAO_CLIENT_ID`가 설정된 경우 `KAKAO_ADMIN_KEY`가 필수이며, Apple 설정 시 `APPLE_CLIENT_ID = com.bottleuniverse.app` 및 P-256(`secp256r1`) `.p8` 개인키를 기동 단계에서 검증한다.
+- **삭제 응답 유실 후 재요청 동작**:
+  - 서버에서 계정 삭제가 이미 커밋된 뒤 네트워크 단절 등으로 클라이언트가 `204 No Content` 응답을 받지 못해 동일 access token으로 `DELETE /v1/auth/me`를 재요청하면, 사용자가 이미 존재하지 않으므로 HTTP `401` (`error.code = invalid_access_token`)이 반환된다. 클라이언트는 이 경우 로컬 세션을 정리하고 탈퇴 완료·재로그인 화면으로 전환한다.
+- **기존 Apple 연결 중 `provider_refresh_token`이 없는 계정 수동 철회 안내**:
+  - `V5` 마이그레이션 이전 또는 수동 복구/다운그레이드 등으로 `social_accounts.provider_refresh_token`이 비어 있는 Apple 연결 계정은 서버가 Apple `/auth/revoke`를 호출할 수 없다. 해당 사용자는 탈퇴 후 iPhone `설정 → Apple 계정 → Apple로 로그인 → Bottle Universe → Apple 계정 사용 중단`에서 직접 연결을 철회하도록 운영·고객지원 가이드로 안내한다.

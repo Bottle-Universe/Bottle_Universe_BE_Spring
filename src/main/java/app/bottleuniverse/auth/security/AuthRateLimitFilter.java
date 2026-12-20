@@ -36,6 +36,7 @@ public class AuthRateLimitFilter extends OncePerRequestFilter {
             "/v1/auth/oauth/google",
             "/v1/auth/oauth/kakao",
             "/v1/auth/oauth/apple",
+            "/v1/auth/oauth/complete",
             "/v1/auth/refresh"
     );
 

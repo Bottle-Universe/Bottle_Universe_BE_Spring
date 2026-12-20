@@ -81,3 +81,17 @@
   2. `RefreshSessionRepository` / `RefreshFamilyRevoker` / `AuthService`: `pg_advisory_xact_lock` 패밀리 단위 직렬화 + 재귀 CTE `replaced_by_id` 양방향 계보 폐기(FastAPI `family_id=NULL` 병행 후손 포함) + 단일 트랜잭션 커밋 후 예외로 READ COMMITTED 스냅샷 경합과 탐지-폐기 간 유실 창 제거.
   3. `application.yml` `mail.smtp.starttls.required=true`, `AuthProperties` `.env.example` 개발 시크릿·빈 쿼리 `?` 차단, NFKC 정규화 후 닉네임 길이 검증, Kakao/Google `displayName` 100자 코드포인트 안전 절삭, 동시 `resendVerification` `FOR UPDATE` 행 잠금 및 동시 소셜 로그인 `provider+subject` 우선 복구 적용.
   4. 회귀 테스트 2건 추가 포함 총 **29/29 테스트 통과** (`./gradlew check --rerun-tasks`).
+
+## 소셜 가입 완료 API
+
+Google·카카오·Apple 소셜 로그인에서 신규 회원에게 닉네임이 필요하면 HTTP 422의
+`error.code`는 `nickname_required`, `error.signup_token`은 10분간 유효한 가입 토큰이다.
+프론트는 `POST /v1/auth/oauth/complete`에 `signup_token`과 `nickname`을 보내면 기존 로그인 응답을 받는다.
+
+닉네임 중복(409 `nickname_already_taken`)과 입력 오류(422 `invalid_nickname` 또는
+`validation_error`)는 같은 토큰으로 재시도할 수 있다. 유효하지 않거나 만료·사용된 토큰은
+HTTP 400 `invalid_or_expired_signup_token`을 반환한다.
+
+가입 토큰은 원문 대신 해시를 저장하고, 검증된 소셜 프로필 및 Apple 갱신 토큰은
+가입 완료 시까지 PostgreSQL에 보관한다. 완료 요청에서는 토큰 삭제와 계정·세션 저장을
+하나의 트랜잭션으로 묶는다. 만료된 대기 행은 주기적으로 삭제한다.

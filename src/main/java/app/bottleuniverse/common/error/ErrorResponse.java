@@ -1,6 +1,7 @@
 package app.bottleuniverse.common.error;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonProperty;
 
 import java.util.List;
 
@@ -12,19 +13,25 @@ import java.util.List;
 public record ErrorResponse(ErrorDetail error) {
 
     public static ErrorResponse of(ErrorCode errorCode) {
-        return new ErrorResponse(new ErrorDetail(errorCode.code(), errorCode.message(), null));
+        return new ErrorResponse(new ErrorDetail(errorCode.code(), errorCode.message(), null, null));
     }
 
     public static ErrorResponse of(ErrorCode errorCode, List<ErrorField> fields) {
         List<ErrorField> normalized = (fields == null || fields.isEmpty()) ? null : List.copyOf(fields);
-        return new ErrorResponse(new ErrorDetail(errorCode.code(), errorCode.message(), normalized));
+        return new ErrorResponse(new ErrorDetail(errorCode.code(), errorCode.message(), normalized, null));
+    }
+
+    public static ErrorResponse signupRequired(String signupToken) {
+        ErrorCode code = ErrorCode.NICKNAME_REQUIRED;
+        return new ErrorResponse(new ErrorDetail(code.code(), code.message(), null, signupToken));
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record ErrorDetail(
             String code,
             String message,
-            List<ErrorField> fields
+            List<ErrorField> fields,
+            @JsonProperty("signup_token") String signupToken
     ) {
     }
 

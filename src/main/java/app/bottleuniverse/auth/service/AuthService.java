@@ -14,6 +14,7 @@ import app.bottleuniverse.auth.external.VerificationMailer;
 import app.bottleuniverse.auth.repository.EmailVerificationRepository;
 import app.bottleuniverse.auth.repository.RefreshSessionRepository;
 import app.bottleuniverse.auth.repository.SocialAccountRepository;
+import app.bottleuniverse.auth.repository.SocialSignupRepository;
 import app.bottleuniverse.auth.repository.UserRepository;
 import app.bottleuniverse.auth.security.AuthCrypto;
 import app.bottleuniverse.auth.security.AuthRateLimiter;
@@ -52,6 +53,7 @@ public class AuthService {
 
     private final UserRepository userRepository;
     private final SocialAccountRepository socialAccountRepository;
+    private final SocialSignupRepository socialSignupRepository;
     private final EmailVerificationRepository emailVerificationRepository;
     private final RefreshSessionRepository refreshSessionRepository;
     private final RefreshFamilyRevoker refreshFamilyRevoker;
@@ -66,6 +68,7 @@ public class AuthService {
     public AuthService(
             UserRepository userRepository,
             SocialAccountRepository socialAccountRepository,
+            SocialSignupRepository socialSignupRepository,
             EmailVerificationRepository emailVerificationRepository,
             RefreshSessionRepository refreshSessionRepository,
             RefreshFamilyRevoker refreshFamilyRevoker,
@@ -79,6 +82,7 @@ public class AuthService {
     ) {
         this.userRepository = userRepository;
         this.socialAccountRepository = socialAccountRepository;
+        this.socialSignupRepository = socialSignupRepository;
         this.emailVerificationRepository = emailVerificationRepository;
         this.refreshSessionRepository = refreshSessionRepository;
         this.refreshFamilyRevoker = refreshFamilyRevoker;
@@ -232,14 +236,7 @@ public class AuthService {
             throw new ApiException(ErrorCode.OAUTH_EXCHANGE_FAILED);
         }
 
-        try {
-            return transactionTemplate.execute(status -> {
-                User user = authenticateOrRegisterSocial(profile, request.nickname());
-                return issueNewSessionTokens(user, nowUtc());
-            });
-        } catch (DataIntegrityViolationException ex) {
-            return recoverSocialIntegrityConflict(profile, request.nickname());
-        }
+        return loginVerifiedSocial(profile, request.nickname());
     }
 
     public AuthDtos.TokenResponse loginApple(AuthDtos.AppleOAuthRequest request) {
@@ -256,7 +253,7 @@ public class AuthService {
             throw new ApiException(ErrorCode.OAUTH_EXCHANGE_FAILED);
         }
 
-        // Validate account availability & nickname BEFORE exchanging single-use Apple authorization code.
+        // 신규 가입에 닉네임이 주어졌다면 Apple 코드를 교환하기 전에 검증한다.
         preflightSocialLogin(verifiedProfile, request.nickname());
 
         String appleRefreshToken;
@@ -271,15 +268,42 @@ public class AuthService {
             throw new ApiException(ErrorCode.OAUTH_EXCHANGE_FAILED);
         }
 
-        SocialProfile profileWithToken = verifiedProfile.withProviderRefreshToken(appleRefreshToken);
+        return loginVerifiedSocial(verifiedProfile.withProviderRefreshToken(appleRefreshToken), request.nickname());
+    }
+
+    private AuthDtos.TokenResponse loginVerifiedSocial(SocialProfile profile, String nickname) {
+        try {
+            return transactionTemplate.execute(status ->
+                    issueNewSessionTokens(authenticateOrRegisterSocial(profile, nickname), nowUtc()));
+        } catch (ApiException ex) {
+            if (ex.errorCode() != ErrorCode.NICKNAME_REQUIRED) {
+                throw ex;
+            }
+            String token = authCrypto.generateOpaqueToken();
+            socialSignupRepository.save(authCrypto.tokenDigest(token), profile);
+            throw new SocialSignupRequiredException(token);
+        } catch (DataIntegrityViolationException ex) {
+            return transactionTemplate.execute(status -> recoverSocialIntegrityConflict(profile, nickname));
+        }
+    }
+
+    public AuthDtos.TokenResponse completeSocialSignup(AuthDtos.OAuthCompleteRequest request) {
+        String digest = authCrypto.tokenDigest(request.signupToken());
         try {
             return transactionTemplate.execute(status -> {
-                User user = authenticateOrRegisterSocial(profileWithToken, request.nickname());
-                return issueNewSessionTokens(user, nowUtc());
+                SocialProfile profile = consumeSignupToken(digest);
+                String nickname = authCrypto.normalizeNickname(request.nickname()).value();
+                return issueNewSessionTokens(authenticateOrRegisterSocial(profile, nickname), nowUtc());
             });
         } catch (DataIntegrityViolationException ex) {
-            return recoverSocialIntegrityConflict(profileWithToken, request.nickname());
+            return transactionTemplate.execute(status ->
+                    recoverSocialIntegrityConflict(consumeSignupToken(digest), request.nickname()));
         }
+    }
+
+    private SocialProfile consumeSignupToken(String digest) {
+        return socialSignupRepository.deleteUnexpired(digest)
+                .orElseThrow(() -> new ApiException(ErrorCode.INVALID_OR_EXPIRED_SIGNUP_TOKEN));
     }
 
     public void deleteAccount(String userId) {
@@ -361,7 +385,7 @@ public class AuthService {
         }
 
         if (requestedNickname == null || requestedNickname.isBlank()) {
-            throw new ApiException(ErrorCode.NICKNAME_REQUIRED);
+            return;
         }
         AuthCrypto.NormalizedNickname normalized = authCrypto.normalizeNickname(requestedNickname);
         if (userRepository.existsByNicknameKey(normalized.key())) {
@@ -531,12 +555,9 @@ public class AuthService {
     private AuthDtos.TokenResponse recoverSocialIntegrityConflict(SocialProfile profile, String requestedNickname) {
         // Resolve existing provider+subject FIRST so concurrent first-time social logins
         // authenticate the winning account instead of falsely throwing 409 nickname_already_taken.
-        Optional<AuthDtos.TokenResponse> existingLogin = transactionTemplate.execute(status -> {
-            Optional<SocialAccount> existing = socialAccountRepository
-                    .findByProviderAndProviderSubject(profile.provider(), profile.subject());
-            if (existing.isEmpty()) {
-                return Optional.empty();
-            }
+        Optional<SocialAccount> existing = socialAccountRepository
+                .findByProviderAndProviderSubject(profile.provider(), profile.subject());
+        if (existing.isPresent()) {
             User user = userRepository.findForUpdateById(existing.get().getUserId()).orElse(null);
             if (user == null || !user.isActive()) {
                 throw new ApiException(ErrorCode.USER_UNAVAILABLE);
@@ -546,10 +567,7 @@ public class AuthService {
                 existing.get().setProviderRefreshToken(profile.providerRefreshToken());
                 socialAccountRepository.saveAndFlush(existing.get());
             }
-            return Optional.of(issueNewSessionTokens(user, nowUtc()));
-        });
-        if (existingLogin != null && existingLogin.isPresent()) {
-            return existingLogin.get();
+            return issueNewSessionTokens(user, nowUtc());
         }
         if (requestedNickname != null && !requestedNickname.isBlank()) {
             AuthCrypto.NormalizedNickname normalized = authCrypto.normalizeNickname(requestedNickname);

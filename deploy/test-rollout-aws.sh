@@ -6,6 +6,7 @@ ROLLOUT_SCRIPT="$SCRIPT_DIR/rollout-aws.sh"
 
 OLD_SHA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 NEW_SHA="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+THIRD_SHA="cccccccccccccccccccccccccccccccccccccccc"
 REGISTRY="123456789012.dkr.ecr.ap-northeast-2.amazonaws.com"
 PREFIX="bottle-universe-prod"
 
@@ -203,19 +204,20 @@ EOF
 run_case() {
   local case_dir="$1"
   shift
+  local deploy_sha="${TEST_DEPLOY_SHA:-$NEW_SHA}"
   env \
     PATH="$case_dir/bin:$PATH" \
     AWS_REGION="ap-northeast-2" \
     ECR_REGISTRY="$REGISTRY" \
     ECR_REPOSITORY_PREFIX="$PREFIX" \
-    DEPLOY_SHA="$NEW_SHA" \
+    DEPLOY_SHA="$deploy_sha" \
     APP_DIR="$case_dir/app" \
     RELEASE_DIR="$case_dir/etc" \
     GIT_USER="-" \
     ROLLOUT_WAIT_TIMEOUT="10" \
     MOCK_STATE="$case_dir/state" \
     MOCK_OLD_SHA="$OLD_SHA" \
-    MOCK_NEW_SHA="$NEW_SHA" \
+    MOCK_NEW_SHA="$deploy_sha" \
     "$@" \
     bash "$ROLLOUT_SCRIPT" >"$case_dir/stdout.log" 2>"$case_dir/stderr.log"
 }
@@ -298,4 +300,24 @@ run_case "$c8" MOCK_FAIL_HEALTH_NEW=1 MOCK_FAIL_CADDY_RELOAD_ROLLBACK=1 || rc=$?
 assert_eq "2" "$rc" "case8 exit code (rollback verify failed)"
 assert_file_contains "$c8/stderr.log" "Rollback to $OLD_SHA also failed" "case8 rollback failure logged"
 
-echo "PASS: all 8 rollout-aws.sh scenarios succeeded"
+# 9. Two consecutive failed deployments after rollback checkout failure:
+#    Deploy 1 leaves dirty HEAD at NEW_SHA while release.env still records OLD_SHA;
+#    Deploy 2 (THIRD_SHA) fails health and MUST roll back both git checkout and images to OLD_SHA (never dirty NEW_SHA).
+c9="$TMP_ROOT/case9"
+setup_fixture "$c9"
+rc1=0
+TEST_DEPLOY_SHA="$NEW_SHA" run_case "$c9" MOCK_FAIL_HEALTH_NEW=1 MOCK_FAIL_ROLLBACK_CHECKOUT=1 || rc1=$?
+assert_eq "2" "$rc1" "case9 deploy1 exit code"
+assert_eq "$NEW_SHA" "$(cat "$c9/state/git_head")" "case9 dirty HEAD left at failed deploy1 commit"
+assert_file_contains "$c9/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case9 release.env still records OLD_SHA"
+
+rc2=0
+TEST_DEPLOY_SHA="$THIRD_SHA" run_case "$c9" MOCK_FAIL_HEALTH_NEW=1 || rc2=$?
+assert_eq "1" "$rc2" "case9 deploy2 exit code"
+assert_eq "$OLD_SHA" "$(cat "$c9/state/git_head")" "case9 deploy2 rolled back git_head to release.env OLD_SHA (not dirty NEW_SHA)"
+assert_eq "$REGISTRY/$PREFIX-spring-core:$OLD_SHA" "$(cat "$c9/state/spring_image")" "case9 restored spring image to OLD_SHA"
+assert_eq "$REGISTRY/$PREFIX-python-ai:$OLD_SHA" "$(cat "$c9/state/python_image")" "case9 restored python image to OLD_SHA"
+assert_file_contains "$c9/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case9 release.env untouched"
+assert_file_contains "$c9/stderr.log" "Rollback to $OLD_SHA succeeded" "case9 rollback to OLD_SHA logged"
+
+echo "PASS: all 9 rollout-aws.sh scenarios succeeded"

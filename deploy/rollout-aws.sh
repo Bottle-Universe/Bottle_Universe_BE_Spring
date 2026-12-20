@@ -25,7 +25,7 @@ run_git() {
 cd "$APP_DIR"
 test -s .env.prod
 
-PREV_GIT_SHA="$(run_git rev-parse HEAD 2>/dev/null || true)"
+PREV_RELEASE_SHA=""
 PREV_IMAGE_TAG=""
 PREV_SPRING_CORE_IMAGE=""
 PREV_PYTHON_AI_IMAGE=""
@@ -33,6 +33,7 @@ if [[ -f "$RELEASE_DIR/release.env" ]]; then
   # shellcheck disable=SC1091
   source "$RELEASE_DIR/release.env"
   PREV_IMAGE_TAG="${IMAGE_TAG:-}"
+  PREV_RELEASE_SHA="${GIT_SHA:-${IMAGE_TAG:-}}"
   PREV_SPRING_CORE_IMAGE="${SPRING_CORE_IMAGE:-}"
   PREV_PYTHON_AI_IMAGE="${PYTHON_AI_IMAGE:-}"
 fi
@@ -106,13 +107,13 @@ ensure_images_present() {
 
 rollback_release() {
   local target_tag="$PREV_IMAGE_TAG"
-  local target_git="${PREV_GIT_SHA:-$PREV_IMAGE_TAG}"
+  local target_git="$PREV_RELEASE_SHA"
   if [[ -z "$target_tag" || "$target_tag" == "$DEPLOY_SHA" ]]; then
     echo "ERROR: Deployment of $DEPLOY_SHA failed and no previous release is recorded for rollback." >&2
     return 1
   fi
-  if [[ ! "$target_git" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "ERROR: Rollback target git commit '$target_git' is invalid; refusing to mix configs and images." >&2
+  if [[ ! "$target_git" =~ ^[0-9a-f]{40}$ || "$target_git" == "$DEPLOY_SHA" ]]; then
+    echo "ERROR: Rollback target git commit '$target_git' from release.env is invalid; refusing to mix configs and images." >&2
     return 1
   fi
   echo "WARN: Deployment of $DEPLOY_SHA failed; rolling back to $target_tag (git $target_git)" >&2
@@ -152,9 +153,9 @@ EXPECTED_SPRING_IMAGE="${SPRING_CORE_IMAGE}:${IMAGE_TAG}"
 EXPECTED_PYTHON_IMAGE="${PYTHON_AI_IMAGE}:${IMAGE_TAG}"
 
 if ! "${compose[@]}" pull spring-core python-ai; then
-  echo "ERROR: Failed to pull images for $DEPLOY_SHA; restoring previous checkout." >&2
-  if [[ "$PREV_GIT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-    run_git checkout --detach "$PREV_GIT_SHA" || echo "ERROR: Failed to restore git checkout $PREV_GIT_SHA." >&2
+  echo "ERROR: Failed to pull images for $DEPLOY_SHA; restoring last known-good checkout." >&2
+  if [[ "$PREV_RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+    run_git checkout --detach "$PREV_RELEASE_SHA" || echo "ERROR: Failed to restore git checkout $PREV_RELEASE_SHA." >&2
   fi
   exit 1
 fi
@@ -168,7 +169,7 @@ fi
 
 install -d -m 0755 "$RELEASE_DIR"
 release_file="$(mktemp "$RELEASE_DIR/release.env.XXXXXXXX")"
-printf 'IMAGE_TAG=%s\nSPRING_CORE_IMAGE=%s\nPYTHON_AI_IMAGE=%s\n' \
-  "$IMAGE_TAG" "$SPRING_CORE_IMAGE" "$PYTHON_AI_IMAGE" > "$release_file"
+printf 'GIT_SHA=%s\nIMAGE_TAG=%s\nSPRING_CORE_IMAGE=%s\nPYTHON_AI_IMAGE=%s\n' \
+  "$DEPLOY_SHA" "$IMAGE_TAG" "$SPRING_CORE_IMAGE" "$PYTHON_AI_IMAGE" > "$release_file"
 mv "$release_file" "$RELEASE_DIR/release.env"
 echo "Deployed $DEPLOY_SHA"

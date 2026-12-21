@@ -436,4 +436,82 @@ class VisionScanFailureIntegrationTest extends PostgresRedisTestcontainersBase {
         assertThat(visionCb.getMetrics().getNumberOfSuccessfulCalls()).isZero();
         assertThat(VISION_CALL_COUNT.get()).isZero();
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void pythonOverloadAndUpstreamBrokenImageDoNotTripCircuitWhileGeneric400Does() {
+        CircuitBreaker visionCb = circuitBreakerRegistry.circuitBreaker("aiVision");
+        String jpegB64 = Base64.getEncoder().encodeToString(VALID_JPEG_EXIF);
+
+        HttpHeaders jsonAuth = new HttpHeaders();
+        jsonAuth.setContentType(MediaType.APPLICATION_JSON);
+        jsonAuth.setBearerAuth(accessToken);
+
+        // 1. Python 503 vision_overloaded 10 times -> 503 vision_unavailable, NO scan history, CB stays CLOSED
+        VISION_STATUS.set(503);
+        VISION_BODY.set("{\"error\":{\"code\":\"vision_overloaded\"}}");
+        for (int i = 0; i < 10; i++) {
+            ResponseEntity<Map> r = restTemplate.exchange(
+                    "/scan_base64", HttpMethod.POST,
+                    new HttpEntity<>(Map.of("image_base64", jpegB64), jsonAuth),
+                    Map.class);
+            assertThat(r.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+            assertThat(((Map<?, ?>) r.getBody().get("error")).get("code")).isEqualTo("vision_unavailable");
+        }
+        assertThat(visionCb.getState()).isEqualTo(CircuitBreaker.State.CLOSED);
+        assertThat(visionCb.getMetrics().getNumberOfFailedCalls()).isZero();
+        assertThat(jdbcClient.sql("SELECT count(*) FROM scan_histories").query(Long.class).single()).isZero();
+
+        // 2. Upstream broken-image rejection (Python 422 invalid_image) 10 times -> 422 validation_error, NO scan history, CB stays CLOSED
+        VISION_STATUS.set(422);
+        VISION_BODY.set("{\"error\":{\"code\":\"invalid_image\"}}");
+        for (int i = 0; i < 10; i++) {
+            ResponseEntity<Map> r = restTemplate.exchange(
+                    "/scan_base64", HttpMethod.POST,
+                    new HttpEntity<>(Map.of("image_base64", jpegB64), jsonAuth),
+                    Map.class);
+            assertThat(r.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+            Map<String, Object> err = (Map<String, Object>) r.getBody().get("error");
+            assertThat(err.get("code")).isEqualTo("validation_error");
+            List<Map<String, Object>> fields = (List<Map<String, Object>>) err.get("fields");
+            assertThat(fields).hasSize(1);
+            assertThat(fields.get(0).get("location")).isEqualTo(List.of("body", "image_base64"));
+            assertThat(fields.get(0).get("type")).isEqualTo("invalid_image");
+        }
+        assertThat(visionCb.getState()).isEqualTo(CircuitBreaker.State.CLOSED);
+        assertThat(visionCb.getMetrics().getNumberOfFailedCalls()).isZero();
+        assertThat(jdbcClient.sql("SELECT count(*) FROM scan_histories").query(Long.class).single()).isZero();
+
+        // Also check multipart /scan with upstream broken-image rejection -> 422 validation_error with body.image
+        HttpHeaders mpAuth = new HttpHeaders();
+        mpAuth.setContentType(MediaType.MULTIPART_FORM_DATA);
+        mpAuth.setBearerAuth(accessToken);
+        MultiValueMap<String, Object> mpForm = new LinkedMultiValueMap<>();
+        mpForm.add("image", new ByteArrayResource(VALID_JPEG_EXIF) {
+            @Override
+            public String getFilename() {
+                return "broken.jpg";
+            }
+        });
+        ResponseEntity<Map> mpBroken = restTemplate.exchange(
+                "/scan", HttpMethod.POST, new HttpEntity<>(mpForm, mpAuth), Map.class);
+        assertThat(mpBroken.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+        assertThat(((Map<?, ?>) mpBroken.getBody().get("error")).get("code")).isEqualTo("validation_error");
+        assertThat(visionCb.getState()).isEqualTo(CircuitBreaker.State.CLOSED);
+        assertThat(visionCb.getMetrics().getNumberOfFailedCalls()).isZero();
+
+        // 3. Non-image 400 (model/config error: Python 400 llm_upstream_error) 10 times -> 503 vision_unavailable AND CB transitions to OPEN
+        VISION_STATUS.set(400);
+        VISION_BODY.set("{\"error\":{\"code\":\"llm_upstream_error\"}}");
+        for (int i = 0; i < 10; i++) {
+            ResponseEntity<Map> r = restTemplate.exchange(
+                    "/scan_base64", HttpMethod.POST,
+                    new HttpEntity<>(Map.of("image_base64", jpegB64), jsonAuth),
+                    Map.class);
+            assertThat(r.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+            assertThat(((Map<?, ?>) r.getBody().get("error")).get("code")).isEqualTo("vision_unavailable");
+        }
+        assertThat(visionCb.getState()).isEqualTo(CircuitBreaker.State.OPEN);
+        assertThat(jdbcClient.sql("SELECT count(*) FROM scan_histories").query(Long.class).single()).isZero();
+    }
 }

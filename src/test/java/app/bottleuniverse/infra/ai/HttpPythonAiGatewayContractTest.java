@@ -303,17 +303,41 @@ class HttpPythonAiGatewayContractTest {
                     .contains("reason=rate_limited")
                     .contains("upstream_status=429");
 
-            // 8. Python 503 vision_overloaded -> reason=vision_overloaded upstream_status=503
+            // 8. Python 503 vision_overloaded -> VisionOverloadedException (ignored by aiVision CB) + reason=vision_overloaded
             appender.list.clear();
             statusCode.set(503);
             bodyRef.set("{\"error\":{\"code\":\"vision_overloaded\"}}");
             assertThatThrownBy(() -> gateway.extractLabel(secretImage, "image/jpeg", Map.of()))
-                    .isInstanceOf(ApiException.class)
+                    .isInstanceOf(PythonAiGateway.VisionOverloadedException.class)
                     .extracting(e -> ((ApiException) e).errorCode())
                     .isEqualTo(ErrorCode.VISION_UNAVAILABLE);
             assertThat(appender.list.get(0).getFormattedMessage())
                     .contains("reason=vision_overloaded")
                     .contains("upstream_status=503");
+
+            // 8b. Python 422 invalid_image -> VisionInvalidImageException (ignored by aiVision CB) + reason=invalid_image
+            appender.list.clear();
+            statusCode.set(422);
+            bodyRef.set("{\"error\":{\"code\":\"invalid_image\"}}");
+            assertThatThrownBy(() -> gateway.extractLabel(secretImage, "image/jpeg", Map.of()))
+                    .isInstanceOf(PythonAiGateway.VisionInvalidImageException.class)
+                    .extracting(e -> ((ApiException) e).errorCode())
+                    .isEqualTo(ErrorCode.VALIDATION_ERROR);
+            assertThat(appender.list.get(0).getFormattedMessage())
+                    .contains("reason=invalid_image")
+                    .contains("upstream_status=422");
+
+            // 8c. Python non-image 400 llm_upstream_error -> plain ApiException(VISION_UNAVAILABLE), NOT VisionInvalidImageException
+            appender.list.clear();
+            statusCode.set(400);
+            bodyRef.set("{\"error\":{\"code\":\"llm_upstream_error\"}}");
+            assertThatThrownBy(() -> gateway.extractLabel(secretImage, "image/jpeg", Map.of()))
+                    .isExactlyInstanceOf(ApiException.class)
+                    .extracting(e -> ((ApiException) e).errorCode())
+                    .isEqualTo(ErrorCode.VISION_UNAVAILABLE);
+            assertThat(appender.list.get(0).getFormattedMessage())
+                    .contains("reason=upstream_error")
+                    .contains("upstream_status=400");
 
             // 9. Normal 200 with unreadable (all-null) label -> returns empty LabelExtraction without error
             appender.list.clear();

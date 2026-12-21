@@ -1,5 +1,8 @@
 package app.bottleuniverse.infra.ai;
 
+import app.bottleuniverse.common.error.ApiException;
+import app.bottleuniverse.common.error.ErrorCode;
+import app.bottleuniverse.common.error.ErrorResponse;
 import app.bottleuniverse.lookup.LookupModels;
 
 import java.util.List;
@@ -64,6 +67,23 @@ public interface PythonAiGateway {
     class AiConfigUnavailableException extends RuntimeException {
         public AiConfigUnavailableException(String message) {
             super(message);
+        }
+    }
+
+    /** Python 비전 동시 작업 상한 초과(일시 포화) — 503 vision_unavailable로 응답하되 aiVision 서킷 실패에서 제외한다. */
+    class VisionOverloadedException extends ApiException {
+        public VisionOverloadedException() {
+            super(ErrorCode.VISION_UNAVAILABLE);
+        }
+    }
+
+    /** 비전 업스트림이 깨진·과대 이미지로 거절한 경우 — 422 validation_error로 응답하되 aiVision 서킷 실패에서 제외한다. */
+    class VisionInvalidImageException extends ApiException {
+        public VisionInvalidImageException() {
+            super(
+                    ErrorCode.VALIDATION_ERROR,
+                    List.of(new ErrorResponse.ErrorField(List.of("body", "image"), "invalid_image"))
+            );
         }
     }
 

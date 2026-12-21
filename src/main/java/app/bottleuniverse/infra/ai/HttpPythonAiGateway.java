@@ -195,6 +195,12 @@ public class HttpPythonAiGateway implements PythonAiGateway {
                 String upstreamCode = extractSafeUpstreamErrorCode(respBytes);
                 String reason = classifyUpstreamFailure(status, upstreamCode);
                 logVisionFailure(reason, String.valueOf(status), elapsedMs(startedNanos), imageByteCount, "HttpStatus" + status);
+                if ("vision_overloaded".equals(reason)) {
+                    throw new VisionOverloadedException();
+                }
+                if ("invalid_image".equals(reason)) {
+                    throw new VisionInvalidImageException();
+                }
                 throw new ApiException(ErrorCode.VISION_UNAVAILABLE);
             }
             if (respBytes == null || respBytes.length == 0) {
@@ -271,6 +277,9 @@ public class HttpPythonAiGateway implements PythonAiGateway {
     }
 
     private static String classifyUpstreamFailure(int status, String upstreamCode) {
+        if ("invalid_image".equals(upstreamCode)) {
+            return "invalid_image";
+        }
         if ("invalid_llm_output".equals(upstreamCode)) {
             return "invalid_llm_output";
         }

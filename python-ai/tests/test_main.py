@@ -268,11 +268,35 @@ class PythonAiContractTest(unittest.TestCase):
         self.assertNotIn("SENSITIVE_RAW_IMAGE_MARKER", joined_logs)
         self.assertNotIn(secret_key, joined_logs)
 
-        # 2. Upstream 502 / connection error / invalid LLM output / unexpected error -> clean JSONResponse without traceback
+        # 2. Upstream 502 / connection error / invalid LLM output / unexpected error / image-400·413 vs non-image-400 -> clean JSONResponse without traceback
         cases = [
             (
                 anthropic.APIStatusError("upstream failure body with sensitive token", response=_fake_response(502), body=None),
                 502, "llm_upstream_error", "reason=upstream_error", "upstream_status=502",
+            ),
+            (
+                anthropic.BadRequestError(
+                    "Could not process image",
+                    response=_fake_response(400),
+                    body={"type": "error", "error": {"type": "invalid_request_error", "message": "Could not process image"}},
+                ),
+                422, "invalid_image", "reason=invalid_image", "upstream_status=400",
+            ),
+            (
+                anthropic.APIStatusError(
+                    "Request entity too large",
+                    response=_fake_response(413),
+                    body={"type": "error", "error": {"type": "request_too_large", "message": "Request too large"}},
+                ),
+                422, "invalid_image", "reason=invalid_image", "upstream_status=413",
+            ),
+            (
+                anthropic.BadRequestError(
+                    "max_tokens: Field required",
+                    response=_fake_response(400),
+                    body={"type": "error", "error": {"type": "invalid_request_error", "message": "max_tokens: Field required"}},
+                ),
+                400, "llm_upstream_error", "reason=upstream_error", "upstream_status=400",
             ),
             (
                 anthropic.APIConnectionError(request=req),
@@ -420,6 +444,95 @@ class PythonAiContractTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_vision_slot_released_within_python_deadline_after_client_disconnect(self):
+        import base64
+        import http.server
+        import json
+        import socket
+        import threading
+        import time
+        import uvicorn
+
+        upstream_started = threading.Event()
+        upstream_disconnected = threading.Event()
+
+        class HangingUpstreamHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt, *_args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
+                upstream_started.set()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                try:
+                    for _ in range(12):
+                        self.wfile.write(b"1\r\n{\r\n")
+                        self.wfile.flush()
+                        time.sleep(0.1)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    upstream_disconnected.set()
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HangingUpstreamHandler)
+        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread.start()
+
+        # Bind an ephemeral port for real uvicorn running ai_main.app
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        app_port = probe.getsockname()[1]
+        probe.close()
+
+        config = uvicorn.Config(ai_main.app, host="127.0.0.1", port=app_port, log_level="error")
+        uv_server = uvicorn.Server(config)
+        uv_thread = threading.Thread(target=uv_server.run, daemon=True)
+        uv_thread.start()
+
+        try:
+            # Wait for uvicorn to listen
+            deadline_start = time.monotonic() + 3.0
+            while not uv_server.started and time.monotonic() < deadline_start:
+                time.sleep(0.02)
+            self.assertTrue(uv_server.started, "uvicorn test server failed to start")
+
+            jpeg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0\x00\x10JFIF").decode("ascii")
+            body = json.dumps({"image_base64": jpeg_b64, "mime": "image/jpeg"}).encode("utf-8")
+            raw_http = (
+                f"POST /internal/v1/vision/extract HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{app_port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"X-Internal-Token: {ai_main.INTERNAL_TOKEN}\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii") + body
+
+            with patch.object(ai_main, "BIZROUTER_API_KEY", "test-key"), \
+                 patch.object(ai_main, "BIZROUTER_BASE_URL", f"http://127.0.0.1:{upstream.server_address[1]}"), \
+                 patch.object(ai_main, "VISION_TIMEOUT_SECONDS", 0.35):
+                # Simulate Spring sending request and closing socket early
+                sock = socket.create_connection(("127.0.0.1", app_port), timeout=2.0)
+                sock.sendall(raw_http)
+                self.assertTrue(upstream_started.wait(timeout=1.5), "Upstream should receive request")
+                sock.close()
+
+                # Even after client disconnect, Python MUST release the vision slot within its own deadline
+                release_deadline = time.monotonic() + 1.0
+                while ai_main._VISION_INFLIGHT != 0 and time.monotonic() < release_deadline:
+                    time.sleep(0.02)
+                self.assertEqual(ai_main._VISION_INFLIGHT, 0)
+                self.assertTrue(upstream_disconnected.wait(timeout=0.5))
+        finally:
+            uv_server.should_exit = True
+            uv_thread.join(timeout=2.0)
+            upstream.shutdown()
+            upstream.server_close()
 
 
 if __name__ == "__main__":

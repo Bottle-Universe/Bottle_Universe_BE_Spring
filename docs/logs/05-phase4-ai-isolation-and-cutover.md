@@ -18,7 +18,7 @@
 - `HybridLookupService` + `CatalogTermStatsRefresher`: `REPEATABLE READ` GIN FTS + `search_tokens &&` 검색, 5가지 판정(`HIT/AMBIGUOUS/LOW_CONFIDENCE/ENRICHED/MISS`), `saveWeb` 시 30초 최소 간격 비동기 쓰로틀 `REFRESH MATERIALIZED VIEW CONCURRENTLY` (신규 웹 보강 상품의 전역 DF/IDF 반영은 최대 30초 지연 트레이드오프).
 
 ### 1.3 Resilience4j 장애 격리 & Python 3.10 AI 마이크로서비스 (`infra/ai/`, `python-ai/`)
-- `HttpPythonAiGateway`: `aiVision`, `aiEnrich`, `aiFlavor`, `aiReviewAnalysis` 도메인별 CircuitBreaker + Bulkhead + 동기 `RestClient` 소켓 타임아웃(connect 2~3s / read `aiVision` 23s[Python 20s 초과 보장] · `aiFlavor` 8s · `aiEnrich` 45s[Python 전체 마감 38s 초과 보장] · `aiReviewAnalysis` 50s) + `X-Internal-Token` 인증 + 도메인별 장애 처리(`aiVision` 이미지 포함 스캔 실패 시 503 `vision_unavailable` 및 스캔 이력 미저장, 힌트 전용 `/scan`·`StubFlavorVectorizer`·`aiEnrich` `MISS` 폴백).
+- `HttpPythonAiGateway`: `aiVision`, `aiEnrich`, `aiFlavor`, `aiReviewAnalysis` 도메인별 CircuitBreaker + Bulkhead + 타임아웃(`aiVision` Java `HttpClient` 23s 벽시계 기한·취소 / Python 비동기 비전 20s 벽시계 기한·동시성 상한, `aiFlavor` 8s · `aiEnrich` 45s[Python 전체 마감 38s 초과] · `aiReviewAnalysis` 50s 동기 `RestClient`) + `X-Internal-Token` 인증 + 도메인별 장애 처리(`aiVision` 이미지 스캔 실패 시 503 `vision_unavailable` 및 이력 미저장, 업스트림 이미지 거절 400/413은 422 `validation_error`로 서킷 제외, 벌크헤드/Python 포화도 서킷 제외, 힌트 전용 `/scan`·`StubFlavorVectorizer`·`aiEnrich` `MISS` 폴백).
 - `python-ai/`: `python:3.10-slim` 고정 Dockerfile(`numpy`/`scikit-learn`/`umap-learn` 및 `FlavorEmbedder` 포함), **BizRouter** 게이트웨이 연동:
   - `/internal/v1/vision/extract`: Claude Vision 추출(API 키 미설정 시 힌트 폴백)
   - `/internal/v1/enrich`: 원본 `enricher.py`의 `web_search_20250305` + `pause_turn` 루프 + `emit_product` 1:1 이식, 전체 벽시계 마감(`ENRICH_TOTAL_DEADLINE_SECONDS=38s`, `WEB_ENRICH_ENABLED=false` 옵트인 기본값)

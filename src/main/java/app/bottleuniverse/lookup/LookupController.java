@@ -110,7 +110,12 @@ public class LookupController {
         lookupService.requireCatalogReady();
         byte[] imageBytes = decodeStrictBase64Image(request.imageBase64());
         String detectedMime = validateAndDetectImageMime(imageBytes, "image_base64");
-        LookupModels.LabelExtraction ex = aiGateway.extractLabel(imageBytes, detectedMime, Map.of());
+        LookupModels.LabelExtraction ex;
+        try {
+            ex = aiGateway.extractLabel(imageBytes, detectedMime, Map.of());
+        } catch (PythonAiGateway.VisionInvalidImageException invalidEx) {
+            throw invalidImageException("image_base64", "invalid_image");
+        }
         Map<String, Object> result = lookupService.lookupCatalogChecked(ex);
         Map<String, Object> exMap = ex.toMap();
         UUID scanId = scanHistoryService.recordScanSafely(user != null ? user.id() : null, exMap, result);

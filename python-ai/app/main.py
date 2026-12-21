@@ -223,6 +223,43 @@ def _estimate_base64_bytes(b64: Optional[str]) -> int:
     return max(0, (len(s) * 3) // 4 - padding)
 
 
+_UPSTREAM_IMAGE_ERROR_MARKERS = (
+    "could not process image",
+    "invalid image",
+    "image does not match",
+    "unsupported image",
+    "corrupt image",
+    "image exceeds",
+    "image is too large",
+    "image dimensions",
+    "image cannot be",
+    "failed to decode image",
+    "invalid base64",
+    "media_type",
+    "source.data",
+)
+
+
+def _is_upstream_image_rejection(exc: anthropic.APIStatusError) -> bool:
+    if exc.status_code == 413:
+        return True
+    if exc.status_code != 400:
+        return False
+    parts: list[str] = []
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict) and isinstance(err.get("message"), str):
+            parts.append(err["message"])
+        if isinstance(body.get("message"), str):
+            parts.append(body["message"])
+    elif isinstance(body, str):
+        parts.append(body)
+    parts.append(str(exc))
+    combined = " ".join(parts).lower()
+    return any(marker in combined for marker in _UPSTREAM_IMAGE_ERROR_MARKERS)
+
+
 def _map_vision_failure(exc: Exception) -> tuple[str, str, int, str]:
     """Return (log_reason, upstream_status_str, http_status, error_code) with no sensitive data."""
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError, anthropic.APITimeoutError)):
@@ -238,6 +275,8 @@ def _map_vision_failure(exc: Exception) -> tuple[str, str, int, str]:
     if isinstance(exc, anthropic.RateLimitError):
         return ("rate_limited", str(exc.status_code), 429, "llm_rate_limited")
     if isinstance(exc, anthropic.APIStatusError):
+        if _is_upstream_image_rejection(exc):
+            return ("invalid_image", str(exc.status_code), 422, "invalid_image")
         status = exc.status_code if 400 <= exc.status_code < 500 else 502
         return ("upstream_error", str(exc.status_code), status, "llm_upstream_error")
     if isinstance(exc, HTTPException):

@@ -170,7 +170,7 @@ app:
       review-analysis-model: ${REVIEW_ANALYSIS_MODEL:anthropic/claude-opus-5.5}
       review-analysis-effort: ${REVIEW_ANALYSIS_EFFORT:high}
 
-# Synchronous RestClient enforces connect/read timeouts directly (aiVision 23s > python 20s, aiFlavor 8s, aiEnrich 45s > python 38s deadline, aiReviewAnalysis 50s).
+# aiVision uses Java HttpClient with a 23s wall-clock deadline + cancellation (python-ai async vision enforces a 20s wall-clock deadline and concurrency cap); aiFlavor(8s), aiEnrich(45s > python 38s deadline), and aiReviewAnalysis(50s) use synchronous RestClient connect/read timeouts.
 resilience4j:
   circuitbreaker:
     instances:
@@ -181,6 +181,8 @@ resilience4j:
         waitDurationInOpenState: 30s
         ignoreExceptions:
           - io.github.resilience4j.bulkhead.BulkheadFullException
+          - app.bottleuniverse.infra.ai.PythonAiGateway$VisionOverloadedException
+          - app.bottleuniverse.infra.ai.PythonAiGateway$VisionInvalidImageException
       aiEnrich:
         slidingWindowSize: 10
         minimumNumberOfCalls: 10

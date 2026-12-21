@@ -61,7 +61,7 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ErrorResponse> handleApiException(ApiException ex) {
         ErrorCode code = ex.errorCode();
         ResponseEntity.BodyBuilder builder = ResponseEntity.status(code.status());
-        if (code == ErrorCode.AUTH_TEMPORARILY_UNAVAILABLE) {
+        if (code == ErrorCode.AUTH_TEMPORARILY_UNAVAILABLE || code == ErrorCode.VISION_UNAVAILABLE) {
             builder.cacheControl(CacheControl.noStore())
                     .header(HttpHeaders.RETRY_AFTER, "5");
         }

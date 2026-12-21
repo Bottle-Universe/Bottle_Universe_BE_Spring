@@ -162,6 +162,7 @@ app:
     python-service:
       base-url: ${PYTHON_AI_BASE_URL:http://localhost:8081}
       internal-token: ${PYTHON_AI_INTERNAL_TOKEN:dev-internal-token}
+      vision-read-timeout: ${PYTHON_AI_VISION_READ_TIMEOUT:23s}
     gateway:
       provider: bizrouter
       base-url: ${BIZROUTER_BASE_URL:https://api.bizrouter.ai}
@@ -169,7 +170,7 @@ app:
       review-analysis-model: ${REVIEW_ANALYSIS_MODEL:anthropic/claude-opus-5.5}
       review-analysis-effort: ${REVIEW_ANALYSIS_EFFORT:high}
 
-# Synchronous RestClient enforces connect/read timeouts directly (aiVision 8s, aiEnrich 45s > python 38s deadline, aiReviewAnalysis 50s).
+# aiVision uses Java HttpClient with a 23s wall-clock deadline + cancellation (python-ai async vision enforces a 20s wall-clock deadline and concurrency cap); aiFlavor(8s), aiEnrich(45s > python 38s deadline), and aiReviewAnalysis(50s) use synchronous RestClient connect/read timeouts.
 resilience4j:
   circuitbreaker:
     instances:
@@ -178,6 +179,10 @@ resilience4j:
         minimumNumberOfCalls: 10
         failureRateThreshold: 50
         waitDurationInOpenState: 30s
+        ignoreExceptions:
+          - io.github.resilience4j.bulkhead.BulkheadFullException
+          - app.bottleuniverse.infra.ai.PythonAiGateway$VisionOverloadedException
+          - app.bottleuniverse.infra.ai.PythonAiGateway$VisionInvalidImageException
       aiEnrich:
         slidingWindowSize: 10
         minimumNumberOfCalls: 10

@@ -202,6 +202,354 @@ class PythonAiContractTest(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             self.assertFalse(resp.json()["flavor_space_fitted"])
 
+    def test_vision_extract_timeout_config_and_safe_failure_logging(self):
+        import base64
+
+        self.assertEqual(ai_main.VISION_TIMEOUT_SECONDS, 20.0)
+        self.assertEqual(ai_main.VISION_MAX_CONCURRENT, 10)
+        # 5s connect timeout cap applies ONLY to vision async client, NOT general _bizrouter_client
+        general_client = ai_main._bizrouter_client("bottle-universe-enrich", timeout=15.0)
+        self.assertEqual(general_client.timeout, 15.0)
+        vision_client = ai_main._bizrouter_vision_async_client(ai_main.VISION_TIMEOUT_SECONDS)
+        self.assertEqual(vision_client.timeout.read, 20.0)
+        self.assertEqual(vision_client.timeout.connect, 5.0)
+
+        secret_raw = b"\xff\xd8\xff\xe0SENSITIVE_RAW_IMAGE_MARKER_BYTES_1234567890"
+        secret_b64 = base64.b64encode(secret_raw).decode("ascii")
+        secret_key = "sk-live-very-secret-bizrouter-key-999"
+        req = httpx.Request("POST", "https://api.bizrouter.ai/v1/messages")
+
+        class _FakeAsyncClient:
+            def __init__(self, handler):
+                self._handler = handler
+                self.closed = False
+                self.messages = types.SimpleNamespace(create=self._create)
+
+            async def _create(self, **kwargs):
+                return await self._handler(**kwargs)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                self.closed = True
+                return False
+
+        # 1. Timeout -> 504 llm_timeout + structured warning log (no image content / no API key)
+        captured_timeouts = []
+
+        def make_timeout_client(timeout):
+            captured_timeouts.append(timeout)
+
+            async def _raise(**_kw):
+                raise anthropic.APITimeoutError(request=req)
+
+            return _FakeAsyncClient(_raise)
+
+        with patch.object(ai_main, "BIZROUTER_API_KEY", secret_key), \
+             patch.object(ai_main, "_bizrouter_vision_async_client", side_effect=make_timeout_client), \
+             self.assertLogs("python_ai", level="WARNING") as cm:
+            resp = self.client.post(
+                "/internal/v1/vision/extract",
+                json={"image_base64": secret_b64, "mime": "image/jpeg"},
+                headers=self.headers,
+            )
+        self.assertEqual(resp.status_code, 504)
+        self.assertEqual(resp.json()["error"]["code"], "llm_timeout")
+        self.assertEqual(captured_timeouts, [20.0])
+        self.assertEqual(ai_main._VISION_INFLIGHT, 0)
+        joined_logs = "\n".join(cm.output)
+        self.assertIn("vision_extract_failed", joined_logs)
+        self.assertIn("reason=timeout", joined_logs)
+        self.assertIn("upstream_status=none", joined_logs)
+        self.assertIn("elapsed_ms=", joined_logs)
+        self.assertIn(f"image_bytes={len(secret_raw)}", joined_logs)
+        self.assertNotIn(secret_b64, joined_logs)
+        self.assertNotIn("SENSITIVE_RAW_IMAGE_MARKER", joined_logs)
+        self.assertNotIn(secret_key, joined_logs)
+
+        # 2. Upstream 502 / connection error / invalid LLM output / unexpected error / image-400·413 vs non-image-400 -> clean JSONResponse without traceback
+        cases = [
+            (
+                anthropic.APIStatusError("upstream failure body with sensitive token", response=_fake_response(502), body=None),
+                502, "llm_upstream_error", "reason=upstream_error", "upstream_status=502",
+            ),
+            (
+                anthropic.BadRequestError(
+                    "Could not process image",
+                    response=_fake_response(400),
+                    body={"type": "error", "error": {"type": "invalid_request_error", "message": "Could not process image"}},
+                ),
+                422, "invalid_image", "reason=invalid_image", "upstream_status=400",
+            ),
+            (
+                anthropic.APIStatusError(
+                    "Request entity too large",
+                    response=_fake_response(413),
+                    body={"type": "error", "error": {"type": "request_too_large", "message": "Request too large"}},
+                ),
+                422, "invalid_image", "reason=invalid_image", "upstream_status=413",
+            ),
+            (
+                anthropic.BadRequestError(
+                    "max_tokens: Field required",
+                    response=_fake_response(400),
+                    body={"type": "error", "error": {"type": "invalid_request_error", "message": "max_tokens: Field required"}},
+                ),
+                400, "llm_upstream_error", "reason=upstream_error", "upstream_status=400",
+            ),
+            (
+                anthropic.BadRequestError(
+                    "media_type: Extra inputs are not permitted",
+                    response=_fake_response(400),
+                    body={"type": "error", "error": {"type": "invalid_request_error", "message": "media_type: Extra inputs are not permitted"}},
+                ),
+                400, "llm_upstream_error", "reason=upstream_error", "upstream_status=400",
+            ),
+            (
+                anthropic.BadRequestError(
+                    "source.data: Field required",
+                    response=_fake_response(400),
+                    body={"type": "error", "error": {"type": "invalid_request_error", "message": "source.data: Field required"}},
+                ),
+                400, "llm_upstream_error", "reason=upstream_error", "upstream_status=400",
+            ),
+            (
+                anthropic.APIConnectionError(request=req),
+                502, "llm_connection_error", "reason=llm_connection_error", "upstream_status=none",
+            ),
+            (
+                RuntimeError("unexpected internal secret message"),
+                502, "llm_upstream_error", "reason=unexpected_error", "upstream_status=none",
+            ),
+        ]
+        for exc, expected_status, expected_code, expected_reason, expected_up in cases:
+            with self.subTest(expected_code=expected_code, expected_reason=expected_reason):
+                async def _raise_case(_exc=exc, **_kw):
+                    raise _exc
+
+                with patch.object(ai_main, "BIZROUTER_API_KEY", secret_key), \
+                     patch.object(ai_main, "_bizrouter_vision_async_client", return_value=_FakeAsyncClient(_raise_case)), \
+                     self.assertLogs("python_ai", level="WARNING") as cm_case:
+                    r = self.client.post(
+                        "/internal/v1/vision/extract",
+                        json={"image_base64": secret_b64, "mime": "image/jpeg"},
+                        headers=self.headers,
+                    )
+                self.assertEqual(r.status_code, expected_status)
+                self.assertEqual(r.json()["error"]["code"], expected_code)
+                self.assertEqual(ai_main._VISION_INFLIGHT, 0)
+                logs_case = "\n".join(cm_case.output)
+                self.assertIn(expected_reason, logs_case)
+                self.assertIn(expected_up, logs_case)
+                self.assertNotIn("sensitive token", logs_case)
+                self.assertNotIn("unexpected internal secret message", logs_case)
+                self.assertNotIn(secret_b64, logs_case)
+                self.assertNotIn(secret_key, logs_case)
+
+        # Non-JSON model text -> 502 invalid_llm_output
+        async def _non_json(**_kw):
+            return types.SimpleNamespace(content=[types.SimpleNamespace(type="text", text="not valid json")])
+
+        with patch.object(ai_main, "BIZROUTER_API_KEY", secret_key), \
+             patch.object(ai_main, "_bizrouter_vision_async_client", return_value=_FakeAsyncClient(_non_json)), \
+             self.assertLogs("python_ai", level="WARNING") as cm_bad:
+            r_bad = self.client.post(
+                "/internal/v1/vision/extract",
+                json={"image_base64": secret_b64, "mime": "image/jpeg"},
+                headers=self.headers,
+            )
+        self.assertEqual(r_bad.status_code, 502)
+        self.assertEqual(r_bad.json()["error"]["code"], "invalid_llm_output")
+        self.assertIn("reason=invalid_llm_output", "\n".join(cm_bad.output))
+
+        # 3. Normal 200 response where model couldn't read label (all nulls) -> 200 OK
+        async def _null_ok(**_kw):
+            return types.SimpleNamespace(
+                content=[types.SimpleNamespace(
+                    type="text",
+                    text='{"producer":null,"brand":null,"expression":null,"age":null,"abv":null,"cask":null,"vintage":null,"category":null,"country":null,"confidence":0.0}',
+                )]
+            )
+
+        with patch.object(ai_main, "BIZROUTER_API_KEY", secret_key), \
+             patch.object(ai_main, "_bizrouter_vision_async_client", return_value=_FakeAsyncClient(_null_ok)):
+            resp3 = self.client.post(
+                "/internal/v1/vision/extract",
+                json={"image_base64": secret_b64, "mime": "image/jpeg"},
+                headers=self.headers,
+            )
+        self.assertEqual(resp3.status_code, 200)
+        self.assertIsNone(resp3.json()["producer"])
+        self.assertEqual(resp3.json()["confidence"], 0.0)
+
+    def test_vision_wall_clock_deadline_cancels_chunked_upstream_and_enforces_concurrency_cap(self):
+        import base64
+        import http.server
+        import threading
+        import time
+
+        client_disconnected = threading.Event()
+        chunks_sent = []
+
+        class SlowChunkedHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt, *_args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                try:
+                    # 8 chunks x 0.12s = 0.96s total, while each chunk gap (0.12s) < 0.35s deadline
+                    for i in range(8):
+                        chunk = b'{"x":"' + (b"a" * 32) + b'"}'
+                        self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                        self.wfile.flush()
+                        chunks_sent.append(i)
+                        time.sleep(0.12)
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    client_disconnected.set()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowChunkedHandler)
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            port = server.server_address[1]
+            jpeg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0\x00\x10JFIF").decode("ascii")
+            started = time.monotonic()
+            with patch.object(ai_main, "BIZROUTER_API_KEY", "test-key"), \
+                 patch.object(ai_main, "BIZROUTER_BASE_URL", f"http://127.0.0.1:{port}"), \
+                 patch.object(ai_main, "VISION_TIMEOUT_SECONDS", 0.35), \
+                 self.assertLogs("python_ai", level="WARNING") as cm:
+                resp = self.client.post(
+                    "/internal/v1/vision/extract",
+                    json={"image_base64": jpeg_b64, "mime": "image/jpeg"},
+                    headers=self.headers,
+                )
+            elapsed = time.monotonic() - started
+            self.assertEqual(resp.status_code, 504)
+            self.assertEqual(resp.json()["error"]["code"], "llm_timeout")
+            self.assertLess(elapsed, 0.70, f"Wall-clock deadline failed to abort chunked stream in time: {elapsed:.3f}s")
+            self.assertIn("reason=timeout", "\n".join(cm.output))
+            self.assertEqual(ai_main._VISION_INFLIGHT, 0)
+            self.assertTrue(client_disconnected.wait(timeout=0.5), "Upstream connection should be closed on timeout cancellation")
+            self.assertLess(len(chunks_sent), 8)
+
+            # Concurrency cap saturation -> immediate 503 vision_overloaded without calling upstream
+            with patch.object(ai_main, "BIZROUTER_API_KEY", "test-key"), \
+                 patch.object(ai_main, "VISION_MAX_CONCURRENT", 1), \
+                 patch.object(ai_main, "_VISION_INFLIGHT", 1), \
+                 self.assertLogs("python_ai", level="WARNING") as cm_cap:
+                resp_cap = self.client.post(
+                    "/internal/v1/vision/extract",
+                    json={"image_base64": jpeg_b64, "mime": "image/jpeg"},
+                    headers=self.headers,
+                )
+            self.assertEqual(resp_cap.status_code, 503)
+            self.assertEqual(resp_cap.json()["error"]["code"], "vision_overloaded")
+            self.assertIn("reason=concurrency_limit", "\n".join(cm_cap.output))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_vision_slot_released_within_python_deadline_after_client_disconnect(self):
+        import base64
+        import http.server
+        import json
+        import socket
+        import threading
+        import time
+        import uvicorn
+
+        upstream_started = threading.Event()
+        upstream_disconnected = threading.Event()
+
+        class HangingUpstreamHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt, *_args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
+                upstream_started.set()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                try:
+                    for _ in range(12):
+                        self.wfile.write(b"1\r\n{\r\n")
+                        self.wfile.flush()
+                        time.sleep(0.1)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    upstream_disconnected.set()
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HangingUpstreamHandler)
+        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread.start()
+
+        # Bind an ephemeral port for real uvicorn running ai_main.app
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        app_port = probe.getsockname()[1]
+        probe.close()
+
+        config = uvicorn.Config(ai_main.app, host="127.0.0.1", port=app_port, log_level="error")
+        uv_server = uvicorn.Server(config)
+        uv_thread = threading.Thread(target=uv_server.run, daemon=True)
+        uv_thread.start()
+
+        try:
+            # Wait for uvicorn to listen
+            deadline_start = time.monotonic() + 3.0
+            while not uv_server.started and time.monotonic() < deadline_start:
+                time.sleep(0.02)
+            self.assertTrue(uv_server.started, "uvicorn test server failed to start")
+
+            jpeg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0\x00\x10JFIF").decode("ascii")
+            body = json.dumps({"image_base64": jpeg_b64, "mime": "image/jpeg"}).encode("utf-8")
+            raw_http = (
+                f"POST /internal/v1/vision/extract HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{app_port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"X-Internal-Token: {ai_main.INTERNAL_TOKEN}\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii") + body
+
+            with patch.object(ai_main, "BIZROUTER_API_KEY", "test-key"), \
+                 patch.object(ai_main, "BIZROUTER_BASE_URL", f"http://127.0.0.1:{upstream.server_address[1]}"), \
+                 patch.object(ai_main, "VISION_TIMEOUT_SECONDS", 0.35):
+                # Simulate Spring sending request and closing socket early
+                sock = socket.create_connection(("127.0.0.1", app_port), timeout=2.0)
+                sock.sendall(raw_http)
+                self.assertTrue(upstream_started.wait(timeout=1.5), "Upstream should receive request")
+                sock.close()
+
+                # Even after client disconnect, Python MUST release the vision slot within its own deadline
+                release_deadline = time.monotonic() + 1.0
+                while ai_main._VISION_INFLIGHT != 0 and time.monotonic() < release_deadline:
+                    time.sleep(0.02)
+                self.assertEqual(ai_main._VISION_INFLIGHT, 0)
+                self.assertTrue(upstream_disconnected.wait(timeout=0.5))
+        finally:
+            uv_server.should_exit = True
+            uv_thread.join(timeout=2.0)
+            upstream.shutdown()
+            upstream.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

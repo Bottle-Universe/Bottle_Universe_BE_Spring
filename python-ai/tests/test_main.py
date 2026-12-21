@@ -299,6 +299,22 @@ class PythonAiContractTest(unittest.TestCase):
                 400, "llm_upstream_error", "reason=upstream_error", "upstream_status=400",
             ),
             (
+                anthropic.BadRequestError(
+                    "media_type: Extra inputs are not permitted",
+                    response=_fake_response(400),
+                    body={"type": "error", "error": {"type": "invalid_request_error", "message": "media_type: Extra inputs are not permitted"}},
+                ),
+                400, "llm_upstream_error", "reason=upstream_error", "upstream_status=400",
+            ),
+            (
+                anthropic.BadRequestError(
+                    "source.data: Field required",
+                    response=_fake_response(400),
+                    body={"type": "error", "error": {"type": "invalid_request_error", "message": "source.data: Field required"}},
+                ),
+                400, "llm_upstream_error", "reason=upstream_error", "upstream_status=400",
+            ),
+            (
                 anthropic.APIConnectionError(request=req),
                 502, "llm_connection_error", "reason=llm_connection_error", "upstream_status=none",
             ),

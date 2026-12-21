@@ -235,8 +235,6 @@ _UPSTREAM_IMAGE_ERROR_MARKERS = (
     "image cannot be",
     "failed to decode image",
     "invalid base64",
-    "media_type",
-    "source.data",
 )
 
 

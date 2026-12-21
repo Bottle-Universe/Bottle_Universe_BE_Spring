@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager
 from typing import Any, Optional
 
 import anthropic
+import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -31,6 +32,9 @@ BIZROUTER_BASE_URL = os.getenv("BIZROUTER_BASE_URL", "https://api.bizrouter.ai")
 BIZROUTER_API_KEY = os.getenv("BIZROUTER_API_KEY", "").strip()
 WEB_ENRICH_ENABLED = os.getenv("WEB_ENRICH_ENABLED", "false").strip().lower() in ("1", "true", "yes")
 ENRICH_TOTAL_DEADLINE_SECONDS = float(os.getenv("ENRICH_TOTAL_DEADLINE_SECONDS", "38.0"))
+VISION_TIMEOUT_SECONDS = float(os.getenv("VISION_TIMEOUT_SECONDS", "20.0"))
+if VISION_TIMEOUT_SECONDS <= 0:
+    VISION_TIMEOUT_SECONDS = 20.0
 VISION_MODEL = os.getenv("VISION_MODEL", "anthropic/claude-sonnet-4-5")
 ENRICH_MODEL = os.getenv("ENRICH_MODEL", "anthropic/claude-sonnet-4-5")
 FLAVOR_MODEL = os.getenv("FLAVOR_MODEL", "anthropic/claude-haiku-4-5")
@@ -168,10 +172,36 @@ def _bizrouter_client(title: str, timeout: float = 45.0) -> anthropic.Anthropic:
     return anthropic.Anthropic(
         api_key=BIZROUTER_API_KEY,
         base_url=BIZROUTER_BASE_URL,
-        timeout=timeout,
+        timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
         max_retries=0,
         default_headers={"X-Title": title},
     )
+
+
+def _estimate_base64_bytes(b64: Optional[str]) -> int:
+    if not b64:
+        return 0
+    s = b64.strip()
+    if s.startswith("data:") and "," in s:
+        s = s.split(",", 1)[1].strip()
+    if not s:
+        return 0
+    padding = 2 if s.endswith("==") else (1 if s.endswith("=") else 0)
+    return max(0, (len(s) * 3) // 4 - padding)
+
+
+def _classify_vision_failure(exc: Exception) -> tuple[str, str]:
+    if isinstance(exc, anthropic.APITimeoutError):
+        return ("timeout", "none")
+    if isinstance(exc, anthropic.APIConnectionError):
+        return ("connection_error", "none")
+    if isinstance(exc, anthropic.RateLimitError):
+        return ("rate_limited", str(exc.status_code))
+    if isinstance(exc, anthropic.APIStatusError):
+        return ("upstream_error", str(exc.status_code))
+    if isinstance(exc, HTTPException):
+        return ("invalid_llm_output", str(exc.status_code))
+    return ("unexpected_error", "none")
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -298,26 +328,42 @@ def extract_label(body: VisionExtractIn):
         }
 
     mime = body.mime if body.mime in ("image/jpeg", "image/png", "image/webp", "image/gif") else "image/jpeg"
-    client = _bizrouter_client("bottle-universe-vision", timeout=7.0)
+    image_bytes = _estimate_base64_bytes(body.image_base64)
+    started = time.monotonic()
+    client = _bizrouter_client("bottle-universe-vision", timeout=VISION_TIMEOUT_SECONDS)
     prompt = (
         "Read the bottle label in this image and return ONLY a single JSON object with keys: "
         "producer, brand, expression, age, abv (number or null), cask, vintage, category "
         "(one of 위스키, 와인, 맥주, 사케 or null), country, confidence (0..1 float). "
         "Use null for unknown fields."
     )
-    resp = client.messages.create(
-        model=VISION_MODEL,
-        max_tokens=512,
-        messages=[{
-            "role": "user",
-            "content": [
-                {"type": "image", "source": {"type": "base64", "media_type": mime, "data": body.image_base64}},
-                {"type": "text", "text": prompt},
-            ],
-        }],
-    )
-    text = "\n".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
-    parsed = _extract_json_object(text)
+    try:
+        resp = client.messages.create(
+            model=VISION_MODEL,
+            max_tokens=512,
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": mime, "data": body.image_base64}},
+                    {"type": "text", "text": prompt},
+                ],
+            }],
+        )
+        text = "\n".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
+        parsed = _extract_json_object(text)
+    except Exception as exc:
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        reason, upstream_status = _classify_vision_failure(exc)
+        logger.warning(
+            "vision_extract_failed reason=%s upstream_status=%s elapsed_ms=%d image_bytes=%d timeout_s=%.1f exception=%s",
+            reason,
+            upstream_status,
+            elapsed_ms,
+            image_bytes,
+            VISION_TIMEOUT_SECONDS,
+            type(exc).__name__,
+        )
+        raise
     return {
         "producer": parsed.get("producer") or hint.get("producer"),
         "brand": parsed.get("brand") or hint.get("brand"),

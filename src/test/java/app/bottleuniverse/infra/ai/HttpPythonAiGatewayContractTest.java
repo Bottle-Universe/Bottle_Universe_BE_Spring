@@ -1,17 +1,28 @@
 package app.bottleuniverse.infra.ai;
 
+import app.bottleuniverse.common.error.ApiException;
+import app.bottleuniverse.common.error.ErrorCode;
 import app.bottleuniverse.config.AiProperties;
 import app.bottleuniverse.flavor.StubFlavorVectorizer;
 import app.bottleuniverse.lookup.LookupModels;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Base64;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -137,5 +148,135 @@ class HttpPythonAiGatewayContractTest {
         assertThat(result.get().attributes())
                 .containsKeys("producer", "web_confidence")
                 .doesNotContainKeys("cask", "extra_user_note");
+    }
+
+    @Test
+    void extractLabelDefaultReadTimeoutExceedsPython20sAndFailsWith503AndSafeLogs() throws Exception {
+        AtomicInteger statusCode = new AtomicInteger(200);
+        AtomicReference<String> bodyRef = new AtomicReference<>("{}");
+        AtomicLong delayMs = new AtomicLong(0L);
+        AtomicInteger hitCount = new AtomicInteger(0);
+
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        server.createContext("/internal/v1/vision/extract", ex -> {
+            hitCount.incrementAndGet();
+            long sleep = delayMs.get();
+            if (sleep > 0) {
+                try {
+                    Thread.sleep(sleep);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            byte[] bytes = bodyRef.get().getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(statusCode.get(), bytes.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(bytes);
+            }
+        });
+        server.start();
+
+        String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+        String secretToken = "super-secret-internal-token-xyz";
+        AiProperties props = new AiProperties(
+                new AiProperties.PythonService(baseUrl, secretToken),
+                new AiProperties.Gateway("bizrouter", "https://api.bizrouter.ai", "", "anthropic/claude-opus-5.5", "high")
+        );
+
+        // Default Spring vision read timeout MUST be 23s (strictly greater than Python's 20s)
+        HttpPythonAiGateway defaultGateway = new HttpPythonAiGateway(props, new StubFlavorVectorizer(), "test");
+        assertThat(defaultGateway.visionReadTimeout()).isEqualTo(Duration.ofSeconds(23));
+
+        // Short read timeout gateway for deterministic socket timeout test
+        HttpPythonAiGateway gateway = new HttpPythonAiGateway(
+                props, new StubFlavorVectorizer(), "test", Duration.ofMillis(250));
+
+        Logger logger = (Logger) LoggerFactory.getLogger(HttpPythonAiGateway.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            byte[] secretImage = "RAW_IMAGE_SECRET_PAYLOAD_987654321".getBytes(StandardCharsets.UTF_8);
+            String secretImageB64 = Base64.getEncoder().encodeToString(secretImage);
+
+            // 1. No-image hint-only call returns hint directly without invoking HTTP server
+            LookupModels.LabelExtraction hintOnly = gateway.extractLabel(
+                    null, null, Map.of("producer", "Lagavulin", "expression", "16"));
+            assertThat(hintOnly.producer()).isEqualTo("Lagavulin");
+            assertThat(hitCount.get()).isZero();
+
+            // 2. Socket read timeout -> 503 VISION_UNAVAILABLE + safe timeout log
+            delayMs.set(600L);
+            assertThatThrownBy(() -> gateway.extractLabel(secretImage, "image/jpeg", Map.of()))
+                    .isInstanceOf(ApiException.class)
+                    .extracting(e -> ((ApiException) e).errorCode())
+                    .isEqualTo(ErrorCode.VISION_UNAVAILABLE);
+            assertThat(appender.list).hasSize(1);
+            String timeoutLog = appender.list.get(0).getFormattedMessage();
+            assertThat(timeoutLog)
+                    .contains("reason=timeout")
+                    .contains("upstream_status=none")
+                    .contains("elapsed_ms=")
+                    .contains("image_bytes=" + secretImage.length)
+                    .doesNotContain("RAW_IMAGE_SECRET_PAYLOAD")
+                    .doesNotContain(secretImageB64)
+                    .doesNotContain(secretToken);
+
+            // 3. Python 504 llm_timeout -> 503 VISION_UNAVAILABLE + reason=timeout upstream_status=504
+            appender.list.clear();
+            delayMs.set(0L);
+            statusCode.set(504);
+            bodyRef.set("{\"error\":{\"code\":\"llm_timeout\"}}");
+            assertThatThrownBy(() -> gateway.extractLabel(secretImage, "image/jpeg", Map.of()))
+                    .isInstanceOf(ApiException.class)
+                    .extracting(e -> ((ApiException) e).errorCode())
+                    .isEqualTo(ErrorCode.VISION_UNAVAILABLE);
+            assertThat(appender.list).hasSize(1);
+            assertThat(appender.list.get(0).getFormattedMessage())
+                    .contains("reason=timeout")
+                    .contains("upstream_status=504")
+                    .contains("image_bytes=" + secretImage.length)
+                    .doesNotContain(secretToken);
+
+            // 4. Python 502 llm_upstream_error -> 503 VISION_UNAVAILABLE + reason=upstream_error upstream_status=502
+            appender.list.clear();
+            statusCode.set(502);
+            bodyRef.set("{\"error\":{\"code\":\"llm_upstream_error\"}}");
+            assertThatThrownBy(() -> gateway.extractLabel(secretImage, "image/jpeg", Map.of()))
+                    .isInstanceOf(ApiException.class)
+                    .extracting(e -> ((ApiException) e).errorCode())
+                    .isEqualTo(ErrorCode.VISION_UNAVAILABLE);
+            assertThat(appender.list).hasSize(1);
+            assertThat(appender.list.get(0).getFormattedMessage())
+                    .contains("reason=upstream_error")
+                    .contains("upstream_status=502")
+                    .contains("image_bytes=" + secretImage.length);
+
+            // 5. Python 429 llm_rate_limited -> 503 VISION_UNAVAILABLE + reason=rate_limited upstream_status=429
+            appender.list.clear();
+            statusCode.set(429);
+            bodyRef.set("{\"error\":{\"code\":\"llm_rate_limited\"}}");
+            assertThatThrownBy(() -> gateway.extractLabel(secretImage, "image/jpeg", Map.of()))
+                    .isInstanceOf(ApiException.class)
+                    .extracting(e -> ((ApiException) e).errorCode())
+                    .isEqualTo(ErrorCode.VISION_UNAVAILABLE);
+            assertThat(appender.list).hasSize(1);
+            assertThat(appender.list.get(0).getFormattedMessage())
+                    .contains("reason=rate_limited")
+                    .contains("upstream_status=429");
+
+            // 6. Normal 200 with unreadable (all-null) label -> returns empty LabelExtraction without error
+            appender.list.clear();
+            statusCode.set(200);
+            bodyRef.set("{\"producer\":null,\"brand\":null,\"expression\":null,\"confidence\":0.0}");
+            LookupModels.LabelExtraction unreadable = gateway.extractLabel(secretImage, "image/jpeg", Map.of());
+            assertThat(unreadable.producer()).isNull();
+            assertThat(unreadable.confidence()).isEqualTo(0.0);
+            assertThat(appender.list).isEmpty();
+        } finally {
+            logger.detachAppender(appender);
+        }
     }
 }

@@ -202,6 +202,99 @@ class PythonAiContractTest(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             self.assertFalse(resp.json()["flavor_space_fitted"])
 
+    def test_vision_extract_timeout_config_and_safe_failure_logging(self):
+        import base64
+
+        self.assertEqual(ai_main.VISION_TIMEOUT_SECONDS, 20.0)
+        real_client = ai_main._bizrouter_client("bottle-universe-vision", timeout=ai_main.VISION_TIMEOUT_SECONDS)
+        self.assertEqual(real_client.timeout.read, 20.0)
+        self.assertEqual(real_client.timeout.connect, 5.0)
+
+        secret_raw = b"SENSITIVE_RAW_IMAGE_MARKER_BYTES_1234567890"
+        secret_b64 = base64.b64encode(secret_raw).decode("ascii")
+        secret_key = "sk-live-very-secret-bizrouter-key-999"
+        req = httpx.Request("POST", "https://api.bizrouter.ai/v1/messages")
+
+        # 1. Timeout -> 504 llm_timeout + structured warning log (no image content / no API key)
+        captured_timeouts = []
+
+        def make_timeout_client(_title, timeout=45.0):
+            captured_timeouts.append(timeout)
+            return types.SimpleNamespace(
+                messages=types.SimpleNamespace(
+                    create=lambda **kwargs: (_ for _ in ()).throw(anthropic.APITimeoutError(request=req))
+                )
+            )
+
+        with patch.object(ai_main, "BIZROUTER_API_KEY", secret_key), \
+             patch.object(ai_main, "_bizrouter_client", side_effect=make_timeout_client), \
+             self.assertLogs("python_ai", level="WARNING") as cm:
+            resp = self.client.post(
+                "/internal/v1/vision/extract",
+                json={"image_base64": secret_b64, "mime": "image/jpeg"},
+                headers=self.headers,
+            )
+        self.assertEqual(resp.status_code, 504)
+        self.assertEqual(resp.json()["error"]["code"], "llm_timeout")
+        self.assertEqual(captured_timeouts, [20.0])
+        joined_logs = "\n".join(cm.output)
+        self.assertIn("vision_extract_failed", joined_logs)
+        self.assertIn("reason=timeout", joined_logs)
+        self.assertIn("upstream_status=none", joined_logs)
+        self.assertIn("elapsed_ms=", joined_logs)
+        self.assertIn(f"image_bytes={len(secret_raw)}", joined_logs)
+        self.assertNotIn(secret_b64, joined_logs)
+        self.assertNotIn("SENSITIVE_RAW_IMAGE_MARKER", joined_logs)
+        self.assertNotIn(secret_key, joined_logs)
+
+        # 2. Upstream 502 status error -> 502 llm_upstream_error + reason=upstream_error
+        upstream_exc = anthropic.APIStatusError(
+            "upstream failure body with sensitive token",
+            response=_fake_response(502),
+            body=None,
+        )
+        fake_upstream = types.SimpleNamespace(
+            messages=types.SimpleNamespace(create=lambda **kwargs: (_ for _ in ()).throw(upstream_exc))
+        )
+        with patch.object(ai_main, "BIZROUTER_API_KEY", secret_key), \
+             patch.object(ai_main, "_bizrouter_client", return_value=fake_upstream), \
+             self.assertLogs("python_ai", level="WARNING") as cm2:
+            resp2 = self.client.post(
+                "/internal/v1/vision/extract",
+                json={"image_base64": secret_b64, "mime": "image/jpeg"},
+                headers=self.headers,
+            )
+        self.assertEqual(resp2.status_code, 502)
+        self.assertEqual(resp2.json()["error"]["code"], "llm_upstream_error")
+        joined_logs2 = "\n".join(cm2.output)
+        self.assertIn("reason=upstream_error", joined_logs2)
+        self.assertIn("upstream_status=502", joined_logs2)
+        self.assertIn(f"image_bytes={len(secret_raw)}", joined_logs2)
+        self.assertNotIn("sensitive token", joined_logs2)
+        self.assertNotIn(secret_b64, joined_logs2)
+        self.assertNotIn(secret_key, joined_logs2)
+
+        # 3. Normal 200 response where model couldn't read label (all nulls) -> 200 OK
+        null_resp = types.SimpleNamespace(
+            content=[types.SimpleNamespace(
+                type="text",
+                text='{"producer":null,"brand":null,"expression":null,"age":null,"abv":null,"cask":null,"vintage":null,"category":null,"country":null,"confidence":0.0}',
+            )]
+        )
+        fake_ok = types.SimpleNamespace(
+            messages=types.SimpleNamespace(create=lambda **kwargs: null_resp)
+        )
+        with patch.object(ai_main, "BIZROUTER_API_KEY", secret_key), \
+             patch.object(ai_main, "_bizrouter_client", return_value=fake_ok):
+            resp3 = self.client.post(
+                "/internal/v1/vision/extract",
+                json={"image_base64": secret_b64, "mime": "image/jpeg"},
+                headers=self.headers,
+            )
+        self.assertEqual(resp3.status_code, 200)
+        self.assertIsNone(resp3.json()["producer"])
+        self.assertEqual(resp3.json()["confidence"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

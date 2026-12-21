@@ -32,6 +32,7 @@ public enum ErrorCode {
 
     // Catalog, Flavor, Reviews, Personal, Dogam
     CATALOG_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE, "catalog_unavailable", "Product catalog is unavailable"),
+    VISION_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE, "vision_unavailable", "Label recognition service is temporarily unavailable; please try again"),
     FLAVOR_SPACE_NOT_BUILT(HttpStatus.CONFLICT, "flavor_space_not_built", "Flavor space has not been built"),
     TEXT_OR_SCORES_REQUIRED(HttpStatus.BAD_REQUEST, "text_or_scores_required", "Text or scores are required"),
     PRODUCT_NOT_FOUND(HttpStatus.NOT_FOUND, "product_not_found", "Product was not found or is not available"),

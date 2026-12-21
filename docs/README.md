@@ -52,7 +52,7 @@ docs/
 - **배경**: 실서버에서 `GET /v1/dogam/countries/{iso}/products`가 `(country, name, id) WHERE is_active` 인덱스가 있음에도 6.6~6.9초(초회 29.1초) 지연 발생.
 - **원인**: ORM이 생성한 `WHERE is_active IS TRUE`(`BooleanTest`)가 부분 인덱스 조건 `WHERE is_active`의 플래너 함의 증명(`predtest.c`)에 실패해 168,363건 Full `Seq Scan + Sort`를 유발했고, 다중 국가 표기 `country IN (...)`이 정렬을 깨뜨림.
 - **해결**: Flyway `V3`로 `country_iso VARCHAR(3)` 정규화 컬럼·자동 동기화 트리거와 `(country_iso, [category,] name, id) WHERE is_active = true` 복합 부분 인덱스, `pg_trgm` GIN 인덱스, 7컬럼 경량 DTO 프로젝션 도입.
-- **검증**: 30,000건 시드 `EXPLAIN (ANALYZE, BUFFERS)` 기준 첫 페이지 **`4.262ms → 0.023ms` (185.3배 단축)**, `Shared Blocks 696 → 16 (-97.7%)`, `Seq Scan`/`Sort` 제거 ([벤치마크](./benchmarks/01-dogam-query-optimization.md)).
+- **검증**: 전체 카탈로그 168,363건 기준 영국 첫 페이지가 읽는 블록 **`38,153 → 53`**, 실행 시간 `31ms → 0.06ms`, `Seq Scan`/`Sort` 제거. 운영 API는 `5.9초 → 44ms`이며, 이 수치에는 Spring 전환과 서버 이전 효과가 함께 포함됨 ([벤치마크](./benchmarks/01-dogam-query-optimization.md)).
 
 ### 2. Spring Core + Stateless Python 3.10 AI 하이브리드 장애 격리
 - **배경**: 단일 FastAPI 컨테이너에 트랜잭션 API와 UMAP/Numba·LLM 추론이 결합되어 런타임 충돌(`/flavor/position` 500)과 지연 전파 위험이 상존.

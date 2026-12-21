@@ -37,11 +37,12 @@
 ## 2. 검증 결과
 
 - **통합·단위·벤치마크 테스트**: `JAVA_HOME=/opt/homebrew/opt/openjdk@21 ./gradlew check` 전수 통과.
-- **실측 `EXPLAIN (ANALYZE, BUFFERS)` (30,000건 시드)**:
-  - 첫 페이지: `4.262ms (696 blocks, Seq Scan + Sort)` → **`0.023ms (16 blocks, Index Scan)`** (**185.3x 단축**)
+- **실측 `EXPLAIN (ANALYZE, BUFFERS)` (30,000건 시드, CI 회귀 검증용)**:
+  - 첫 페이지: `4.262ms (696 blocks, Seq Scan + Sort)` → **`0.023ms (16 blocks, Index Scan)`**
   - 깊은 커서 페이지: **`0.026ms (11 blocks, Index Scan)`**
   - 주종 필터: **`0.021ms (22 blocks, Index Scan)`**
   - `q` 검색: **`1.543ms (BitmapOr Trigram Index Scan, Seq Scan 0)`**
+- **전체 카탈로그 재측정 (168,363건, 2026-12-21 추가)**: 영국 첫 페이지 읽은 블록 `38,153 → 53`, 실행 시간 `31ms → 0.06ms`. 30,000건 시드는 테이블이 작아 운영 병목의 크기를 재현하지 못하므로 성능 수치는 [Benchmark-01 §4](../benchmarks/01-dogam-query-optimization.md#4-전체-카탈로그-재측정-168363건)를 기준으로 한다.
 
 ---
 

@@ -5,6 +5,9 @@ import app.bottleuniverse.common.error.ErrorCode;
 import app.bottleuniverse.config.AiProperties;
 import app.bottleuniverse.flavor.StubFlavorVectorizer;
 import app.bottleuniverse.lookup.LookupModels;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.resilience4j.bulkhead.BulkheadFullException;
@@ -12,11 +15,13 @@ import io.github.resilience4j.bulkhead.annotation.Bulkhead;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
@@ -30,7 +35,11 @@ import java.net.ConnectException;
 import java.net.NoRouteToHostException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.net.URI;
 import java.net.UnknownHostException;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -39,6 +48,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /**
@@ -61,11 +73,14 @@ public class HttpPythonAiGateway implements PythonAiGateway {
     private static final String DEV_DEFAULT_TOKEN = "dev-internal-token";
     private static final Duration DEFAULT_VISION_READ_TIMEOUT = Duration.ofSeconds(23);
     private static final ParameterizedTypeReference<Map<String, Object>> MAP_TYPE = new ParameterizedTypeReference<>() {};
+    private static final TypeReference<Map<String, Object>> JACKSON_MAP_TYPE = new TypeReference<>() {};
 
     private final String appEnv;
     private final String internalToken;
+    private final URI visionExtractUri;
     private final Duration visionReadTimeout;
-    private final RestClient visionClient;
+    private final ObjectMapper objectMapper;
+    private final HttpClient visionHttpClient;
     private final RestClient flavorClient;
     private final RestClient enrichClient;
     private final RestClient reviewClient;
@@ -97,15 +112,25 @@ public class HttpPythonAiGateway implements PythonAiGateway {
         this.appEnv = appEnv;
         this.stubVectorizer = stubVectorizer;
         this.visionReadTimeout = visionReadTimeout;
+        this.objectMapper = new ObjectMapper();
         String baseUrl = aiProperties.pythonService().baseUrl();
         this.internalToken = aiProperties.pythonService().internalToken();
-        // Strictly greater than python-ai VISION_TIMEOUT_SECONDS (20s) so Python aborts cleanly before Spring disconnects
-        this.visionClient = buildClient(baseUrl, internalToken, Duration.ofSeconds(2), visionReadTimeout);
+        this.visionExtractUri = URI.create(baseUrl.replaceAll("/+$", "") + "/internal/v1/vision/extract");
+        // Strictly greater than python-ai VISION_TIMEOUT_SECONDS (20s); enforced as wall-clock deadline with cancellation.
+        this.visionHttpClient = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
+                .connectTimeout(Duration.ofSeconds(2))
+                .build();
         this.flavorClient = buildClient(baseUrl, internalToken, Duration.ofSeconds(2), Duration.ofSeconds(8));
         // Strictly greater than python-ai ENRICH_TOTAL_DEADLINE_SECONDS (38s) so Python aborts cleanly before Spring disconnects
         this.enrichClient = buildClient(baseUrl, internalToken, Duration.ofSeconds(2), Duration.ofSeconds(45));
         this.reviewClient = buildClient(baseUrl, internalToken, Duration.ofSeconds(3), Duration.ofSeconds(50));
         this.healthClient = buildClient(baseUrl, internalToken, Duration.ofMillis(400), Duration.ofMillis(600));
+    }
+
+    @PreDestroy
+    void shutdownVisionClient() {
+        visionHttpClient.shutdownNow();
     }
 
     Duration visionReadTimeout() {
@@ -150,38 +175,64 @@ public class HttpPythonAiGateway implements PythonAiGateway {
         }
 
         long startedNanos = System.nanoTime();
+        CompletableFuture<HttpResponse<byte[]>> future = null;
         try {
-            Map<String, Object> resp = visionClient.post()
-                    .uri("/internal/v1/vision/extract")
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body(payload)
-                    .retrieve()
-                    .body(MAP_TYPE);
+            byte[] requestBytes = objectMapper.writeValueAsBytes(payload);
+            HttpRequest request = HttpRequest.newBuilder(visionExtractUri)
+                    .timeout(visionReadTimeout)
+                    .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                    .header(INTERNAL_TOKEN_HEADER, internalToken != null ? internalToken : "")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(requestBytes))
+                    .build();
+
+            future = visionHttpClient.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
+            long remainingMs = Math.max(1L, visionReadTimeout.toMillis() - elapsedMs(startedNanos));
+            HttpResponse<byte[]> response = future.get(remainingMs, TimeUnit.MILLISECONDS);
+            int status = response.statusCode();
+            byte[] respBytes = response.body();
+
+            if (status < 200 || status >= 300) {
+                String upstreamCode = extractSafeUpstreamErrorCode(respBytes);
+                String reason = classifyUpstreamFailure(status, upstreamCode);
+                logVisionFailure(reason, String.valueOf(status), elapsedMs(startedNanos), imageByteCount, "HttpStatus" + status);
+                throw new ApiException(ErrorCode.VISION_UNAVAILABLE);
+            }
+            if (respBytes == null || respBytes.length == 0) {
+                logVisionFailure("invalid_llm_output", "200", elapsedMs(startedNanos), imageByteCount, "EmptyResponse");
+                throw new ApiException(ErrorCode.VISION_UNAVAILABLE);
+            }
+            Map<String, Object> resp = objectMapper.readValue(respBytes, JACKSON_MAP_TYPE);
             if (resp == null) {
-                logVisionFailure("upstream_error", "200", elapsedMs(startedNanos), imageByteCount, "EmptyResponse");
+                logVisionFailure("invalid_llm_output", "200", elapsedMs(startedNanos), imageByteCount, "EmptyResponse");
                 throw new ApiException(ErrorCode.VISION_UNAVAILABLE);
             }
             return mapToExtraction(resp);
         } catch (ApiException ex) {
             throw ex;
-        } catch (ResourceAccessException ex) {
-            String reason = isTimeoutCause(ex) ? "timeout" : "connection_error";
-            logVisionFailure(reason, "none", elapsedMs(startedNanos), imageByteCount, ex.getClass().getSimpleName());
+        } catch (TimeoutException ex) {
+            if (future != null) {
+                future.cancel(true);
+            }
+            logVisionFailure("timeout", "none", elapsedMs(startedNanos), imageByteCount, "TimeoutException");
             throw new ApiException(ErrorCode.VISION_UNAVAILABLE);
-        } catch (HttpServerErrorException ex) {
-            int status = ex.getStatusCode().value();
-            String reason = status == 504 ? "timeout" : "upstream_error";
-            logVisionFailure(reason, String.valueOf(status), elapsedMs(startedNanos), imageByteCount, ex.getClass().getSimpleName());
+        } catch (InterruptedException ex) {
+            if (future != null) {
+                future.cancel(true);
+            }
+            Thread.currentThread().interrupt();
+            logVisionFailure("upstream_error", "none", elapsedMs(startedNanos), imageByteCount, "InterruptedException");
             throw new ApiException(ErrorCode.VISION_UNAVAILABLE);
-        } catch (HttpClientErrorException ex) {
-            int status = ex.getStatusCode().value();
-            String reason = status == 429 ? "rate_limited" : (status == 408 ? "timeout" : "upstream_error");
-            logVisionFailure(reason, String.valueOf(status), elapsedMs(startedNanos), imageByteCount, ex.getClass().getSimpleName());
+        } catch (ExecutionException ex) {
+            Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+            String reason = isTimeoutCause(cause)
+                    ? "timeout"
+                    : (isConnectionCause(cause) ? "llm_connection_error" : "upstream_error");
+            logVisionFailure(reason, "none", elapsedMs(startedNanos), imageByteCount, cause.getClass().getSimpleName());
             throw new ApiException(ErrorCode.VISION_UNAVAILABLE);
-        } catch (RuntimeException ex) {
+        } catch (Exception ex) {
             String reason = isTimeoutCause(ex)
                     ? "timeout"
-                    : (isConnectionCause(ex) ? "connection_error" : "upstream_error");
+                    : (isConnectionCause(ex) ? "llm_connection_error" : "invalid_llm_output");
             logVisionFailure(reason, "none", elapsedMs(startedNanos), imageByteCount, ex.getClass().getSimpleName());
             throw new ApiException(ErrorCode.VISION_UNAVAILABLE);
         }
@@ -201,6 +252,41 @@ public class HttpPythonAiGateway implements PythonAiGateway {
         String reason = classifyFallbackCause(cause);
         logVisionFailure(reason, "none", 0L, imageByteCount, cause.getClass().getSimpleName());
         throw new ApiException(ErrorCode.VISION_UNAVAILABLE);
+    }
+
+    private String extractSafeUpstreamErrorCode(byte[] respBytes) {
+        if (respBytes == null || respBytes.length == 0 || respBytes.length > 4096) {
+            return null;
+        }
+        try {
+            JsonNode root = objectMapper.readTree(respBytes);
+            JsonNode codeNode = root.path("error").path("code");
+            if (!codeNode.isTextual()) {
+                codeNode = root.path("detail").path("code");
+            }
+            return codeNode.isTextual() ? codeNode.asText() : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static String classifyUpstreamFailure(int status, String upstreamCode) {
+        if ("invalid_llm_output".equals(upstreamCode)) {
+            return "invalid_llm_output";
+        }
+        if ("llm_connection_error".equals(upstreamCode)) {
+            return "llm_connection_error";
+        }
+        if ("llm_timeout".equals(upstreamCode) || status == 504 || status == 408) {
+            return "timeout";
+        }
+        if ("llm_rate_limited".equals(upstreamCode) || status == 429) {
+            return "rate_limited";
+        }
+        if ("vision_overloaded".equals(upstreamCode)) {
+            return "vision_overloaded";
+        }
+        return "upstream_error";
     }
 
     private static void logVisionFailure(
@@ -254,7 +340,7 @@ public class HttpPythonAiGateway implements PythonAiGateway {
         if (isTimeoutCause(cause)) {
             return "timeout";
         }
-        return isConnectionCause(cause) ? "connection_error" : "upstream_error";
+        return isConnectionCause(cause) ? "llm_connection_error" : "upstream_error";
     }
 
     @Override

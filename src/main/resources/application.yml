@@ -179,6 +179,8 @@ resilience4j:
         minimumNumberOfCalls: 10
         failureRateThreshold: 50
         waitDurationInOpenState: 30s
+        ignoreExceptions:
+          - io.github.resilience4j.bulkhead.BulkheadFullException
       aiEnrich:
         slidingWindowSize: 10
         minimumNumberOfCalls: 10

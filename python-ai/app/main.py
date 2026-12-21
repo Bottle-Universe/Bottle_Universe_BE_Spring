@@ -7,11 +7,13 @@ positioning (`FlavorEmbedder`), and Long-Review BizRouter LLM analysis behind `X
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
 import os
 import re
+import threading
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Optional
@@ -35,6 +37,11 @@ ENRICH_TOTAL_DEADLINE_SECONDS = float(os.getenv("ENRICH_TOTAL_DEADLINE_SECONDS",
 VISION_TIMEOUT_SECONDS = float(os.getenv("VISION_TIMEOUT_SECONDS", "20.0"))
 if VISION_TIMEOUT_SECONDS <= 0:
     VISION_TIMEOUT_SECONDS = 20.0
+VISION_MAX_CONCURRENT = int(os.getenv("VISION_MAX_CONCURRENT", "10"))
+if VISION_MAX_CONCURRENT <= 0:
+    VISION_MAX_CONCURRENT = 10
+_VISION_INFLIGHT_LOCK = threading.Lock()
+_VISION_INFLIGHT = 0
 VISION_MODEL = os.getenv("VISION_MODEL", "anthropic/claude-sonnet-4-5")
 ENRICH_MODEL = os.getenv("ENRICH_MODEL", "anthropic/claude-sonnet-4-5")
 FLAVOR_MODEL = os.getenv("FLAVOR_MODEL", "anthropic/claude-haiku-4-5")
@@ -172,10 +179,36 @@ def _bizrouter_client(title: str, timeout: float = 45.0) -> anthropic.Anthropic:
     return anthropic.Anthropic(
         api_key=BIZROUTER_API_KEY,
         base_url=BIZROUTER_BASE_URL,
-        timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
+        timeout=timeout,
         max_retries=0,
         default_headers={"X-Title": title},
     )
+
+
+def _bizrouter_vision_async_client(timeout: float) -> anthropic.AsyncAnthropic:
+    # Apply 5s connect timeout cap only to vision calls; total wall-clock deadline is enforced via asyncio.wait_for.
+    return anthropic.AsyncAnthropic(
+        api_key=BIZROUTER_API_KEY,
+        base_url=BIZROUTER_BASE_URL,
+        timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
+        max_retries=0,
+        default_headers={"X-Title": "bottle-universe-vision"},
+    )
+
+
+def _try_acquire_vision_slot() -> bool:
+    global _VISION_INFLIGHT
+    with _VISION_INFLIGHT_LOCK:
+        if _VISION_INFLIGHT >= VISION_MAX_CONCURRENT:
+            return False
+        _VISION_INFLIGHT += 1
+        return True
+
+
+def _release_vision_slot() -> None:
+    global _VISION_INFLIGHT
+    with _VISION_INFLIGHT_LOCK:
+        _VISION_INFLIGHT = max(0, _VISION_INFLIGHT - 1)
 
 
 def _estimate_base64_bytes(b64: Optional[str]) -> int:
@@ -190,18 +223,26 @@ def _estimate_base64_bytes(b64: Optional[str]) -> int:
     return max(0, (len(s) * 3) // 4 - padding)
 
 
-def _classify_vision_failure(exc: Exception) -> tuple[str, str]:
-    if isinstance(exc, anthropic.APITimeoutError):
-        return ("timeout", "none")
+def _map_vision_failure(exc: Exception) -> tuple[str, str, int, str]:
+    """Return (log_reason, upstream_status_str, http_status, error_code) with no sensitive data."""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, anthropic.APITimeoutError)):
+        return ("timeout", "none", 504, "llm_timeout")
     if isinstance(exc, anthropic.APIConnectionError):
-        return ("connection_error", "none")
+        return ("llm_connection_error", "none", 502, "llm_connection_error")
+    if isinstance(exc, anthropic.AuthenticationError):
+        return ("upstream_error", str(exc.status_code), 401, "llm_auth_error")
+    if isinstance(exc, anthropic.PermissionDeniedError):
+        return ("upstream_error", str(exc.status_code), 403, "llm_permission_denied")
+    if isinstance(exc, anthropic.NotFoundError):
+        return ("upstream_error", str(exc.status_code), 404, "llm_model_not_found")
     if isinstance(exc, anthropic.RateLimitError):
-        return ("rate_limited", str(exc.status_code))
+        return ("rate_limited", str(exc.status_code), 429, "llm_rate_limited")
     if isinstance(exc, anthropic.APIStatusError):
-        return ("upstream_error", str(exc.status_code))
+        status = exc.status_code if 400 <= exc.status_code < 500 else 502
+        return ("upstream_error", str(exc.status_code), status, "llm_upstream_error")
     if isinstance(exc, HTTPException):
-        return ("invalid_llm_output", str(exc.status_code))
-    return ("unexpected_error", "none")
+        return ("invalid_llm_output", str(exc.status_code), 502, "invalid_llm_output")
+    return ("unexpected_error", "none", 502, "llm_upstream_error")
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -311,7 +352,7 @@ def internal_health():
 
 
 @app.post("/internal/v1/vision/extract", dependencies=[Depends(require_internal_token)])
-def extract_label(body: VisionExtractIn):
+async def extract_label(body: VisionExtractIn):
     hint = body.hint or {}
     if not BIZROUTER_API_KEY or not body.image_base64:
         return {
@@ -329,8 +370,15 @@ def extract_label(body: VisionExtractIn):
 
     mime = body.mime if body.mime in ("image/jpeg", "image/png", "image/webp", "image/gif") else "image/jpeg"
     image_bytes = _estimate_base64_bytes(body.image_base64)
+    if not _try_acquire_vision_slot():
+        logger.warning(
+            "vision_extract_failed reason=concurrency_limit upstream_status=none elapsed_ms=0 image_bytes=%d timeout_s=%.1f exception=ConcurrencyLimit",
+            image_bytes,
+            VISION_TIMEOUT_SECONDS,
+        )
+        return JSONResponse(status_code=503, content={"error": {"code": "vision_overloaded"}})
+
     started = time.monotonic()
-    client = _bizrouter_client("bottle-universe-vision", timeout=VISION_TIMEOUT_SECONDS)
     prompt = (
         "Read the bottle label in this image and return ONLY a single JSON object with keys: "
         "producer, brand, expression, age, abv (number or null), cask, vintage, category "
@@ -338,22 +386,35 @@ def extract_label(body: VisionExtractIn):
         "Use null for unknown fields."
     )
     try:
-        resp = client.messages.create(
-            model=VISION_MODEL,
-            max_tokens=512,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "image", "source": {"type": "base64", "media_type": mime, "data": body.image_base64}},
-                    {"type": "text", "text": prompt},
-                ],
-            }],
+        async with _bizrouter_vision_async_client(VISION_TIMEOUT_SECONDS) as client:
+            resp = await asyncio.wait_for(
+                client.messages.create(
+                    model=VISION_MODEL,
+                    max_tokens=512,
+                    messages=[{
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "source": {"type": "base64", "media_type": mime, "data": body.image_base64}},
+                            {"type": "text", "text": prompt},
+                        ],
+                    }],
+                ),
+                timeout=VISION_TIMEOUT_SECONDS,
+            )
+            text = "\n".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
+            parsed = _extract_json_object(text)
+    except asyncio.CancelledError:
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        logger.warning(
+            "vision_extract_failed reason=cancelled upstream_status=none elapsed_ms=%d image_bytes=%d timeout_s=%.1f exception=CancelledError",
+            elapsed_ms,
+            image_bytes,
+            VISION_TIMEOUT_SECONDS,
         )
-        text = "\n".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
-        parsed = _extract_json_object(text)
+        raise
     except Exception as exc:
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        reason, upstream_status = _classify_vision_failure(exc)
+        reason, upstream_status, http_status, error_code = _map_vision_failure(exc)
         logger.warning(
             "vision_extract_failed reason=%s upstream_status=%s elapsed_ms=%d image_bytes=%d timeout_s=%.1f exception=%s",
             reason,
@@ -363,7 +424,9 @@ def extract_label(body: VisionExtractIn):
             VISION_TIMEOUT_SECONDS,
             type(exc).__name__,
         )
-        raise
+        return JSONResponse(status_code=http_status, content={"error": {"code": error_code}})
+    finally:
+        _release_vision_slot()
     return {
         "producer": parsed.get("producer") or hint.get("producer"),
         "brand": parsed.get("brand") or hint.get("brand"),

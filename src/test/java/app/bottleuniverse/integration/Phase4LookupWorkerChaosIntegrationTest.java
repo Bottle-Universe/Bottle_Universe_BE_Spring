@@ -192,6 +192,8 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
                 "/scan", HttpMethod.POST, new HttpEntity<>(form, mpHeaders), Map.class);
         assertThat(scanResp.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(scanResp.getBody().get("scan_id")).isNotNull();
+        Map<String, Object> scanExtraction = (Map<String, Object>) scanResp.getBody().get("extraction");
+        assertThat(((Number) scanExtraction.get("confidence")).doubleValue()).isEqualTo(0.9);
         Map<String, Object> scanResult = (Map<String, Object>) scanResp.getBody().get("result");
         assertThat(scanResult.get("status")).isEqualTo("HIT");
         assertThat(((Map<String, Object>) scanResult.get("product")).get("id")).isEqualTo("w_laph10");
@@ -204,9 +206,10 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
                 "/scan", HttpMethod.POST, new HttpEntity<>(form, badHeaders), Map.class);
         assertThat(badScan.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
 
-        // 6. POST /scan_base64 with image when Python AI is down -> 503 vision_unavailable (NOT 200 MISS) and zero scan_histories added
+        // 6. POST /scan_base64 with valid JPEG image when Python AI is down -> 503 vision_unavailable (NOT 200 MISS) and zero scan_histories added
         long scansBeforeFailed = jdbcClient.sql("SELECT count(*) FROM scan_histories").query(Long.class).single();
-        String b64 = "data:image/jpeg;base64," + Base64.getEncoder().encodeToString("fake-jpeg".getBytes(StandardCharsets.UTF_8));
+        byte[] validJpeg = new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F'};
+        String b64 = "data:image/jpeg;base64," + Base64.getEncoder().encodeToString(validJpeg);
         HttpHeaders authJson = new HttpHeaders();
         authJson.setContentType(MediaType.APPLICATION_JSON);
         authJson.setBearerAuth(token);
@@ -221,9 +224,9 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
         assertThat(jdbcClient.sql("SELECT count(*) FROM scan_histories").query(Long.class).single())
                 .isEqualTo(scansBeforeFailed);
 
-        // 6b. POST /scan multipart WITH image when Python AI is down -> 503 vision_unavailable and zero scan_histories added
+        // 6b. POST /scan multipart WITH valid JPEG image when Python AI is down -> 503 vision_unavailable and zero scan_histories added
         MultiValueMap<String, Object> imageForm = new LinkedMultiValueMap<>();
-        imageForm.add("image", new org.springframework.core.io.ByteArrayResource("fake-jpeg".getBytes(StandardCharsets.UTF_8)) {
+        imageForm.add("image", new org.springframework.core.io.ByteArrayResource(validJpeg) {
             @Override
             public String getFilename() {
                 return "label.jpg";
@@ -322,10 +325,11 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
         assertThat(circuitBreakerRegistry.circuitBreaker("aiVision").getState())
                 .isEqualTo(CircuitBreaker.State.CLOSED);
 
-        // Now trigger 10 aiVision failures -> 503 vision_unavailable AND CB MUST transition to OPEN
+        // Now trigger 10 aiVision failures with valid JPEG -> 503 vision_unavailable AND CB MUST transition to OPEN
+        String validJpegB64 = Base64.getEncoder().encodeToString(validJpeg);
         for (int i = 0; i < 10; i++) {
             ResponseEntity<Map> r = restTemplate.postForEntity(
-                    "/scan_base64", Map.of("image_base64", "AAAA"), Map.class);
+                    "/scan_base64", Map.of("image_base64", validJpegB64), Map.class);
             assertThat(r.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
             assertThat(errorCode(r)).isEqualTo("vision_unavailable");
         }
@@ -335,7 +339,7 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
         // When CB is OPEN, image scan still returns 503 vision_unavailable immediately and records no scan_histories
         ResponseEntity<Map> openCbResp = restTemplate.exchange(
                 "/scan_base64", HttpMethod.POST,
-                new HttpEntity<>(Map.of("image_base64", "AAAA"), authJson),
+                new HttpEntity<>(Map.of("image_base64", validJpegB64), authJson),
                 Map.class);
         assertThat(openCbResp.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
         assertThat(errorCode(openCbResp)).isEqualTo("vision_unavailable");

@@ -4,7 +4,8 @@
     python -m scripts.backfill_product_flavors --version anchored-v1 --dry-run
 
 좌표는 `app.flavor_layout`의 앱 계열 자리를 따른다. 임의 벡터용 모델 파일은 만들지 않으므로 python-ai를
-재시작할 필요가 없다. `product_flavors`는 파생 데이터라 실행할 때마다 전체를 한 트랜잭션에서 교체한다.
+재시작할 필요가 없다. 같은 술로 묶인 상품(`product_groups`, V9)은 평가를 합쳐 계산하고 평가가 없는 쪽에도
+좌표를 채우므로, 묶음을 바꾸면 다시 실행한다. `product_flavors`는 파생 데이터라 실행할 때마다 전체를 한 트랜잭션에서 교체한다.
 
 예전 백필이 만든 `flavor_embedder.pkl`이 남아 있으면 `/flavor/position`이 다른 좌표계의 값을 돌려준다.
 그 파일을 지우고 python-ai를 재시작해야 409(`flavor_space_not_built`)로 돌아간다.
@@ -34,16 +35,26 @@ def fetch_rows(conn: psycopg.Connection) -> list[dict]:
     avg_cols = ", ".join(f"AVG(fo.{ax})" for ax in AXES)
     records = conn.execute(
         f"""
-        SELECT p.id, p.category, p.variety, p.description, p.name, p.attributes, {avg_cols}
-        FROM flavor_observations fo
-        JOIN products p ON p.id = fo.product_id
-        WHERE p.is_active = true
-        GROUP BY p.id
+        WITH members AS (
+            SELECT p.id, COALESCE(g.group_id, p.id) AS group_id
+            FROM products p
+            LEFT JOIN product_groups g ON g.product_id = p.id
+            WHERE p.is_active = true
+        ), scored AS (
+            SELECT m.group_id, {avg_cols}
+            FROM flavor_observations fo
+            JOIN members m ON m.id = fo.product_id
+            GROUP BY m.group_id
+        )
+        SELECT p.id, p.category, p.variety, p.description, p.name, p.attributes, scored.*
+        FROM scored
+        JOIN members m ON m.group_id = scored.group_id
+        JOIN products p ON p.id = m.id
         ORDER BY p.id
         """
     ).fetchall()
     rows = []
-    for product_id, category, variety, description, name, attributes, *averages in records:
+    for product_id, category, variety, description, name, attributes, group_id, *averages in records:
         canonical = CATEGORY_ALIASES.get((category or "").strip().lower())
         known = sum(value is not None for value in averages)
         if canonical is None or known == 0:
@@ -51,6 +62,7 @@ def fetch_rows(conn: psycopg.Connection) -> list[dict]:
         scores = {ax: None if v is None else round(float(v), 2) for ax, v in zip(AXES, averages)}
         rows.append({
             "id": product_id,
+            "group_id": group_id,
             "cluster": cluster_for(canonical, _product_text(variety, description, name, attributes)),
             "scores": scores,
             "vector": [
@@ -61,6 +73,19 @@ def fetch_rows(conn: psycopg.Connection) -> list[dict]:
     return rows
 
 
+def place(rows: list[dict], backend: str = "umap") -> list[dict[str, float]]:
+    """상품별 좌표. 같은 묶음은 한 점으로 계산해 같은 자리에 둔다.
+
+    앱은 상품마다 자기 설명으로 계열을 정하므로, 묶음 안에서 계열이 갈리면 계열별로 한 점씩 둔다.
+    """
+    points: dict[tuple[str, str], list[float]] = {}
+    for row in rows:
+        points.setdefault((row["group_id"], row["cluster"]), row["vector"])
+    placed = layout([cluster for _, cluster in points], list(points.values()), backend)
+    by_point = dict(zip(points, placed))
+    return [by_point[row["group_id"], row["cluster"]] for row in rows]
+
+
 def run_backfill(database_url: str, version: str, dry_run: bool = False) -> Counter:
     # 계산하는 동안 트랜잭션을 열어 두지 않도록 읽기와 쓰기 연결을 나눈다.
     with psycopg.connect(database_url) as conn:
@@ -68,7 +93,7 @@ def run_backfill(database_url: str, version: str, dry_run: bool = False) -> Coun
         rows = fetch_rows(conn)
     if not rows:
         raise RuntimeError("No active product has flavor observations")
-    coordinates = layout([r["cluster"] for r in rows], [r["vector"] for r in rows])
+    coordinates = place(rows)
     counts = Counter(r["cluster"] for r in rows)
     if dry_run:
         return counts

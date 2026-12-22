@@ -1,154 +1,113 @@
-"""Operational batch job: build/load FlavorEmbedder and backfill `flavor_models` & `product_flavors` (V4).
-
-Run from host (or a writable-mount job container) and then restart `python-ai` so the
-mounted `/models/flavor_embedder.pkl` matches the newly activated `flavor_models.version`:
+"""향미 평가가 있는 상품의 앱 별자리 좌표를 계산해 `flavor_models`와 `product_flavors`(V4)에 채운다.
 
     DATABASE_URL=postgresql://bottle:bottle@localhost:55432/bottle_universe \
-    python -m scripts.backfill_product_flavors --version umap-v1 --model-out ./models/flavor_embedder.pkl
-    docker compose restart python-ai
+    python -m scripts.backfill_product_flavors --version anchored-v1 --dry-run
+
+좌표는 `app.flavor_layout`의 앱 계열 자리를 따른다. 임의 벡터용 모델 파일은 만들지 않으므로 python-ai를
+재시작할 필요가 없다. `product_flavors`는 파생 데이터라 실행할 때마다 전체를 한 트랜잭션에서 교체한다.
+
+예전 백필이 만든 `flavor_embedder.pkl`이 남아 있으면 `/flavor/position`이 다른 좌표계의 값을 돌려준다.
+그 파일을 지우고 python-ai를 재시작해야 409(`flavor_space_not_built`)로 돌아간다.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+from collections import Counter
 
 import psycopg
 
-from app.embedder import FlavorEmbedder
+from app.flavor_layout import APP_CUBE, cluster_for, layout
 from app.main import AXES, BASELINES, CATEGORY_ALIASES
-
-
-def _baseline_vec(category: str | None) -> list[int]:
-    key = CATEGORY_ALIASES.get((category or "").strip().lower()) or CATEGORY_ALIASES.get((category or "").strip())
-    return BASELINES.get(key or "", [3, 3, 2, 2, 5, 2, 4, 5, 4, 3, 2, 3, 2, 3, 0])
-
 
 BACKFILL_ADVISORY_LOCK_KEY = 6142825
 
 
-def run_backfill(database_url: str, version: str, model_out: str, existing_model: str | None = None) -> int:
-    if os.path.isdir(model_out):
-        raise IsADirectoryError(f"--model-out must be a file path, not a directory: {model_out}")
+def _product_text(variety: str | None, description: str | None, name: str | None, attributes: dict | None) -> str:
+    """앱의 productToCandidate가 계열 판정에 쓰는 문자열과 같은 재료를 잇는다."""
+    values = " ".join(str(v) for v in (attributes or {}).values() if v is not None)
+    return " ".join(part for part in (variety, description, name, values) if part)
 
-    avg_cols = ", ".join(f"AVG(fo.{ax}) AS avg_{ax}" for ax in AXES)
-    query = f"""
-        SELECT fo.product_id, p.category, {avg_cols}
+
+def fetch_rows(conn: psycopg.Connection) -> list[dict]:
+    avg_cols = ", ".join(f"AVG(fo.{ax})" for ax in AXES)
+    records = conn.execute(
+        f"""
+        SELECT p.id, p.category, p.variety, p.description, p.name, p.attributes, {avg_cols}
         FROM flavor_observations fo
         JOIN products p ON p.id = fo.product_id
         WHERE p.is_active = true
-        GROUP BY fo.product_id, p.category
-    """
+        GROUP BY p.id
+        ORDER BY p.id
+        """
+    ).fetchall()
+    rows = []
+    for product_id, category, variety, description, name, attributes, *averages in records:
+        canonical = CATEGORY_ALIASES.get((category or "").strip().lower())
+        known = sum(value is not None for value in averages)
+        if canonical is None or known == 0:
+            continue
+        scores = {ax: None if v is None else round(float(v), 2) for ax, v in zip(AXES, averages)}
+        rows.append({
+            "id": product_id,
+            "cluster": cluster_for(canonical, _product_text(variety, description, name, attributes)),
+            "scores": scores,
+            "vector": [
+                float(base) if scores[ax] is None else scores[ax] for ax, base in zip(AXES, BASELINES[canonical])
+            ],
+            "coverage": round(known / len(AXES), 3),
+        })
+    return rows
 
-    rows: list[tuple[str, str, dict[str, float | None], list[float], float]] = []
-    # Phase 1: Read-only fetch & close transaction before CPU-intensive UMAP fit (avoids idle-in-transaction)
+
+def run_backfill(database_url: str, version: str, dry_run: bool = False) -> Counter:
+    # 계산하는 동안 트랜잭션을 열어 두지 않도록 읽기와 쓰기 연결을 나눈다.
     with psycopg.connect(database_url) as conn:
-        with conn.cursor() as cur:
-            cur.execute(query)
-            for rec in cur.fetchall():
-                pid, category = rec[0], rec[1]
-                baseline = _baseline_vec(category)
-                scores: dict[str, float | None] = {}
-                vec: list[float] = []
-                known = 0
-                for idx, ax in enumerate(AXES):
-                    val = rec[2 + idx]
-                    if val is not None:
-                        fval = round(float(val), 2)
-                        scores[ax] = fval
-                        vec.append(fval)
-                        known += 1
-                    else:
-                        scores[ax] = None
-                        vec.append(float(baseline[idx]))
-                if known > 0:
-                    rows.append((pid, category, scores, vec, round(known / len(AXES), 3)))
-        conn.commit()
+        conn.read_only = True
+        rows = fetch_rows(conn)
+    if not rows:
+        raise RuntimeError("No active product has flavor observations")
+    coordinates = layout([r["cluster"] for r in rows], [r["vector"] for r in rows])
+    counts = Counter(r["cluster"] for r in rows)
+    if dry_run:
+        return counts
 
-    if len(rows) < 2 and not existing_model:
-        raise RuntimeError("At least 2 flavored products are required to fit FlavorEmbedder")
-
-    # Phase 2: Fit/load offline & stage pickle to a temporary file beside model_out
-    same_target = bool(
-        existing_model
-        and os.path.exists(existing_model)
-        and os.path.exists(model_out)
-        and os.path.samefile(existing_model, model_out)
-    )
-    if existing_model and os.path.exists(existing_model):
-        embedder = FlavorEmbedder.load(existing_model)
-    else:
-        embedder = FlavorEmbedder(n_components=3, cube=4.0, scaling="isotropic")
-        embedder.fit([r[3] for r in rows])
-
-    tmp_path = None if same_target else f"{model_out}.tmp.{os.getpid()}"
-    if tmp_path:
-        embedder.save(tmp_path)
-
-    coords = embedder.transform([r[3] for r in rows]) if rows else []
-
-    # Phase 3: Serialize DB activation and model-file publication under a session-level advisory lock.
-    # Atomic os.replace runs BEFORE conn.commit() so file publication failure rolls back DB activation.
-    try:
-        with psycopg.connect(database_url) as conn:
-            lock_acquired = False
-            try:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT pg_advisory_lock(%s)", (BACKFILL_ADVISORY_LOCK_KEY,))
-                    lock_acquired = True
-                    cur.execute("UPDATE flavor_models SET is_active = false WHERE is_active = true")
-                    cur.execute(
-                        """
-                        INSERT INTO flavor_models (version, dims, cube, scaling, sample_count, is_active)
-                        VALUES (%s, %s, %s, %s, %s, true)
-                        ON CONFLICT (version) DO UPDATE
-                        SET dims = EXCLUDED.dims, cube = EXCLUDED.cube, scaling = EXCLUDED.scaling,
-                            sample_count = EXCLUDED.sample_count, is_active = true
-                        """,
-                        (version, embedder.n_components, embedder.cube, embedder.scaling, len(rows)),
-                    )
-                    for (pid, _cat, scores, _vec, cov), xyz in zip(rows, coords):
-                        cur.execute(
-                            """
-                            INSERT INTO product_flavors (product_id, model_version, x, y, z, scores, coverage, updated_at)
-                            VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, NOW())
-                            ON CONFLICT (product_id) DO UPDATE
-                            SET model_version = EXCLUDED.model_version, x = EXCLUDED.x, y = EXCLUDED.y, z = EXCLUDED.z,
-                                scores = EXCLUDED.scores, coverage = EXCLUDED.coverage, updated_at = NOW()
-                            """,
-                            (pid, version, xyz["x"], xyz["y"], xyz["z"], json.dumps(scores), cov),
-                        )
-                if tmp_path:
-                    os.replace(tmp_path, model_out)
-                    tmp_path = None
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-            finally:
-                if lock_acquired:
-                    try:
-                        with conn.cursor() as cur:
-                            cur.execute("SELECT pg_advisory_unlock(%s)", (BACKFILL_ADVISORY_LOCK_KEY,))
-                        conn.commit()
-                    except Exception:
-                        pass
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            os.remove(tmp_path)
-
-    return len(rows)
+    with psycopg.connect(database_url) as conn, conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(%s)", (BACKFILL_ADVISORY_LOCK_KEY,))
+        cur.execute("UPDATE flavor_models SET is_active = false WHERE is_active = true")
+        cur.execute(
+            """
+            INSERT INTO flavor_models (version, dims, cube, scaling, sample_count, is_active)
+            VALUES (%s, 3, %s, 'anisotropic', %s, true)
+            ON CONFLICT (version) DO UPDATE
+            SET dims = EXCLUDED.dims, cube = EXCLUDED.cube, scaling = EXCLUDED.scaling,
+                sample_count = EXCLUDED.sample_count, is_active = true
+            """,
+            (version, APP_CUBE, len(rows)),
+        )
+        cur.execute("DELETE FROM product_flavors")
+        cur.executemany(
+            """
+            INSERT INTO product_flavors (product_id, model_version, x, y, z, scores, coverage)
+            VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s)
+            """,
+            [
+                (r["id"], version, c["x"], c["y"], c["z"], json.dumps(r["scores"]), r["coverage"])
+                for r, c in zip(rows, coordinates)
+            ],
+        )
+    return counts
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Fit FlavorEmbedder and backfill product_flavors")
+    parser = argparse.ArgumentParser(description="Backfill product_flavors with app-aligned coordinates")
     parser.add_argument("--version", required=True)
-    parser.add_argument("--model-out", default="./models/flavor_embedder.pkl")
-    parser.add_argument("--existing-model", default=None)
+    parser.add_argument("--dry-run", action="store_true", help="compute coordinates without writing to the database")
     args = parser.parse_args()
-    db_url = os.environ["DATABASE_URL"]
-    count = run_backfill(db_url, args.version, args.model_out, args.existing_model)
-    print(f"Backfilled {count} product_flavors rows under model version {args.version}. Restart python-ai to reload.")
+    counts = run_backfill(os.environ["DATABASE_URL"], args.version, args.dry_run)
+    action = "Computed (not written)" if args.dry_run else "Backfilled"
+    print(f"{action} {sum(counts.values())} products for {args.version}: {dict(counts.most_common())}")
 
 
 if __name__ == "__main__":

@@ -130,15 +130,18 @@ PGPASSWORD="${DB_PASSWORD}" PGSSLMODE=require pg_restore \
   -h "${DB_HOST}" -p "${DB_PORT}" -U "${DB_USERNAME}" -d "${DB_NAME}" \
   ./backups/bottle_universe_as_is.dump
 
-# 복원 건수 확인 (약 168,363건)
+# 복원 건수 확인 (상품 약 168,363건 · 향미 평가 4,665건 · 외부 리뷰 4,701건)
+# 향미 평가가 0건이면 /health는 정상이어도 향미 평균과 추천이 비어 있다.
 PGPASSWORD="${DB_PASSWORD}" PGSSLMODE=require psql \
   -h "${DB_HOST}" -p "${DB_PORT}" -U "${DB_USERNAME}" -d "${DB_NAME}" \
-  -c "SELECT COUNT(*) AS active_products FROM products WHERE is_active = true;"
+  -c "SELECT (SELECT COUNT(*) FROM products WHERE is_active) AS active_products,
+             (SELECT COUNT(*) FROM flavor_observations) AS flavor_observations,
+             (SELECT COUNT(*) FROM external_reviews) AS external_reviews;"
 ```
 
 ---
 
-## 5. 애플리케이션 기동 (Flyway `V1→V4` 자동 승계) 및 3D 모델 백필
+## 5. 애플리케이션 기동 (Flyway `V1→V4` 자동 승계) 및 3D 향미 좌표 백필
 
 ```bash
 cd /opt/bottle-universe
@@ -149,15 +152,13 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
 # 2. Flyway V1 베이스라인 마킹 및 V2~V4 적용 로그 확인
 docker compose --env-file .env.prod -f docker-compose.prod.yml logs -f spring-core
 
-# 3. 3D 향미 좌표 모델 백필 (RDS TLS 연결)
+# 3. 앱 별자리용 3D 향미 좌표 백필 (RDS TLS 연결, 먼저 --dry-run으로 건수 확인)
+#    예전 백필의 models/flavor_embedder.pkl이 있으면 지우고 python-ai를 재시작한다.
 source .env.prod
 docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm \
-  -v "$(pwd)/models:/models" \
   -e "DATABASE_URL=postgresql://${DB_USERNAME}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}/${DB_NAME}?sslmode=require" \
   python-ai python -m scripts.backfill_product_flavors \
-  --version umap-v1 --model-out /models/flavor_embedder.pkl
-
-docker compose --env-file .env.prod -f docker-compose.prod.yml restart python-ai
+  --version anchored-v1
 
 # 4. 외부 HTTPS 스모크 체크 (Caddy 자동 Let's Encrypt 인증서 발급)
 curl -fsS "https://${API_DOMAIN}/health" | jq .

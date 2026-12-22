@@ -4,8 +4,10 @@
     python -m scripts.backfill_product_flavors --version anchored-v1 --dry-run
 
 좌표는 `app.flavor_layout`의 앱 계열 자리를 따른다. 임의 벡터용 모델 파일은 만들지 않으므로 python-ai를
-재시작할 필요가 없고, `/flavor/position`은 계속 409를 돌려준다. `product_flavors`는 파생 데이터라 실행할
-때마다 전체를 한 트랜잭션에서 교체한다.
+재시작할 필요가 없다. `product_flavors`는 파생 데이터라 실행할 때마다 전체를 한 트랜잭션에서 교체한다.
+
+예전 백필이 만든 `flavor_embedder.pkl`이 남아 있으면 `/flavor/position`이 다른 좌표계의 값을 돌려준다.
+그 파일을 지우고 python-ai를 재시작해야 409(`flavor_space_not_built`)로 돌아간다.
 """
 from __future__ import annotations
 

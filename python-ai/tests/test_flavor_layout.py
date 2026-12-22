@@ -69,6 +69,16 @@ class LayoutTest(unittest.TestCase):
     def test_single_member_sits_on_the_anchor(self):
         self.assertEqual(layout(["light"], _vectors(1)), [{"x": 2.0, "y": -0.375, "z": -2.125}])
 
+    def test_tiny_clusters_do_not_break_the_layout(self):
+        for count in (2, 3):
+            with self.subTest(count=count):
+                points = layout(["ginjo"] * count, _vectors(count))
+                self.assertEqual(len({tuple(p.values()) for p in points}), count)
+                self.assertTrue(all(_nearest_cluster(p) == "ginjo" for p in points))
+
+    def test_identical_vectors_share_the_anchor(self):
+        self.assertEqual(layout(["light"] * 2, [[5.0] * 15] * 2), [{"x": 2.0, "y": -0.375, "z": -2.125}] * 2)
+
     def test_rejects_mismatched_lengths(self):
         with self.assertRaises(ValueError):
             layout(["light"], [])

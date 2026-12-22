@@ -118,11 +118,11 @@ class FlavorEmbedder:
         import numpy as np
 
         emb = np.asarray(emb, dtype=float)
-        if emb.shape[1] < self.n_components:
-            pad = np.zeros((emb.shape[0], self.n_components - emb.shape[1]))
-            emb = np.hstack([emb, pad])
-        centered = emb - self._scale_center
-        scaled = centered * self._scale_factor
+        scaled = (emb - self._scale_center) * self._scale_factor
+        # PCA on fewer samples than n_components yields fewer axes; the scale was fitted on those axes only.
+        if scaled.shape[1] < self.n_components:
+            pad = np.zeros((scaled.shape[0], self.n_components - scaled.shape[1]))
+            scaled = np.hstack([scaled, pad])
         return np.clip(scaled, -self.cube, self.cube)
 
     def _to_xyz(self, row) -> dict[str, float]:

@@ -153,6 +153,7 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
 docker compose --env-file .env.prod -f docker-compose.prod.yml logs -f spring-core
 
 # 3. 앱 별자리용 3D 향미 좌표 백필 (RDS TLS 연결, 먼저 --dry-run으로 건수 확인)
+#    예전 백필의 models/flavor_embedder.pkl이 있으면 지우고 python-ai를 재시작한다.
 source .env.prod
 docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm \
   -e "DATABASE_URL=postgresql://${DB_USERNAME}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}/${DB_NAME}?sslmode=require" \

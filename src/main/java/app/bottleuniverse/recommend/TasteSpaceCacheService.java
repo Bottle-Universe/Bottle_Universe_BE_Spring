@@ -62,8 +62,27 @@ public class TasteSpaceCacheService {
         for (ReviewRepository.FlavorProfile profile : profiles) {
             byId.put(profile.productId(), profile);
         }
+        shareProfilesWithinGroups(byId);
         TasteSpace space = new TasteSpace(profiles, minCategorySamples);
         return new TasteSpaceSnapshot(profiles, Collections.unmodifiableMap(byId), space);
+    }
+
+    /** 평가가 없는 상품도 같은 묶음의 프로필로 조회되게 한다. */
+    private void shareProfilesWithinGroups(Map<String, ReviewRepository.FlavorProfile> byId) {
+        Map<String, String> groups = reviewRepository.findProductGroups();
+        Map<String, ReviewRepository.FlavorProfile> byGroup = new HashMap<>();
+        groups.forEach((productId, groupId) -> {
+            ReviewRepository.FlavorProfile profile = byId.get(productId);
+            if (profile != null) {
+                byGroup.put(groupId, profile);
+            }
+        });
+        groups.forEach((productId, groupId) -> {
+            ReviewRepository.FlavorProfile profile = byGroup.get(groupId);
+            if (profile != null) {
+                byId.put(productId, profile);
+            }
+        });
     }
 
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)

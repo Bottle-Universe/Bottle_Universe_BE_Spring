@@ -360,6 +360,64 @@ class ReviewsRecommendTasteReportIntegrationTest extends PostgresRedisTestcontai
         assertThat(((Number) sweetAxis.get("average")).doubleValue()).isEqualTo(2.67);
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void linkedProductsShareFlavorDataAndNeverRecommendEachOther() {
+        insertProduct("p1_dup", "Ardbeg 10 Year Old", "", "위스키", "스코틀랜드", 46.0, true);
+        insertProduct("p2_dup", "Laphroaig 10 Year Old", "", "위스키", "스코틀랜드", 43.0, true);
+        seedExternalObs("p1", 2, 8, 8, 9, 5);
+        seedExternalObs("p2", 2, 8, 8, 9, 5);
+        seedExternalObs("p2_dup", 4, 8, 8, 9, 5);
+
+        // 연결 전: 평가가 없는 쪽은 추천이 비고, 같은 술(p2, p2_dup)이 추천에 겹쳐 나온다
+        assertThat(recommendationStatus("p1_dup")).isEqualTo("insufficient_flavor_data");
+        assertThat(recommendedIds("p1")).containsExactlyInAnyOrder("p2", "p2_dup");
+
+        jdbcClient.sql("""
+                INSERT INTO product_groups (product_id, group_id)
+                VALUES ('p1', 'p1'), ('p1_dup', 'p1'), ('p2', 'p2'), ('p2_dup', 'p2')
+                """).update();
+        tasteSpaceCacheService.evictAll();
+
+        assertThat(recommendationStatus("p1_dup")).isEqualTo("ok");
+        assertThat(recommendedIds("p1_dup")).containsExactly("p2");
+        assertThat(recommendedIds("p1")).containsExactly("p2");
+        assertThat(recommendedIds("p2_dup")).containsExactly("p1");
+
+        Map<String, Object> flavor = restTemplate.getForEntity("/v1/products/p2/flavor", Map.class).getBody();
+        assertThat(flavor.get("product_id")).isEqualTo("p2");
+        assertThat(((Number) flavor.get("external_scored_review_count")).longValue()).isEqualTo(2L);
+        Map<String, Object> sweet = ((List<Map<String, Object>>) flavor.get("axes")).stream()
+                .filter(axis -> "sweet".equals(axis.get("axis"))).findFirst().orElseThrow();
+        assertThat(((Number) sweet.get("average")).doubleValue()).isEqualTo(3.0);
+
+        // 대표 상품이 비활성화돼도 남은 상품으로 동작하고, 비활성 상품의 평가는 빠진다
+        jdbcClient.sql("UPDATE products SET is_active = false WHERE id = 'p2'").update();
+        tasteSpaceCacheService.evictAll();
+        assertThat(recommendedIds("p1_dup")).containsExactly("p2_dup");
+        Map<String, Object> remaining = restTemplate.getForEntity("/v1/products/p2_dup/flavor", Map.class).getBody();
+        assertThat(((Number) remaining.get("external_scored_review_count")).longValue()).isEqualTo(1L);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> recommendations(String productId) {
+        ResponseEntity<Map> response = restTemplate.getForEntity(
+                "/v1/products/" + productId + "/recommendations", Map.class);
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        return response.getBody();
+    }
+
+    private String recommendationStatus(String productId) {
+        return (String) recommendations(productId).get("status");
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<String> recommendedIds(String productId) {
+        return ((List<Map<String, Object>>) recommendations(productId).get("items")).stream()
+                .map(item -> (String) ((Map<String, Object>) item.get("product")).get("id"))
+                .toList();
+    }
+
     private void seedExternalObs(String productId, int sweet, int body, int finish, int peat, int spicy) {
         OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
         String extId = "ext_" + productId;

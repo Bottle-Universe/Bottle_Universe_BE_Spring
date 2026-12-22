@@ -9,6 +9,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.OffsetDateTime;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -95,7 +96,39 @@ public class ReviewRepository {
                 .orElse(null);
     }
 
+    /** 상품과 같은 묶음({@code product_groups})에 속한 활성 상품 ID. 묶이지 않았으면 자기 자신만 돌려준다. */
+    private List<String> findGroupMemberIds(String productId) {
+        return jdbcClient.sql("""
+                SELECT p.id
+                FROM (
+                    SELECT :productId::text AS id
+                    UNION
+                    SELECT member.product_id
+                    FROM product_groups own
+                    JOIN product_groups member ON member.group_id = own.group_id
+                    WHERE own.product_id = :productId
+                ) ids
+                JOIN products p ON p.id = ids.id
+                WHERE p.is_active = true
+                """)
+                .param("productId", productId)
+                .query(String.class)
+                .list();
+    }
+
+    /** 묶인 상품 ID → 묶음 ID. */
+    public Map<String, String> findProductGroups() {
+        Map<String, String> groups = new HashMap<>();
+        jdbcClient.sql("SELECT product_id, group_id FROM product_groups")
+                .query(rs -> {
+                    groups.put(rs.getString("product_id"), rs.getString("group_id"));
+                });
+        return groups;
+    }
+
+    /** 같은 묶음의 평가를 합쳐 집계한다. */
     public FlavorAggregate aggregateProductFlavor(String productId) {
+        List<String> memberIds = findGroupMemberIds(productId);
         StringBuilder selectCols = new StringBuilder();
         for (String axis : FlavorAxes.AXES) {
             selectCols.append("COALESCE(SUM(fo.").append(axis).append("), 0) AS sum_").append(axis)
@@ -107,16 +140,16 @@ public class ReviewRepository {
                 COUNT(*) FILTER (WHERE fo.source_type IN ('short_review', 'long_review_llm')) AS app_scored_review_count,
                 COUNT(*) FILTER (WHERE fo.source_type = 'external_review') AS external_scored_review_count
                 FROM flavor_observations fo
-                WHERE fo.product_id = :productId
+                WHERE fo.product_id IN (:memberIds)
                 """;
 
-        Long reviewCount = jdbcClient.sql("SELECT COUNT(*) FROM product_reviews WHERE product_id = :productId")
-                .param("productId", productId)
+        Long reviewCount = jdbcClient.sql("SELECT COUNT(*) FROM product_reviews WHERE product_id IN (:memberIds)")
+                .param("memberIds", memberIds)
                 .query(Long.class)
                 .single();
 
         return jdbcClient.sql(sql)
-                .param("productId", productId)
+                .param("memberIds", memberIds)
                 .query((rs, rowNum) -> {
                     Map<String, Long> sums = new LinkedHashMap<>();
                     Map<String, Long> counts = new LinkedHashMap<>();
@@ -137,6 +170,7 @@ public class ReviewRepository {
                 .single();
     }
 
+    /** 묶음마다 프로필 하나만 만들어 같은 술이 추천에 겹쳐 나오거나 분포에 두 번 세이지 않게 한다. */
     public List<FlavorProfile> findActiveFlavorProfiles() {
         StringBuilder selectCols = new StringBuilder();
         for (String axis : FlavorAxes.AXES) {
@@ -144,14 +178,18 @@ public class ReviewRepository {
                     .append(", COUNT(fo.").append(axis).append(") AS cnt_").append(axis).append(", ");
         }
         String sql = """
-                SELECT fo.product_id, p.name, p.brand, p.category,
+                SELECT (array_agg(p.id ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS product_id,
+                       (array_agg(p.name ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS name,
+                       (array_agg(p.brand ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS brand,
+                       p.category,
                 """ + selectCols + """
                 COUNT(*) FILTER (WHERE fo.source_type IN ('short_review', 'long_review_llm', 'external_review')) AS user_review_count,
                 COUNT(*) FILTER (WHERE fo.source_type = 'product_ai') AS ai_evaluation_count
                 FROM flavor_observations fo
                 JOIN products p ON p.id = fo.product_id
+                LEFT JOIN product_groups g ON g.product_id = p.id
                 WHERE p.is_active = true
-                GROUP BY fo.product_id, p.name, p.brand, p.category
+                GROUP BY COALESCE(g.group_id, p.id), p.category
                 """;
 
         return List.copyOf(jdbcClient.sql(sql)

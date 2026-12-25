@@ -270,6 +270,8 @@ class ReviewsRecommendTasteReportIntegrationTest extends PostgresRedisTestcontai
         seedExternalObs("p1", 2, 7, 8, 9, 5);
         seedExternalObs("p2", 2, 7, 8, 8, 5);
 
+        jdbcClient.sql("UPDATE products SET image_url = 'https://img.example/p2.webp' WHERE id = 'p2'").update();
+
         // 1. Recommendation request warms TasteSpace L1 cache
         ResponseEntity<Map> rec1 = restTemplate.getForEntity("/v1/products/p1/recommendations?limit=5", Map.class);
         assertThat(rec1.getStatusCode()).isEqualTo(HttpStatus.OK);
@@ -277,6 +279,8 @@ class ReviewsRecommendTasteReportIntegrationTest extends PostgresRedisTestcontai
         List<Map<String, Object>> items1 = (List<Map<String, Object>>) rec1.getBody().get("items");
         assertThat(items1).hasSize(1);
         assertThat(((Map<String, Object>) items1.get(0).get("product")).get("id")).isEqualTo("p2");
+        assertThat(((Map<String, Object>) items1.get(0).get("product")).get("image_url"))
+                .isEqualTo("https://img.example/p2.webp");
         assertThat(items1.get(0).get("rank_score")).isNotNull();
 
         // 2. Creating a matching short review on p3 MUST evict tasteSpace cache AFTER_COMMIT so p3 immediately appears!
@@ -293,6 +297,8 @@ class ReviewsRecommendTasteReportIntegrationTest extends PostgresRedisTestcontai
         List<Map<String, Object>> items2 = (List<Map<String, Object>>) rec2.getBody().get("items");
         assertThat(items2).extracting(i -> ((Map<String, Object>) i.get("product")).get("id"))
                 .containsExactlyInAnyOrder("p2", "p3");
+        assertThat(items2).extracting(i -> ((Map<String, Object>) i.get("product")).get("image_url"))
+                .containsExactlyInAnyOrder("https://img.example/p2.webp", null);
 
         // 3. Taste Report: < 3 flavored products -> enough_data=false
         seedTasted(userAId, "p1", "2026-01-01T10:00:00Z");

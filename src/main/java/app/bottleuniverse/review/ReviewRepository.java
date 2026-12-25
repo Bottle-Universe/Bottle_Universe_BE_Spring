@@ -60,6 +60,7 @@ public class ReviewRepository {
             String name,
             String brand,
             String category,
+            String imageUrl,
             Map<String, Double> averages,
             Map<String, Long> counts,
             long userReviewCount,
@@ -181,6 +182,7 @@ public class ReviewRepository {
                 SELECT (array_agg(p.id ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS product_id,
                        (array_agg(p.name ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS name,
                        (array_agg(p.brand ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS brand,
+                       (array_agg(p.image_url ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS image_url,
                        p.category,
                 """ + selectCols + """
                 COUNT(*) FILTER (WHERE fo.source_type IN ('short_review', 'long_review_llm', 'external_review')) AS user_review_count,
@@ -210,6 +212,7 @@ public class ReviewRepository {
                             rs.getString("name"),
                             brand != null ? brand : "",
                             rs.getString("category"),
+                            rs.getString("image_url"),
                             Collections.unmodifiableMap(averages),
                             Collections.unmodifiableMap(counts),
                             rs.getLong("user_review_count"),

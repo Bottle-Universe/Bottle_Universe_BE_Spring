@@ -268,7 +268,7 @@ Bottle_Universe_BE_Spring/
 | 25 | Reviews | `POST` | `/v1/products/{product_id}/reviews/me/analysis/retry` | 필수 | **202** | `review_type == "long"` 이고 `analysis_status == "failed"` 일 때만 `pending` 전환, 아니면 `409 analysis_not_retryable` |
 | 26 | Reviews | `GET` | `/v1/users/me/reviews` | 필수 | 200 | 이 엔드포인트에서만 각 리뷰 객체의 `product: {id, name, category, is_active}` 채움(나머지 리뷰 API는 `product: null`) |
 | 27 | Flavor | `GET` | `/v1/products/{product_id}/flavor` | 없음 | 200 | 비활성 상품 `404 product_not_found`. 15축 고정 순서 평균(소수 둘째 자리 반올림). PR #21 필드 `app_scored_review_count`, `external_scored_review_count` 포함 |
-| 28 | Recommend | `GET` | `/v1/products/{product_id}/recommendations` | 없음 | 200 | `limit` 1~30(기본 10). 비활성 상품 `404 product_not_found`. 기준 상품 유효 축 3개 미만이면 200 + `status: "insufficient_flavor_data"`, `items: []`. PR #21 `rank_score` 포함 |
+| 28 | Recommend | `GET` | `/v1/products/{product_id}/recommendations` | 없음 | 200 | `limit` 1~30(기본 10). 비활성 상품 `404 product_not_found`. 기준 상품 유효 축 3개 미만이면 200 + `status: "insufficient_flavor_data"`, `items: []`. PR #21 `rank_score` 포함. `items[].product.image_url`은 상품 사진 주소(없으면 `null`) |
 | 29 | Personal | `GET` | `/v1/users/me/products` | 필수 | 200 | `filter=all\|favorite\|tasted`, `limit` 1~50, `cursor` Base64 `timestamp\|product_id`. `tasted`는 `(tasted_at DESC, product_id ASC)`, 나머지는 `(updated_at DESC, product_id ASC)` 정렬 주의! |
 | 30 | Personal | `GET` | `/v1/users/me/products/summary` | 필수 | 200 | 마셔 본 상품 기준 `tasted_count`, `favorite_count`, `categories`, `countries`(원본 국가 문자열), `average_abv`(소수 첫째 자리) |
 | 31 | Personal | `GET` | `/v1/users/me/products/{product_id}` | 필수 | 200 | 보관함에 없어도 상품이 DB에 존재하면 `200 {is_favorite:false, tasted:false, tasted_at:null, updated_at:null}`. 상품 자체가 아예 없을 때만 `404 product_not_found` |

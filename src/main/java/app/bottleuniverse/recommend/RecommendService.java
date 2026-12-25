@@ -60,7 +60,8 @@ public class RecommendService {
                                 rec.profile().productId(),
                                 rec.profile().name(),
                                 rec.profile().brand(),
-                                rec.profile().category()
+                                rec.profile().category(),
+                                rec.profile().imageUrl()
                         ),
                         RecommendEngine.roundHalfEven(rec.similarity(), 3),
                         RecommendEngine.roundHalfEven(rec.rankScore(), 6),

@@ -37,3 +37,8 @@ output "ssm_connect_command" {
   description = "Zero-SSH shell command to connect to the EC2 host via AWS SSM Session Manager"
   value       = "aws ssm start-session --region ${var.aws_region} --target ${aws_instance.app.id}"
 }
+
+output "product_images_base_url" {
+  description = "Base URL for product photos stored in products.image_url"
+  value       = "https://${aws_s3_bucket.product_images.bucket_regional_domain_name}/products"
+}

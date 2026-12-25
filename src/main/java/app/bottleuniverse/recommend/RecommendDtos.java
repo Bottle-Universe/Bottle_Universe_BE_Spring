@@ -11,7 +11,8 @@ public final class RecommendDtos {
             String id,
             String name,
             String brand,
-            String category
+            String category,
+            String imageUrl
     ) {
     }
 

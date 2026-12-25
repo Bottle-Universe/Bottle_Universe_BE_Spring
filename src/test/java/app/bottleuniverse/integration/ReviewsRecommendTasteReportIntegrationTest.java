@@ -299,6 +299,8 @@ class ReviewsRecommendTasteReportIntegrationTest extends PostgresRedisTestcontai
                 .containsExactlyInAnyOrder("p2", "p3");
         assertThat(items2).extracting(i -> ((Map<String, Object>) i.get("product")).get("image_url"))
                 .containsExactlyInAnyOrder("https://img.example/p2.webp", null);
+        assertThat(items2).allSatisfy(i ->
+                assertThat((Map<String, Object>) i.get("product")).containsKey("image_url"));
 
         // 3. Taste Report: < 3 flavored products -> enough_data=false
         seedTasted(userAId, "p1", "2026-01-01T10:00:00Z");

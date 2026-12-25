@@ -201,16 +201,22 @@ crontab -e
 
 앱은 `products.image_url`을 그대로 불러옵니다. 그래서 이 버킷의 `products/` 아래 파일은 주소를 알면 로그인 없이 열립니다. 파일 목록은 공개하지 않습니다.
 
-파일 이름은 `<상품ID>-<내용 해시 12자리>.webp`로 짓습니다. 사진을 바꾸면 주소도 바뀌므로 캐시를 오래 둡니다. 원본은 긴 변 800px WebP로 줄여서 올립니다.
+파일 이름은 `<상품ID>-<내용 해시 12자리>.webp`로 짓습니다. 사진을 바꾸면 주소도 바뀝니다. 캐시는 사진을 내렸을 때 남은 사본이 오래가지 않도록 하루로 둡니다. 원본은 긴 변 800px WebP로 줄여서 올립니다.
 
 ```bash
 aws s3 cp ./webp/ "s3://<상품 사진 버킷>/products/" --recursive \
-  --content-type image/webp --cache-control "public, max-age=31536000, immutable"
+  --content-type image/webp --cache-control "public, max-age=86400"
 ```
 
 올린 뒤 `products.image_url`을 `<product_images_base_url>/<파일 이름>`으로 바꿉니다. 추천 응답에는 캐시 때문에 최대 5분 뒤에 반영됩니다.
 
 > **공개 전 확인**: `image_source = 's3:internal-test'`인 사진은 사용 허락을 확인하지 않은 내부 테스트용입니다. 앱을 외부에 공개하기 전에 교체하거나 내려야 합니다.
+
+DB 주소만 바꾸면 예전 파일은 계속 열립니다. 사진을 내릴 때는 아래 순서로 S3 파일까지 지웁니다.
+
+1. `products.image_url`과 `image_source`를 새 값이나 `NULL`로 바꿉니다.
+2. 버킷의 파일 목록과 `products.image_url`을 대조해, DB에서 쓰지 않는 파일을 S3에서 모두 지웁니다.
+3. 지운 파일의 주소를 로그인 없이 열어 `403`이 나오는지 확인합니다. 이미 받아 간 기기나 브라우저에는 최대 하루 동안 사본이 남을 수 있습니다.
 
 ---
 

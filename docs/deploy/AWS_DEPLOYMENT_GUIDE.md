@@ -142,7 +142,7 @@ PGPASSWORD="${DB_PASSWORD}" PGSSLMODE=require psql \
 
 ---
 
-## 5. 애플리케이션 기동 (Flyway `V1→V9` 자동 승계) 및 3D 향미 좌표 백필
+## 5. 애플리케이션 기동 (Flyway `V1→V11` 자동 승계) 및 3D 향미 좌표 백필
 
 ```bash
 cd /opt/bottle-universe
@@ -150,17 +150,25 @@ cd /opt/bottle-universe
 # 1. 전체 스택 기동 (초기 로컬 이미지 빌드)
 docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
 
-# 2. Flyway V1 베이스라인 마킹 및 V2~V9 적용 로그 확인
+# 2. Flyway V1 베이스라인 마킹 및 V2~V11 적용 로그 확인
 docker compose --env-file .env.prod -f docker-compose.prod.yml logs -f spring-core
 
-# 3. 출처만 다른 같은 위스키 묶기 (V9 product_groups, 먼저 --dry-run으로 묶음 확인)
-#    상품이나 향미 평가를 추가했으면 다시 실행하고, 이어서 4번 좌표 백필도 다시 돌린다.
+# 3. 카탈로그에서 빠진 상품 넣기 (먼저 --dry-run으로 넣을 상품 확인)
+#    products.csv 열은 처음 카탈로그를 만든 통합 데이터셋과 같다. 이미 있는 상품은 바뀌지 않는다.
+source .env.prod
+docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm \
+  -e "DATABASE_URL=postgresql://${DB_USERNAME}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}/${DB_NAME}?sslmode=require" \
+  -v "$PWD/products.csv:/tmp/products.csv:ro" \
+  python-ai python -m scripts.add_missing_products /tmp/products.csv
+
+# 4. 출처만 다른 같은 위스키 묶기 (V9 product_groups, 먼저 --dry-run으로 묶음 확인)
+#    상품이나 향미 평가를 추가했으면 다시 실행하고, 이어서 5번 좌표 백필도 다시 돌린다.
 source .env.prod
 docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm \
   -e "DATABASE_URL=postgresql://${DB_USERNAME}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}/${DB_NAME}?sslmode=require" \
   python-ai python -m scripts.link_duplicate_products
 
-# 4. 앱 별자리용 3D 향미 좌표 백필 (RDS TLS 연결, 먼저 --dry-run으로 건수 확인)
+# 5. 앱 별자리용 3D 향미 좌표 백필 (RDS TLS 연결, 먼저 --dry-run으로 건수 확인)
 #    예전 백필의 models/flavor_embedder.pkl이 있으면 지우고 python-ai를 재시작한다.
 source .env.prod
 docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm \
@@ -168,7 +176,15 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm \
   python-ai python -m scripts.backfill_product_flavors \
   --version anchored-v2
 
-# 5. 외부 HTTPS 스모크 체크 (Caddy 자동 Let's Encrypt 인증서 발급)
+# 6. 상품의 한글·영문 이름 넣기 (V10, 먼저 --dry-run으로 바뀔 건수와 건너뛴 상품 확인)
+#    names.csv 열은 product_id,name,name_ko,name_en,aliases다. 원어 이름(name)은 확인용이라 DB에서 바뀌지 않는다.
+source .env.prod
+docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm \
+  -e "DATABASE_URL=postgresql://${DB_USERNAME}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}/${DB_NAME}?sslmode=require" \
+  -v "$PWD/names.csv:/tmp/names.csv:ro" \
+  python-ai python -m scripts.import_product_names /tmp/names.csv
+
+# 7. 외부 HTTPS 스모크 체크 (Caddy 자동 Let's Encrypt 인증서 발급)
 curl -fsS "https://${API_DOMAIN}/health" | jq .
 curl -fsS "https://${API_DOMAIN}/v1/dogam/countries" | jq '.country_count, .product_total'
 ```

@@ -58,6 +58,8 @@ public class ReviewRepository {
     public record FlavorProfile(
             String productId,
             String name,
+            String nameKo,
+            String nameEn,
             String brand,
             String category,
             String imageUrl,
@@ -83,7 +85,7 @@ public class ReviewRepository {
                        r.created_at, r.updated_at,
                        u.nickname,
                        fo.id AS obs_id,
-                       """ + OBS_SCORE_COLUMNS + (includeProduct ? ", p.name AS p_name, p.category AS p_category, p.is_active AS p_is_active " : " ") + """
+                       """ + OBS_SCORE_COLUMNS + (includeProduct ? ", p.name AS p_name, p.name_ko AS p_name_ko, p.name_en AS p_name_en, p.category AS p_category, p.is_active AS p_is_active " : " ") + """
                 FROM product_reviews r
                 JOIN users u ON u.id = r.user_id
                 LEFT JOIN flavor_observations fo ON fo.review_id = r.id
@@ -181,6 +183,8 @@ public class ReviewRepository {
         String sql = """
                 SELECT (array_agg(p.id ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS product_id,
                        (array_agg(p.name ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS name,
+                       (array_agg(p.name_ko ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS name_ko,
+                       (array_agg(p.name_en ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS name_en,
                        (array_agg(p.brand ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS brand,
                        (array_agg(p.image_url ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS image_url,
                        p.category,
@@ -210,6 +214,8 @@ public class ReviewRepository {
                     return new FlavorProfile(
                             rs.getString("product_id"),
                             rs.getString("name"),
+                            rs.getString("name_ko"),
+                            rs.getString("name_en"),
                             brand != null ? brand : "",
                             rs.getString("category"),
                             rs.getString("image_url"),
@@ -232,7 +238,7 @@ public class ReviewRepository {
                        """);
         sql.append(OBS_SCORE_COLUMNS);
         if (includeProduct) {
-            sql.append(", p.name AS p_name, p.category AS p_category, p.is_active AS p_is_active");
+            sql.append(", p.name AS p_name, p.name_ko AS p_name_ko, p.name_en AS p_name_en, p.category AS p_category, p.is_active AS p_is_active");
         }
         sql.append("""
                  FROM product_reviews r
@@ -287,6 +293,8 @@ public class ReviewRepository {
                 ? new ReviewDtos.ReviewProductOut(
                         rs.getString("product_id"),
                         rs.getString("p_name"),
+                        rs.getString("p_name_ko"),
+                        rs.getString("p_name_en"),
                         rs.getString("p_category"),
                         rs.getBoolean("p_is_active")
                 )

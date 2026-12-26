@@ -52,7 +52,7 @@ public class TasteReportService {
     public PersonalDtos.TasteReportOut getTasteReport(String userId) {
         List<TastedRow> rows = jdbcClient.sql("""
                 SELECT up.tasted_at,
-                       p.id, p.name, p.brand, p.category, p.country, p.region, p.abv, p.image_url, p.is_active
+                       p.id, p.name, p.name_ko, p.name_en, p.brand, p.category, p.country, p.region, p.abv, p.image_url, p.is_active
                 FROM user_products up
                 JOIN products p ON p.id = up.product_id
                 WHERE up.user_id = :userId AND up.tasted_at IS NOT NULL
@@ -67,6 +67,8 @@ public class TasteReportService {
                     PersonalDtos.PersonalProductOut product = new PersonalDtos.PersonalProductOut(
                             pid,
                             rs.getString("name"),
+                            rs.getString("name_ko"),
+                            rs.getString("name_en"),
                             nullToEmpty(rs.getString("brand")),
                             rs.getString("category"),
                             nullToEmpty(rs.getString("country")),

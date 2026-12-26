@@ -80,7 +80,7 @@ public class CollectionService {
 
         StringBuilder sql = new StringBuilder("""
                 SELECT up.product_id, up.is_favorite, up.tasted_at, up.created_at, up.updated_at,
-                       p.name, p.brand, p.category, p.country, p.region, p.abv, p.image_url, p.is_active
+                       p.name, p.name_ko, p.name_en, p.brand, p.category, p.country, p.region, p.abv, p.image_url, p.is_active
                 FROM user_products up
                 JOIN products p ON p.id = up.product_id
                 WHERE up.user_id = :userId
@@ -119,6 +119,8 @@ public class CollectionService {
             PersonalDtos.PersonalProductOut product = new PersonalDtos.PersonalProductOut(
                     productId,
                     rs.getString("name"),
+                    rs.getString("name_ko"),
+                    rs.getString("name_en"),
                     nullToEmpty(rs.getString("brand")),
                     rs.getString("category"),
                     nullToEmpty(rs.getString("country")),

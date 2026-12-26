@@ -1,0 +1,615 @@
+package app.bottleuniverse.integration;
+
+import app.bottleuniverse.auth.entity.User;
+import app.bottleuniverse.auth.repository.UserRepository;
+import app.bottleuniverse.auth.security.JwtTokenProvider;
+import app.bottleuniverse.dogam.DogamRepository;
+import app.bottleuniverse.dogam.DogamRepository.NameLanguage;
+import app.bottleuniverse.recommend.TasteSpaceCacheService;
+import app.bottleuniverse.review.ReviewRepository;
+import app.bottleuniverse.support.PostgresRedisTestcontainersBase;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.util.LinkedMultiValueMap;
+import org.springframework.util.MultiValueMap;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** 앱 언어에 맞춘 한글·영문 이름(V10·V11): 목록 순서, 검색, 직접 이름 찾기, 상품이 나오는 모든 응답. */
+@TestPropertySource(properties = {
+        "app.ai.python-service.base-url=http://127.0.0.1:19999",
+        "app.ai.python-service.internal-token=test-token"
+})
+@SuppressWarnings("unchecked")
+class ProductDisplayNamesIntegrationTest extends PostgresRedisTestcontainersBase {
+
+    private static final String JAPAN = "/v1/dogam/countries/392/products?limit=50";
+
+    @Autowired
+    private TestRestTemplate restTemplate;
+
+    @Autowired
+    private JdbcClient jdbcClient;
+
+    @Autowired
+    private UserRepository userRepository;
+
+    @Autowired
+    private JwtTokenProvider jwtTokenProvider;
+
+    @Autowired
+    private CacheManager cacheManager;
+
+    @Autowired
+    private TasteSpaceCacheService tasteSpaceCacheService;
+
+    @Autowired
+    private DogamRepository dogamRepository;
+
+    @Autowired
+    private ReviewRepository reviewRepository;
+
+    private String userId;
+    private HttpHeaders auth;
+
+    @BeforeEach
+    void setUp() {
+        for (String table : List.of("product_groups", "flavor_observations", "external_reviews", "product_reviews",
+                "scan_histories", "user_products", "products", "users")) {
+            jdbcClient.sql("DELETE FROM " + table).update();
+        }
+        Cache countries = cacheManager.getCache("dogamSummary");
+        if (countries != null) {
+            countries.clear();
+        }
+        tasteSpaceCacheService.evictAll();
+
+        User user = User.createSocialUser("names@example.com", "이름유저", "이름유저", null);
+        userRepository.save(user);
+        userId = user.getId();
+        auth = new HttpHeaders();
+        auth.setBearerAuth(jwtTokenProvider.issueAccessToken(userId).token());
+
+        insertSake("sake_dassai", "獺祭", "닷사이", "Dassai", "다사이", "だっさい");
+        insertSake("sake_kubota", "久保田", "쿠보타", "Kubota", "구보타");
+        insertSake("sake_kudoki", "くどき上手", "쿠도키죠즈", "Kudoki Jozu", "구도키조즈");
+        insertSake("sake_kagaya", "加賀鳶", "가가토비", "Kagatobi");
+        insertSake("sake_one", "寶", "보", "Takara");
+        insertProduct("beer_23", "23", "맥주");
+        insertProduct("whisky_yama", "Yamazaki 12", "위스키");
+        insertProduct("whisky_hibiki", "Hibiki 17", "위스키");
+        jdbcClient.sql("REFRESH MATERIALIZED VIEW product_term_stats").update();
+    }
+
+    private void insertProduct(String id, String name, String category) {
+        String[] tokens = name.toLowerCase().split(" ");
+        jdbcClient.sql("""
+                INSERT INTO products (id, name, category, country, source, search_text, doc_tokens, search_tokens)
+                VALUES (:id, :name, :category, '일본', 'gold', :text, :tokens, :tokens)
+                """)
+                .param("id", id)
+                .param("name", name)
+                .param("category", category)
+                .param("text", name.toLowerCase())
+                .param("tokens", tokens)
+                .update();
+    }
+
+    private void insertSake(String id, String name, String nameKo, String nameEn, String... aliases) {
+        insertNamed(id, name, "사케", nameKo, nameEn, aliases);
+    }
+
+    private void insertWhisky(String id, String nameKo, String nameEn, String... aliases) {
+        insertNamed(id, "Label " + id, "위스키", nameKo, nameEn, aliases);
+    }
+
+    private void setAbv(String id, Double abv) {
+        jdbcClient.sql("UPDATE products SET abv = :abv WHERE id = :id").param("id", id).param("abv", abv).update();
+    }
+
+    private void insertNamed(String id, String name, String category, String nameKo, String nameEn, String... aliases) {
+        insertProduct(id, name, category);
+        jdbcClient.sql("UPDATE products SET name_ko = :ko, name_en = :en, name_aliases = :aliases WHERE id = :id")
+                .param("id", id)
+                .param("ko", nameKo)
+                .param("en", nameEn)
+                .param("aliases", aliases)
+                .update();
+    }
+
+    @Test
+    void koreanListPutsNamedProductsFirstInDictionaryOrder() {
+        // DB 기본 정렬은 한글을 글자 수 순(보, 닷사이, 쿠보타…)으로 늘어놓는다.
+        assertThat(names(JAPAN + "&lang=ko", "name_ko")).containsExactly(
+                "가가토비", "닷사이", "보", "쿠도키죠즈", "쿠보타", null, null, null);
+        assertThat(names(JAPAN + "&lang=ko", "name")).endsWith("23", "Hibiki 17", "Yamazaki 12");
+    }
+
+    @Test
+    void englishListMixesNamedAndOriginalNames() {
+        assertThat(ids(JAPAN + "&lang=en")).containsExactly(
+                "beer_23", "sake_dassai", "whisky_hibiki", "sake_kagaya", "sake_kubota", "sake_kudoki", "sake_one",
+                "whisky_yama");
+    }
+
+    @Test
+    void everyPageSizeWalksTheWholeListOnceInTheSameOrder() {
+        insertSake("sake_long", "長", "가".repeat(200), "Long ".repeat(40).strip());
+        for (String lang : List.of("ko", "en")) {
+            List<String> whole = ids(JAPAN + "&lang=" + lang);
+            for (int limit : List.of(1, 3, 5)) {
+                List<String> walked = new ArrayList<>();
+                String cursor = null;
+                do {
+                    Map<String, Object> page = get("/v1/dogam/countries/392/products?limit=" + limit + "&lang=" + lang
+                            + (cursor == null ? "" : "&cursor=" + cursor));
+                    items(page).forEach(item -> walked.add((String) product(item).get("id")));
+                    cursor = (String) page.get("next_cursor");
+                } while (cursor != null);
+                assertThat(walked).as("lang=%s limit=%d", lang, limit).isEqualTo(whole);
+            }
+        }
+    }
+
+    @Test
+    void listWithoutLanguageKeepsTheOriginalOrderAndCursor() {
+        List<String> original = jdbcClient.sql("SELECT id FROM products ORDER BY name, id").query(String.class).list();
+        assertThat(ids(JAPAN)).isEqualTo(original);
+
+        String cursor = (String) get("/v1/dogam/countries/392/products?limit=2").get("next_cursor");
+        assertThat(ids(JAPAN + "&cursor=" + cursor)).isEqualTo(original.subList(2, original.size()));
+    }
+
+    @Test
+    void cursorFromAnotherLanguageAndUnknownLanguageAreRejected() {
+        String korean = (String) get("/v1/dogam/countries/392/products?limit=2&lang=ko").get("next_cursor");
+        String original = (String) get("/v1/dogam/countries/392/products?limit=2").get("next_cursor");
+        for (String query : List.of("&lang=en&cursor=" + korean, "&cursor=" + korean, "&lang=ko&cursor=" + original)) {
+            ResponseEntity<Map> response = restTemplate.getForEntity(JAPAN + query, Map.class);
+            assertThat(response.getStatusCode().value()).as(query).isEqualTo(400);
+            assertThat((Map<String, Object>) response.getBody().get("error")).containsEntry("code", "invalid_cursor");
+        }
+
+        ResponseEntity<Map> unknown = restTemplate.getForEntity(JAPAN + "&lang=ja", Map.class);
+        assertThat(unknown.getStatusCode().value()).isEqualTo(422);
+    }
+
+    @Test
+    void searchFindsKoreanEnglishAndOtherSpellingsIgnoringSpaces() {
+        for (String query : List.of("닷사이", "다사이", "DASSAI", "獺祭", "だっさい")) {
+            assertThat(ids(JAPAN + "&lang=ko&q=" + query)).as(query).containsExactly("sake_dassai");
+        }
+        for (String query : List.of("쿠도키 죠즈", "구도키조즈", "kudokijozu", "Kudoki-Jozu")) {
+            assertThat(ids(JAPAN + "&lang=en&q=" + query)).as(query).containsExactly("sake_kudoki");
+        }
+        assertThat(ids(JAPAN + "&q=쿠보타")).as("언어 없는 이전 앱").containsExactly("sake_kubota");
+        for (String query : List.of("%", "_", "!!", "닷사이%")) {
+            assertThat(ids("/v1/dogam/countries/392/products?q={q}", query))
+                    .as(query)
+                    .isEqualTo("닷사이%".equals(query) ? List.of("sake_dassai") : List.of());
+        }
+    }
+
+    /** 앱 {@code tests/collection/names.test.mjs}의 같은 표와 함께 바꾼다. 다르면 앱과 서버의 검색 결과가 갈린다. */
+    @Test
+    void namesAreTidiedTheSameWayAsInTheApp() {
+        Map.ofEntries(
+                Map.entry("맥켈란 쉐리 피니쉬", "멕켈란세리피니시"),
+                Map.entry("Moët & Chandon", "moetchandon"),
+                Map.entry("１８年 ＡＢＣ　Ⅳ", "18年abciv"),
+                Map.entry("トラヂ・だっさい", "トラヂだっさい"),
+                Map.entry("佐々木 〆張鶴 〇", "佐々木〆張鶴〇"),
+                Map.entry("A≈B a〈b a©b 7×70 21▪12", "ababab7702112"),
+                Map.entry("Anniversar\u200by\u00a0\u2003\ufeffStout", "anniversarystout"),
+                Map.entry("100% _\\ ‘Home’ – “Smoked”", "100homesmoked")
+        ).forEach((name, key) -> assertThat(jdbcClient.sql("SELECT product_name_key(:name)").param("name", name)
+                .query(String.class).single()).as(name).isEqualTo(key));
+    }
+
+    @Test
+    void renamingAndClearingKeepSearchUpToDate() {
+        jdbcClient.sql("UPDATE products SET name_ko = '구보타', name_aliases = NULL WHERE id = 'sake_kubota'").update();
+        assertThat(ids(JAPAN + "&q=구보타")).containsExactly("sake_kubota");
+        assertThat(ids(JAPAN + "&q=쿠보타")).isEmpty();
+
+        jdbcClient.sql("UPDATE products SET name_ko = NULL, name_en = NULL WHERE id = 'sake_kubota'").update();
+        assertThat(ids(JAPAN + "&q=Kubota")).isEmpty();
+        assertThat(ids(JAPAN + "&q=久保田")).containsExactly("sake_kubota");
+
+        for (String name : List.of(" ", " 구보타", "가".repeat(201))) {
+            assertThatThrownBy(() -> jdbcClient.sql("UPDATE products SET name_ko = :name WHERE id = 'sake_kubota'")
+                    .param("name", name).update())
+                    .isInstanceOf(DataIntegrityViolationException.class);
+        }
+    }
+
+    @Test
+    void typedSearchFindsDisplayNamesAndLetsTheUserChooseWhenUnsure() {
+        for (String query : List.of("닷사이", "Dassai", "다 사이")) {
+            Map<String, Object> result = lookup(Map.of("producer", query));
+            assertThat(result).as(query).containsEntry("status", "HIT");
+            assertThat((Map<String, Object>) result.get("product"))
+                    .containsEntry("id", "sake_dassai").containsEntry("name", "獺祭")
+                    .containsEntry("name_ko", "닷사이").containsEntry("name_en", "Dassai");
+        }
+
+        // 원어 이름이 "23"인 맥주보다 입력을 더 많이 설명하는 닷사이가 앞에 온다.
+        assertThat(candidateIds(lookup(Map.of("producer", "닷사이 23")))).startsWith("sake_dassai");
+        assertThat(candidateIds(lookup(Map.of("producer", "Kubota Junmai Daiginjo")))).containsExactly("sake_kubota");
+
+        insertSake("sake_kubota_other", "窪田", "쿠보타", "Kubota");
+        assertThat(candidateIds(lookup(Map.of("producer", "쿠보타"))))
+                .containsExactly("sake_kubota", "sake_kubota_other");
+    }
+
+    @Test
+    void longNamesAreFoundByWordsInEitherSpelling() {
+        insertWhisky("mac_double", "맥캘란 12년 더블 캐스크", "Macallan 12 Year Old Double Cask");
+        insertWhisky("mac_sherry", "맥캘란 18년 셰리 오크", "Macallan 18 Year Old Sherry Oak");
+        insertWhisky("mac_1841", "맥캘란 1841 레플리카", "Macallan 1841 Replica");
+        insertWhisky("cu_bocan", "쿠 보칸", "Cù Bòcan");
+
+        Map.of("맥캘란 더블 캐스크", "mac_double",
+                "더블캐스크 맥켈란", "mac_double",
+                "맥켈란 쉐리", "mac_sherry",
+                "macallan 오크", "mac_sherry",
+                "cu bocan", "cu_bocan"
+        ).forEach((query, id) -> {
+            assertThat(ids(JAPAN + "&lang=ko&q=" + query)).as("목록 " + query).containsExactly(id);
+            assertThat(foundIds(lookup(Map.of("producer", query)))).as("이름 찾기 " + query).containsExactly(id);
+        });
+
+        // 목록은 "맥캘란 18"까지만 친 순간에도 1841을 보여 주지만, 다 치고 찾을 때는 18년만 찾는다.
+        assertThat(ids(JAPAN + "&lang=ko&q=맥캘란 18")).containsExactly("mac_1841", "mac_sherry");
+        assertThat(foundIds(lookup(Map.of("producer", "맥캘란 18")))).containsExactly("mac_sherry");
+        assertThat(ids(JAPAN + "&lang=ko&q=맥캘란 없는말")).isEmpty();
+    }
+
+    @Test
+    void typedSearchIsCertainOnlyWhenOneProductMatches() {
+        insertWhisky("jw_double_black", "조니워커 더블 블랙", "Johnnie Walker Double Black");
+        insertWhisky("jw_black", "조니워커 블랙 라벨 12년", "Johnnie Walker Black Label 12 Year Old");
+        assertThat(foundIds(lookup(Map.of("producer", "조니워커 블랙"))))
+                .as("입력이 그대로 이어진 이름 먼저").containsExactly("jw_black", "jw_double_black");
+
+        insertSake("sake_taketsuru", "竹鶴", "타케츠루", "Taketsuru");
+        assertThat(lookup(Map.of("producer", "타케츠루"))).containsEntry("status", "HIT");
+        insertWhisky("nikka_taketsuru", "닛카 타케츠루 17년", "Nikka Taketsuru 17 Year Old");
+        assertThat(candidateIds(lookup(Map.of("producer", "타케츠루"))))
+                .as("같은 이름의 사케와 위스키").containsExactly("sake_taketsuru", "nikka_taketsuru");
+    }
+
+    @Test
+    void originalNameIsCertainOnlyWhenNoOtherNameFits() {
+        insertNamed("jw_ghost", "Johnnie Walker Blue Ghost", "위스키",
+                "조니워커 블루 라벨 고스트 앤 레어", "Johnnie Walker Blue Label Ghost and Rare");
+        insertNamed("jw_blue", "Johnnie Walker Blue Label", "위스키", "조니워커 블루 라벨", "Johnnie Walker Blue Label");
+        insertNamed("mac_12", "Macallan 12 year old", "위스키", "맥캘란 12년", "Macallan 12 Year Old");
+        insertNamed("mac_12_oak", "Macallan 12 year old Oak", "위스키", "맥캘란 12년 오크", "Macallan 12 Year Old Oak");
+        insertNamed("cutty", "Cutty Sark", "위스키", "커티 삭", "Cutty Sark");
+        insertNamed("cutty_strong", "Cutty Sark Cask Strength", "위스키",
+                "커티 삭 캐스크 스트렝스", "Cutty Sark Cask Strength");
+        insertNamed("storm_a", "Talisker Storm", "위스키", "탈리스커 스톰 45.8%", "Talisker Storm 45.8%");
+        insertNamed("storm_b", "Talisker Storm", "위스키", "탈리스커 스톰 45.8%", "Talisker Storm 45.8%");
+        jdbcClient.sql("INSERT INTO product_groups (product_id, group_id) SELECT id, 'storm_b' FROM products "
+                + "WHERE id LIKE 'storm_%'").update();
+        insertProduct("beer_king", "The King", "맥주");
+        insertWhisky("king_street", "그레이트 킹 스트리트", "Great King Street");
+        insertWhisky("king_man", "킹스맨", "Kingsman");
+        jdbcClient.sql("REFRESH MATERIALIZED VIEW product_term_stats").update();
+
+        assertThat(candidateIds(lookup(Map.of("producer", "johnnie walker blue"))))
+                .as("이름 일부만 적으면 고르게 한다").containsExactly("jw_blue", "jw_ghost");
+        Map.of("Johnnie Walker Blue Label", "jw_blue",
+                "macallan 12", "mac_12",
+                "cutty sark cask strength", "cutty_strong",
+                "talisker storm", "storm_a",
+                "king", "beer_king"
+        ).forEach((query, id) -> {
+            Map<String, Object> result = lookup(Map.of("producer", query));
+            assertThat(result).as(query).containsEntry("status", "HIT");
+            assertThat(product(result)).as(query).containsEntry("id", id);
+        });
+    }
+
+    @Test
+    void wholeOriginalNameIsNotCertainWhenAnotherProductHasTheSameName() {
+        insertNamed("dalmore_40", "Dalmore 50 year old", "위스키", "달모어 50년", "Dalmore 50 Year Old");
+        insertNamed("dalmore_52", "The Dalmore, 50 year old", "위스키", "달모어 50년", "Dalmore 50 Year Old");
+        insertNamed("dalmore_oak", "Dalmore 50 year old Oak", "위스키", "달모어 50년 오크", "Dalmore 50 Year Old Oak");
+        setAbv("dalmore_40", 40.0);
+        setAbv("dalmore_52", 52.8);
+        insertProduct("beer_sakura", "Sakura", "맥주");
+        insertSake("sake_sakura", "櫻", "사쿠라", "Sakura");
+        insertProduct("beer_hakuro", "Hakuro Ale", "맥주");
+        insertSake("sake_hakuro", "白露", "하쿠로", "Hakuro");
+        insertProduct("beer_atlas", "Atlas Reserve", "맥주");
+        insertProduct("wine_atlas", "Atlas Reserve", "와인");
+        for (String id : List.of("zeta_1", "zeta_2", "zeta_3")) {
+            insertNamed(id, "Zeta", "위스키", "제타", "Zeta");
+            setAbv(id, 40.0);
+        }
+        insertNamed("zeta_strong", "ゼータ", "위스키", "제타", "Zeta");
+        setAbv("zeta_strong", 52.0);
+        jdbcClient.sql("REFRESH MATERIALIZED VIEW product_term_stats").update();
+
+        assertThat(candidateIds(lookup(Map.of("producer", "Dalmore 50")))).as("그대로 적은 이름이 먼저")
+                .containsExactly("dalmore_40", "dalmore_52");
+        assertThat(candidateIds(lookup(Map.of("producer", "sakura")))).containsExactly("beer_sakura", "sake_sakura");
+        assertThat(candidateIds(lookup(Map.of("producer", "hakuro")))).as("이름 전체가 맞는 쪽이 먼저")
+                .containsExactly("sake_hakuro", "beer_hakuro");
+        assertThat(product(lookup(Map.of("producer", "Hakuro Ale")))).containsEntry("id", "beer_hakuro");
+        assertThat(candidateIds(lookup(Map.of("producer", "atlas reserve")))).as("이름을 붙이지 않은 상품끼리")
+                .containsExactly("beer_atlas", "wine_atlas");
+        assertThat(candidateIds(lookup(Map.of("producer", "zeta")))).as("같은 이름이 여럿이면 도수마다 하나씩")
+                .containsExactly("zeta_1", "zeta_strong");
+        setAbv("zeta_1", null);
+        assertThat(candidateIds(lookup(Map.of("producer", "zeta")))).as("먼저 찾은 상품의 도수를 몰라도 나머지끼리 다르다")
+                .containsExactly("zeta_1", "zeta_2", "zeta_strong");
+        assertThat(lookup(Map.of("producer", "Dalmore 50 year old oak"))).containsEntry("status", "HIT");
+
+        setAbv("dalmore_52", null);
+        assertThat(product(lookup(Map.of("producer", "Dalmore 50")))).as("도수를 모르면 같은 상품일 수 있다")
+                .containsEntry("id", "dalmore_40");
+    }
+
+    @Test
+    void wholeNameMadeOfCommonWordsIsNotCrowdedOutByDescriptions() {
+        jdbcClient.sql("""
+                INSERT INTO products (id, name, category, country, source, search_text, doc_tokens, search_tokens)
+                SELECT 'ale_' || n, 'Ale ' || n, '맥주', '일본', 'gold', 'big juicy', '{big,juicy}', '{big,juicy}'
+                FROM generate_series(1, 600) AS n
+                """).update();
+        insertProduct("beer_juicy", "Big Juicy", "맥주");
+        insertProduct("beer_juicy_strong", "BIG Juicy", "맥주");
+        jdbcClient.sql("REFRESH MATERIALIZED VIEW product_term_stats").update();
+
+        assertThat(product(lookup(Map.of("producer", " big juicy")))).containsEntry("id", "beer_juicy");
+        setAbv("beer_juicy", 6.1);
+        setAbv("beer_juicy_strong", 8.5);
+        assertThat(candidateIds(lookup(Map.of("producer", "big juicy"))))
+                .containsExactly("beer_juicy", "beer_juicy_strong");
+    }
+
+    @Test
+    void typedNumbersMatchWholeNumbersInAnySpelling() {
+        insertWhisky("mac_18", "맥캘란 18년 셰리 오크", "Macallan 18 Year Old Sherry Oak");
+        insertWhisky("mac_1841", "맥캘란 1841 레플리카", "Macallan 1841 Replica");
+        insertWhisky("gf_15", "글렌피딕 15년", "Glenfiddich 15 Year Old");
+        insertWhisky("ardbeg_an_oa", "아드벡 안 오", "Ardbeg An Oa", "아드벡 46.6");
+        insertSake("sake_45", "四割五分", "준마이 ４５", "Junmai ４５");
+
+        for (String query : List.of("맥캘란 18", "맥캘란 １８", "맥캘란18", "맥캘란 18년", "맥캘란\u00a018", "맥캘란\u300018년")) {
+            assertThat(foundIds(lookup(Map.of("producer", query)))).as(query).containsExactly("mac_18");
+        }
+        assertThat(ids("/v1/dogam/countries/392/products?q={q}", "맥캘란\u2003셰리")).containsExactly("mac_18");
+        assertThat(lookup(Map.of("producer", "글렌피딕 5년"))).as("15년이 아니다").containsEntry("status", "MISS");
+        assertThat(foundIds(lookup(Map.of("producer", "아드벡 46.6")))).as("다른 표기에만 있는 숫자")
+                .containsExactly("ardbeg_an_oa");
+        assertThat(product(lookup(Map.of("producer", "준마이 45")))).as("저장된 이름의 숫자가 전각")
+                .containsEntry("id", "sake_45");
+    }
+
+    @Test
+    void wholeOriginalNameWinsOverABetterScoringProduct() {
+        insertProduct("wine_plain", "Mondavi 2010 Cabernet Sauvignon (Oakville)", "와인");
+        insertProduct("wine_reserve", "Mondavi 2010 Reserve Cabernet Sauvignon (Oakville)", "와인");
+        jdbcClient.sql("UPDATE products SET description = 'Dark fruit, cedar and firm tannins for long aging' "
+                + "WHERE id = 'wine_reserve'").update();
+        jdbcClient.sql("REFRESH MATERIALIZED VIEW product_term_stats").update();
+
+        Map.of("Mondavi 2010 Cabernet Sauvignon (Oakville)", "wine_plain",
+                "mondavi 2010 reserve cabernet sauvignon oakville", "wine_reserve"
+        ).forEach((query, id) -> {
+            Map<String, Object> result = lookup(Map.of("producer", query));
+            assertThat(result).as(query).containsEntry("status", "HIT");
+            assertThat(product(result)).as(query).containsEntry("id", id);
+        });
+    }
+
+    @Test
+    void typedSearchDropsPartialMatchesOnceEveryWordIsFound() {
+        insertProduct("gf_12", "Glenfiddich 12", "위스키");
+        insertProduct("gf_15", "Glenfiddich 15", "위스키");
+        insertProduct("gf_other", "Glenfiddich 15년 1984 sherry hogshead independent", "위스키");
+        jdbcClient.sql("REFRESH MATERIALIZED VIEW product_term_stats").update();
+        assertThat(candidateIds(lookup(Map.of("producer", "글렌피딕 15년")))).as("원어 이름만 있을 때").contains("gf_12");
+
+        jdbcClient.sql("UPDATE products SET name_ko = '글렌피딕 ' || right(id, 2) || '년' WHERE id IN ('gf_12', 'gf_15')")
+                .update();
+        assertThat(candidateIds(lookup(Map.of("producer", "글렌피딕 15년"))))
+                .as("12년은 빠지고, 이름을 아직 안 붙인 상품은 단어가 모두 맞으면 남는다").containsExactly("gf_15", "gf_other");
+    }
+
+    @Test
+    void typedSearchShowsLinkedDuplicatesOnce() {
+        insertWhisky("talisker_a", "탈리스커 10년", "Talisker 10 Year Old");
+        insertWhisky("talisker_b", "탈리스커 10년", "Talisker 10 Year Old");
+        assertThat(candidateIds(lookup(Map.of("producer", "탈리스커 10년")))).containsExactly("talisker_a", "talisker_b");
+
+        jdbcClient.sql("INSERT INTO product_groups (product_id, group_id) SELECT id, 'talisker_b' FROM products "
+                + "WHERE id LIKE 'talisker_%'").update();
+        Map<String, Object> linked = lookup(Map.of("producer", "탈리스커 10년"));
+        assertThat(linked).containsEntry("status", "HIT");
+        assertThat(product(linked)).as("먼저 등록한 상품").containsEntry("id", "talisker_a");
+        assertThat(foundIds(lookup(Map.of("producer", "탈리스커 10년 700ml")))).containsExactly("talisker_a");
+    }
+
+    @Test
+    void linkedDuplicatesAreTheSameProductHoweverTheyAreFound() {
+        insertProduct("alpha_old", "Alpha Reserve Malt", "위스키");
+        insertNamed("alpha_new", "Alpha Reserve Malt bottling", "위스키", "알파 리저브", "Alpha Reserve");
+        insertWhisky("alpha_peated", "알파 리저브 피티드", "Alpha Reserve Peated");
+        jdbcClient.sql("INSERT INTO product_groups (product_id, group_id) SELECT id, 'alpha_new' FROM products "
+                + "WHERE id IN ('alpha_old', 'alpha_new')").update();
+        jdbcClient.sql("REFRESH MATERIALIZED VIEW product_term_stats").update();
+
+        assertThat(product(lookup(Map.of("brand", "Alpha", "expression", "Malt")))).as("라벨")
+                .containsEntry("id", "alpha_old");
+        assertThat(foundIds(lookup(Map.of("producer", "Alpha Reserve")))).as("원어 이름").containsExactly("alpha_old");
+        assertThat(foundIds(lookup(Map.of("producer", "알파 리저브")))).as("한글 이름")
+                .containsExactly("alpha_old", "alpha_peated");
+        assertThat(foundIds(lookup(Map.of("producer", "알파 리저브 700ml")))).as("이름 앞부분")
+                .containsExactly("alpha_old");
+    }
+
+    @Test
+    void newlyAddedDuplicateDoesNotReplaceTheProductAlreadyFoundByLabel() {
+        insertProduct("founders_old", "Glenlivet Founders Reserve 40% bottle", "위스키");
+        insertProduct("nadurra", "Glenlivet Nadurra", "위스키");
+        insertProduct("nadurra_oloroso", "Glenlivet Nadurra Oloroso matured", "위스키");
+        insertProduct("founders_new", "Glenlivet Founders Reserve", "위스키");
+        jdbcClient.sql("REFRESH MATERIALIZED VIEW product_term_stats").update();
+        Map<String, Object> clear = Map.of("brand", "Glenlivet", "expression", "Founders Reserve", "category", "위스키");
+        Map<String, Object> partial = Map.of("brand", "Glenlivet", "category", "위스키");
+        assertThat(product(lookup(clear))).as("묶기 전에는 이름이 더 비슷한 쪽").containsEntry("id", "founders_new");
+        assertThat(candidateIds(lookup(partial))).containsExactly("nadurra", "founders_new", "nadurra_oloroso");
+
+        jdbcClient.sql("INSERT INTO product_groups (product_id, group_id) SELECT id, 'founders_new' FROM products "
+                + "WHERE id LIKE 'founders_%'").update();
+        assertThat(product(lookup(clear))).as("먼저 있던 상품").containsEntry("id", "founders_old");
+        assertThat(candidateIds(lookup(partial))).as("묶인 상품은 한 번만")
+                .containsExactly("nadurra", "founders_old", "nadurra_oloroso");
+        MultiValueMap<String, Object> form = new LinkedMultiValueMap<>();
+        form.add("producer", "Glenlivet");
+        form.add("expression", "Founders Reserve");
+        HttpHeaders multipart = new HttpHeaders();
+        multipart.setContentType(MediaType.MULTIPART_FORM_DATA);
+        Map<String, Object> scan = restTemplate.postForObject("/scan", new HttpEntity<>(form, multipart), Map.class);
+        assertThat(product((Map<String, Object>) scan.get("result"))).as("촬영").containsEntry("id", "founders_old");
+
+        jdbcClient.sql("UPDATE products SET is_active = false WHERE id = 'founders_old'").update();
+        assertThat(product(lookup(clear))).as("먼저 있던 상품이 비활성").containsEntry("id", "founders_new");
+    }
+
+    @Test
+    void lookupByOriginalNameAndByLabelTextStaysTheSame() {
+        assertThat((Map<String, Object>) lookup(Map.of("producer", "Yamazaki 12")).get("product"))
+                .containsEntry("id", "whisky_yama").containsEntry("name_ko", null);
+        // 라벨에서 읽은 글자는 원어 이름과만 비교한다.
+        assertThat(lookup(Map.of("brand", "Dassai", "category", "사케"))).containsEntry("status", "MISS");
+        assertThat(lookup(Map.of("producer", " "))).containsEntry("status", "MISS");
+    }
+
+    @Test
+    void everyProductResponseCarriesBothNames() {
+        jdbcClient.sql("""
+                INSERT INTO user_products (user_id, product_id, is_favorite, tasted_at)
+                VALUES (:userId, 'sake_dassai', true, now()), (:userId, 'whisky_yama', false, now())
+                """).param("userId", userId).update();
+        jdbcClient.sql("""
+                INSERT INTO scan_histories (id, user_id, matched_product_id, result_status, extraction, candidates)
+                VALUES (:id, :userId, 'sake_dassai', 'HIT', '{}'::jsonb, '[]'::jsonb)
+                """).param("id", UUID.randomUUID()).param("userId", userId).update();
+        restTemplate.exchange("/v1/products/sake_dassai/reviews", HttpMethod.POST,
+                new HttpEntity<>(Map.of("type", "short", "scores", Map.of(
+                        "sweet", 7, "acidity", 4, "umami", 8, "body", 5, "fruity", 9)), auth), Map.class);
+
+        assertThat(reviewRepository.findActiveFlavorProfiles())
+                .singleElement().satisfies(profile -> {
+                    assertThat(profile.nameKo()).isEqualTo("닷사이");
+                    assertThat(profile.nameEn()).isEqualTo("Dassai");
+                });
+        assertNamed(get("/v1/products/sake_dassai"));
+        assertNamed((Map<String, Object>) items(get("/v1/users/me/products")).stream()
+                .map(item -> item.get("product"))
+                .filter(product -> "sake_dassai".equals(((Map<String, Object>) product).get("id")))
+                .findFirst().orElseThrow());
+        assertNamed((Map<String, Object>) items(get("/v1/users/me/scans")).get(0).get("matched_product"));
+        assertNamed((Map<String, Object>) items(get("/v1/users/me/reviews")).get(0).get("product"));
+        List<Map<String, Object>> recent = (List<Map<String, Object>>) get("/v1/users/me/taste-report").get("recent");
+        assertThat(recent).extracting(item -> product(item).get("name_ko")).containsExactlyInAnyOrder("닷사이", null);
+        assertThat(get("/v1/products/whisky_yama")).containsEntry("name_ko", null).containsEntry("name_en", null);
+    }
+
+    @Test
+    void namedListReadsOnlyOnePageFromEachIndex() {
+        jdbcClient.sql("""
+                INSERT INTO products (id, name, category, country, source, name_ko, name_en)
+                SELECT 'many_' || lpad(n::text, 5, '0'), 'Original ' || n, '사케', '일본', 'gold',
+                       CASE WHEN n % 10 = 0 THEN '이름' || n END, CASE WHEN n % 10 = 0 THEN 'Name ' || n END
+                FROM generate_series(1, 20000) AS n
+                """).update();
+        jdbcClient.sql("ANALYZE products").update();
+        try {
+            for (NameLanguage language : NameLanguage.values()) {
+                DogamRepository.BuiltQuery built = dogamRepository.buildCountryProductsByNameQuery(
+                        "392", null, null, null, false, language, null, 51);
+                var query = jdbcClient.sql("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + built.sql());
+                for (Map.Entry<String, Object> param : built.params().entrySet()) {
+                    query = query.param(param.getKey(), param.getValue());
+                }
+                assertThat(String.join("\n", query.query(String.class).list()))
+                        .contains("ix_products_dogam_iso_" + (language == NameLanguage.KO ? "name_ko" : "name_en"))
+                        .contains("ix_products_dogam_iso_name on")
+                        .doesNotContain("Seq Scan");
+            }
+        } finally {
+            jdbcClient.sql("DELETE FROM products WHERE id LIKE 'many_%'").update();
+            jdbcClient.sql("ANALYZE products").update();
+        }
+    }
+
+    private void assertNamed(Map<String, Object> product) {
+        assertThat(product).containsEntry("name", "獺祭").containsEntry("name_ko", "닷사이")
+                .containsEntry("name_en", "Dassai");
+    }
+
+    private Map<String, Object> get(String url) {
+        ResponseEntity<Map> response = restTemplate.exchange(url, HttpMethod.GET, new HttpEntity<>(auth), Map.class);
+        assertThat(response.getStatusCode().value()).as(url).isEqualTo(200);
+        return response.getBody();
+    }
+
+    private Map<String, Object> lookup(Map<String, Object> body) {
+        return restTemplate.postForObject("/lookup", body, Map.class);
+    }
+
+    private List<Object> candidateIds(Map<String, Object> result) {
+        assertThat(result).containsEntry("status", "AMBIGUOUS");
+        return foundIds(result);
+    }
+
+    /** 확정했으면 그 상품, 아니면 후보들. */
+    private List<Object> foundIds(Map<String, Object> result) {
+        List<Map<String, Object>> found = "HIT".equals(result.get("status"))
+                ? List.of(result)
+                : (List<Map<String, Object>>) result.get("candidates");
+        return found.stream().map(item -> product(item).get("id")).toList();
+    }
+
+    private List<String> ids(String url, Object... variables) {
+        Map<String, Object> page = restTemplate.getForObject(url, Map.class, variables);
+        return items(page).stream().map(item -> (String) product(item).get("id")).toList();
+    }
+
+    private List<Object> names(String url, String field) {
+        return items(get(url)).stream().map(item -> product(item).get(field)).toList();
+    }
+
+    private static List<Map<String, Object>> items(Map<String, Object> page) {
+        return (List<Map<String, Object>>) page.get("items");
+    }
+
+    private static Map<String, Object> product(Map<String, Object> item) {
+        return (Map<String, Object>) item.get("product");
+    }
+}

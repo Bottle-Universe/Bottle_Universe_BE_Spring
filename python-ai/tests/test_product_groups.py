@@ -1,6 +1,7 @@
 """같은 술 묶기(scripts.link_duplicate_products)와 묶음 좌표(scripts.backfill_product_flavors) 테스트."""
 import sys
 import unittest
+from datetime import datetime
 from decimal import Decimal
 from unittest import mock
 
@@ -55,6 +56,11 @@ class GroupProductsTest(unittest.TestCase):
             _product("c", "Springbank 10"),
         ]
         self.assertEqual(_ids(products), [["b", "a"]])
+
+    def test_later_product_does_not_take_over_the_group(self):
+        old = Product("whisky_wd_0070", "The Dalmore 1973 Vintage", None, created_at=datetime(2026, 11, 1))
+        new = Product("whisky_0107", "Dalmore 1973 Vintage", Decimal(42), created_at=datetime(2026, 12, 26))
+        self.assertEqual(_ids([new, old]), [["whisky_wd_0070", "whisky_0107"]])
 
     def test_different_abv_is_a_different_whisky(self):
         products = [

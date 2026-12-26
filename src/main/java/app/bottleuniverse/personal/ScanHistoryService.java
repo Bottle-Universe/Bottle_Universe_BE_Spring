@@ -61,7 +61,7 @@ public class ScanHistoryService {
                 SELECT s.id, s.result_status, s.matched_product_id,
                        s.extraction::text AS extraction_json, s.candidates::text AS candidates_json,
                        s.match_score, s.extraction_confidence, s.created_at,
-                       p.name, p.brand, p.category, p.country, p.region, p.abv, p.image_url, p.is_active
+                       p.name, p.name_ko, p.name_en, p.brand, p.category, p.country, p.region, p.abv, p.image_url, p.is_active
                 FROM scan_histories s
                 LEFT JOIN products p ON p.id = s.matched_product_id
                 WHERE s.user_id = :userId
@@ -94,6 +94,8 @@ public class ScanHistoryService {
                 product = new PersonalDtos.PersonalProductOut(
                         matchedId,
                         rs.getString("name"),
+                        rs.getString("name_ko"),
+                        rs.getString("name_en"),
                         nullToEmpty(rs.getString("brand")),
                         rs.getString("category"),
                         nullToEmpty(rs.getString("country")),

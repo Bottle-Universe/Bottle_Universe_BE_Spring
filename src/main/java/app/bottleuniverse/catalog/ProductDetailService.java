@@ -53,6 +53,8 @@ public class ProductDetailService {
             String id,
             String name,
             String nameOrig,
+            String nameKo,
+            String nameEn,
             String brand,
             String category,
             String variety,
@@ -73,7 +75,7 @@ public class ProductDetailService {
 
     public ProductDetailOut getProduct(String productId, AuthenticatedUser user) {
         ProductRow product = jdbcClient.sql("""
-                SELECT id, name, name_orig, brand, category, variety, style_orig, vintage,
+                SELECT id, name, name_orig, name_ko, name_en, brand, category, variety, style_orig, vintage,
                        abv, abv_estimated, country, country_iso, region, description,
                        attributes::text AS attributes_json, image_url, source, is_active
                 FROM products
@@ -87,6 +89,8 @@ public class ProductDetailService {
                             rs.getString("id"),
                             rs.getString("name"),
                             rs.getString("name_orig"),
+                            rs.getString("name_ko"),
+                            rs.getString("name_en"),
                             nullToEmpty(rs.getString("brand")),
                             rs.getString("category"),
                             nullToEmpty(rs.getString("variety")),
@@ -121,6 +125,8 @@ public class ProductDetailService {
                 product.id(),
                 product.name(),
                 product.nameOrig(),
+                product.nameKo(),
+                product.nameEn(),
                 product.brand(),
                 product.category(),
                 product.variety(),
@@ -199,6 +205,8 @@ public class ProductDetailService {
             String id,
             String name,
             String nameOrig,
+            String nameKo,
+            String nameEn,
             String brand,
             String category,
             String variety,

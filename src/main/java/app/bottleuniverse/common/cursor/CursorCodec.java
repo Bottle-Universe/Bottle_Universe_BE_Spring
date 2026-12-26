@@ -2,6 +2,7 @@ package app.bottleuniverse.common.cursor;
 
 import app.bottleuniverse.common.error.ApiException;
 import app.bottleuniverse.common.error.ErrorCode;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -18,12 +19,13 @@ import java.util.Base64;
 import java.util.UUID;
 
 /**
- * 기존 FastAPI 백엔드의 3종 커서 인코딩·디코딩 계약을 100% 호환하는 코덱.
+ * 기존 FastAPI 백엔드의 3종 커서 인코딩·디코딩 계약을 100% 호환하고, 언어별 이름순 커서를 더한 코덱.
  *
  * <ol>
  *   <li>도감 목록: Base64URL(무패딩) JSON 2원소 배열 {@code [name, product_id]}</li>
  *   <li>리뷰·스캔 이력: Base64URL(무패딩) {@code <ISO-8601-with-tz>|<uuid>}</li>
  *   <li>개인 보관함: Base64URL(무패딩) {@code <ISO-8601-with-tz>|<product_id>}</li>
+ *   <li>도감 언어별 이름순 목록: Base64URL(무패딩) JSON 4원소 배열 {@code [lang, group, name, product_id]}</li>
  * </ol>
  */
 @Component
@@ -39,6 +41,10 @@ public class CursorCodec {
     }
 
     public record DogamCursor(String name, String productId) {
+    }
+
+    /** {@code group}은 이름이 있는 상품이면 0, 그 뒤에 따로 이어지는 상품이면 1이다. */
+    public record DogamNameCursor(int group, String name, String productId) {
     }
 
     public record TimestampUuidCursor(OffsetDateTime timestamp, UUID id) {
@@ -67,6 +73,36 @@ public class CursorCodec {
         } catch (Exception ex) {
             throw new ApiException(ErrorCode.INVALID_CURSOR);
         }
+    }
+
+    public String encodeDogamName(String lang, DogamNameCursor cursor) {
+        ArrayNode array = objectMapper.createArrayNode();
+        array.add(lang);
+        array.add(cursor.group());
+        array.add(cursor.name());
+        array.add(cursor.productId());
+        return URL_ENCODER.encodeToString(array.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * 다른 언어나 언어 없는 목록에서 받은 커서는 정렬 순서가 달라 이어 볼 수 없으므로 거절한다.
+     *
+     * @param lastGroup 그 언어의 목록에 있는 마지막 {@code group}
+     */
+    public DogamNameCursor decodeDogamName(String cursor, String lang, int lastGroup) {
+        JsonNode node;
+        try {
+            node = objectMapper.readTree(decodeBase64UrlStrict(cursor));
+        } catch (JsonProcessingException ex) {
+            throw new ApiException(ErrorCode.INVALID_CURSOR);
+        }
+        if (!node.isArray() || node.size() != 4
+                || !lang.equals(node.get(0).textValue())
+                || !node.get(1).isInt() || node.get(1).intValue() < 0 || node.get(1).intValue() > lastGroup
+                || !node.get(2).isTextual() || !node.get(3).isTextual()) {
+            throw new ApiException(ErrorCode.INVALID_CURSOR);
+        }
+        return new DogamNameCursor(node.get(1).intValue(), node.get(2).textValue(), node.get(3).textValue());
     }
 
     public String encodeTimestampUuid(OffsetDateTime timestamp, UUID id) {

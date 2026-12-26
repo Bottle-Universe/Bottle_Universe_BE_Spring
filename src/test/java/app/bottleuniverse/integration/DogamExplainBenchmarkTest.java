@@ -64,7 +64,8 @@ class DogamExplainBenchmarkTest extends PostgresRedisTestcontainersBase {
                     (g % 10 <> 0)
                 FROM generate_series(1, 30000) AS g
                 """).update();
-        jdbcClient.sql("ANALYZE products").update();
+        // ANALYZE만 하면 trgm 인덱스에 아직 정리되지 않은 항목이 남아, 앞선 테스트에 따라 Seq Scan이 더 싸 보일 때가 있다.
+        jdbcClient.sql("VACUUM (ANALYZE) products").update();
 
         // Warm cache & measure As-Is vs To-Be
         PlanStats asIsFirstPage = explainJson("""

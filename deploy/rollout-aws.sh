@@ -13,6 +13,8 @@ RELEASE_DIR="${RELEASE_DIR:-/etc/bottle-universe}"
 GIT_USER="${GIT_USER:-ubuntu}"
 ROLLOUT_WAIT_TIMEOUT="${ROLLOUT_WAIT_TIMEOUT:-120}"
 [[ "$ROLLOUT_WAIT_TIMEOUT" =~ ^[0-9]+$ ]]
+HEALTH_WAIT_TIMEOUT="${HEALTH_WAIT_TIMEOUT:-60}"
+[[ "$HEALTH_WAIT_TIMEOUT" =~ ^[0-9]+$ ]]
 
 run_git() {
   if [[ "$GIT_USER" == "-" ]]; then
@@ -91,8 +93,19 @@ verify_release() {
 
   "${compose[@]}" exec -T caddy caddy reload --config /etc/caddy/Caddyfile || return 1
 
-  health_json="$(docker exec "$spring_cid" curl -fsS http://127.0.0.1:8000/health)" || return 1
-  jq -e '.auth == "ready" and .dataset_error != "catalog_unavailable" and .flavor.backend == "python-ai"' <<< "$health_json" >/dev/null || return 1
+  # "catalog_counting" means the new server has not confirmed the database yet, so keep asking until it has.
+  local health_deadline=$((SECONDS + HEALTH_WAIT_TIMEOUT))
+  while :; do
+    health_json="$(docker exec "$spring_cid" curl -fsS http://127.0.0.1:8000/health)" || return 1
+    if jq -e '.auth == "ready" and .dataset_error != "catalog_unavailable" and .dataset_error != "catalog_counting" and .flavor.backend == "python-ai"' <<< "$health_json" >/dev/null; then
+      return 0
+    fi
+    if (( SECONDS >= health_deadline )); then
+      echo "ERROR: spring-core is not ready after ${HEALTH_WAIT_TIMEOUT}s: $health_json" >&2
+      return 1
+    fi
+    sleep 2
+  done
 }
 
 ensure_images_present() {

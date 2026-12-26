@@ -116,6 +116,14 @@ case "$1" in
         echo '{"auth":"degraded","dataset_error":"catalog_unavailable","flavor":{"backend":"python-ai"}}'
         exit 0
       fi
+      if [[ "${MOCK_COUNTING_CHECKS_NEW:-0}" -gt 0 && "$cid" == "cid-new-spring" ]]; then
+        checks=$(( $(cat "$MOCK_STATE/health_checks" 2>/dev/null || echo 0) + 1 ))
+        echo "$checks" > "$MOCK_STATE/health_checks"
+        if (( checks <= MOCK_COUNTING_CHECKS_NEW )); then
+          echo '{"auth":"ready","dataset_error":"catalog_counting","flavor":{"backend":"python-ai"}}'
+          exit 0
+        fi
+      fi
       # Old container stays healthy even during failed deployments (reproduces Codex's bug!)
       echo '{"auth":"ready","dataset_error":null,"flavor":{"backend":"python-ai"}}'
       exit 0
@@ -215,6 +223,7 @@ run_case() {
     RELEASE_DIR="$case_dir/etc" \
     GIT_USER="-" \
     ROLLOUT_WAIT_TIMEOUT="10" \
+    HEALTH_WAIT_TIMEOUT="1" \
     MOCK_STATE="$case_dir/state" \
     MOCK_OLD_SHA="$OLD_SHA" \
     MOCK_NEW_SHA="$deploy_sha" \
@@ -320,4 +329,21 @@ assert_eq "$REGISTRY/$PREFIX-python-ai:$OLD_SHA" "$(cat "$c9/state/python_image"
 assert_file_contains "$c9/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case9 release.env untouched"
 assert_file_contains "$c9/stderr.log" "Rollback to $OLD_SHA succeeded" "case9 rollback to OLD_SHA logged"
 
-echo "PASS: all 9 rollout-aws.sh scenarios succeeded"
+# 10. New release is still counting the catalog on the first health check -> must ask again and succeed
+c10="$TMP_ROOT/case10"
+setup_fixture "$c10"
+run_case "$c10" MOCK_COUNTING_CHECKS_NEW=1 || fail "case10 should succeed once the catalog is counted"
+assert_eq "2" "$(cat "$c10/state/health_checks")" "case10 health checks"
+assert_file_contains "$c10/etc/release.env" "IMAGE_TAG=$NEW_SHA" "case10 release.env"
+
+# 11. New release never confirms the database -> must not be recorded as a good release
+c11="$TMP_ROOT/case11"
+setup_fixture "$c11"
+rc=0
+run_case "$c11" MOCK_COUNTING_CHECKS_NEW=1000 || rc=$?
+assert_eq "1" "$rc" "case11 exit code"
+assert_eq "$OLD_SHA" "$(cat "$c11/state/git_head")" "case11 rolled back git_head"
+assert_file_contains "$c11/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case11 release.env untouched"
+assert_file_contains "$c11/stderr.log" "spring-core is not ready" "case11 reason logged"
+
+echo "PASS: all 11 rollout-aws.sh scenarios succeeded"

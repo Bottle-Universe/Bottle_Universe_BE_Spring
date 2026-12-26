@@ -492,7 +492,10 @@ public class HybridLookupService {
         String[] prefixes = IntStream.range(1, words.size())
                 .mapToObj(count -> String.join(" ", words.subList(0, count)))
                 .toArray(String[]::new);
-        // 같은 이름은 = ANY로 가리고, LIKE는 상품을 모두 읽지 않고 ix_products_name_search_jamo_trgm에서 찾게 한다.
+        // 같은 이름은 = ANY로 가리고, LIKE는 상품을 모두 읽지 않고 trigram 인덱스에서 찾게 한다. 짧은 한글(모엣)은 자모 인덱스를 쓴다.
+        String contains = Arrays.stream(prefixes).anyMatch(ProductNameSearch::isFoundByJamo)
+                ? "normalize(p.name_search, NFD) LIKE '%' || normalize(typed.key, NFD) || '%'"
+                : "p.name_search LIKE '%' || typed.key || '%'";
         List<FoundName> names = jdbcClient.sql("""
                 WITH typed AS MATERIALIZED (
                     SELECT product_name_key(prefix) AS key FROM unnest(:prefixes::text[]) AS prefix
@@ -501,13 +504,13 @@ public class HybridLookupService {
                        p.id, false AS is_whole,
                        length(typed.key) / length(product_name_key(:typed))::float8 AS typed_share
                 FROM typed
-                JOIN products p ON normalize(p.name_search, NFD) LIKE '%' || normalize(typed.key, NFD) || '%'
+                JOIN products p ON %s
                                AND typed.key = ANY (string_to_array(p.name_search, ' '))
                 LEFT JOIN product_groups g ON g.product_id = p.id
                 WHERE p.is_active = true
                   AND length(typed.key) >= 2
                 ORDER BY typed_share DESC, COALESCE(g.group_id, p.id), p.id = g.group_id DESC, p.id
-                """)
+                """.formatted(contains))
                 .param("prefixes", prefixes)
                 .param("typed", String.join(" ", words))
                 .query(HybridLookupService::mapFoundName)

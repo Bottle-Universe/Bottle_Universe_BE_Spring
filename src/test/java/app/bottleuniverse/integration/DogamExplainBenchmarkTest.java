@@ -7,8 +7,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.ConnectionCallback;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 
+import javax.sql.DataSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +36,9 @@ class DogamExplainBenchmarkTest extends PostgresRedisTestcontainersBase {
 
     @Autowired
     private ObjectMapper objectMapper;
+
+    @Autowired
+    private DataSource dataSource;
 
     @AfterEach
     void cleanupSeededCatalog() {
@@ -115,19 +122,54 @@ class DogamExplainBenchmarkTest extends PostgresRedisTestcontainersBase {
         long tablePages = jdbcClient.sql("SELECT relpages FROM pg_class WHERE oid = 'products'::regclass")
                 .query(Long.class).single();
 
-        // 아래 계획은 검색어를 보고 세운 것이다. 이 설정이 없으면 서버는 열 번쯤 뒤부터 검색어를 모르는 계획을 쓴다.
-        assertThat(jdbcClient.sql("SHOW plan_cache_mode").query(String.class).single()).isEqualTo("force_custom_plan");
-
         System.out.println("=== 짧은 한글 검색 (상품 표 " + tablePages + "쪽) ===");
-        for (String query : List.of("모엣", "모엣 샹동", "스페", "ㅁ")) {
+        for (String query : List.of("모엣", "모엣 샹동", "모엣 a 5", "스페", "하", "ㅁ", "모ㅇ")) {
             for (DogamRepository.NameLanguage language : DogamRepository.NameLanguage.values()) {
                 PlanStats plan = explainBuilt(dogamRepository.buildCountryProductsByNameQuery(
                         "826", null, "%" + query + "%", null, false, language, null, 21));
                 assertReadsLittle(query + " " + language, plan, tablePages);
             }
-            assertReadsLittle(query + " 이전 앱", explainBuilt(dogamRepository.buildCountryProductsQuery(
-                    "826", null, "%" + query + "%", null, false, null, null, 21)), tablePages);
+            if (!query.equals("하")) { // 라벨순 목록에서 한 글자는 이름 있는 상품이 한 쪽 찰 때까지 읽는다.
+                assertReadsLittle(query + " 이전 앱", explainBuilt(dogamRepository.buildCountryProductsQuery(
+                        "826", null, "%" + query + "%", null, false, null, null, 21)), tablePages);
+            }
         }
+    }
+
+    /** 세 글자가 넘거나 한글이 아닌 검색은 V11 인덱스로 충분하다. 자모로 푸는 조건은 상품마다 계산이 더 들어 붙이지 않는다. */
+    @Test
+    void otherSearchesDoNotPayForTheKoreanIndex() {
+        for (String query : List.of("a", "kb", "12", "opus one", "a ".repeat(50).strip(), "카베르네", "하이랜드 리저브 12", "獺祭", "ガ", "몬테ㅅ")) {
+            for (DogamRepository.NameLanguage language : DogamRepository.NameLanguage.values()) {
+                assertThat(dogamRepository.buildCountryProductsByNameQuery(
+                        "826", null, "%" + query + "%", null, false, language, null, 21).sql())
+                        .as(query).contains("p.name_search LIKE").doesNotContain("NFD", "UNION (");
+            }
+        }
+        assertThat(dogamRepository.buildCountryProductsQuery(
+                "826", null, "%" + "a ".repeat(50).strip() + "%", null, false, null, null, 21).sql()
+                .split("p.name_search LIKE")).as("같은 단어를 되풀이해도 조건은 늘지 않는다").hasSizeLessThan(5);
+    }
+
+    /** PostgreSQL은 같은 모양의 조회를 되풀이하면 검색어를 보지 않고 세운 공용 계획으로 바꾸려 한다. 그 계획은 그 나라의 상품을 모두 읽는다. */
+    @Test
+    void repeatedSearchesKeepPlansMadeForTheSearchedWord() {
+        new JdbcTemplate(dataSource).execute((ConnectionCallback<Void>) connection -> {
+            JdbcClient oneConnection = JdbcClient.create(new SingleConnectionDataSource(connection, true));
+            DogamRepository repository = new DogamRepository(oneConnection);
+            for (int i = 0; i < 20; i++) {
+                repository.findCountryProductsByName(
+                        "826", null, "%opus " + i + "%", null, false, DogamRepository.NameLanguage.KO, null, 21);
+            }
+            assertThat(oneConnection.sql("""
+                    SELECT sum(custom_plans) AS custom, sum(generic_plans) AS generic
+                    FROM pg_prepared_statements WHERE statement LIKE '%name_search LIKE%'
+                    """).query().singleRow()).satisfies(plans -> {
+                        assertThat(((Number) plans.get("custom")).longValue()).isGreaterThan(10);
+                        assertThat(((Number) plans.get("generic")).longValue()).isZero();
+                    });
+            return null;
+        });
     }
 
     private static void assertReadsLittle(String search, PlanStats plan, long tablePages) {

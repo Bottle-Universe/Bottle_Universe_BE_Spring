@@ -1,6 +1,5 @@
 package app.bottleuniverse.dogam;
 
-import app.bottleuniverse.catalog.ProductNameSearch;
 import app.bottleuniverse.common.cursor.CursorCodec;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -142,17 +141,16 @@ public class DogamRepository {
             int limitPlusOne
     ) {
         Map<String, Object> params = new LinkedHashMap<>();
-        StringBuilder sql = new StringBuilder(
-                selectProducts(iso, category, escapedPattern, userId, tastedOnly, params));
+        String products = selectProducts(iso, category, userId, tastedOnly, params);
+        DogamSearch search = DogamSearch.of(escapedPattern, params);
+        String afterCursor = "";
         if (cursorName != null && cursorId != null) {
-            sql.append(" AND (p.name, p.id) > (:cursorName, :cursorId)");
+            afterCursor = " AND (p.name, p.id) > (:cursorName, :cursorId)";
             params.put("cursorName", cursorName);
             params.put("cursorId", cursorId);
         }
-
-        sql.append(" ORDER BY p.name ASC, p.id ASC LIMIT :limitPlusOne");
         params.put("limitPlusOne", limitPlusOne);
-        return new BuiltQuery(sql.toString(), params);
+        return new BuiltQuery(search.page(products, afterCursor, "p.name, p.id", true), params);
     }
 
     /**
@@ -172,16 +170,19 @@ public class DogamRepository {
             int limitPlusOne
     ) {
         Map<String, Object> params = new LinkedHashMap<>();
-        String products = selectProducts(iso, category, escapedPattern, userId, tastedOnly, params);
+        String products = selectProducts(iso, category, userId, tastedOnly, params);
+        DogamSearch search = DogamSearch.of(escapedPattern, params);
         String translated = "p." + language.column;
         String afterCursor = " AND (%s, p.id) > (:cursorName, :cursorId)";
 
-        String named = products + " AND " + translated + " IS NOT NULL"
-                + (cursor != null ? afterCursor.formatted(translated) : "")
-                + " ORDER BY " + translated + ", p.id LIMIT :limitPlusOne";
-        String unnamed = products + " AND " + translated + " IS NULL"
-                + (cursor != null && cursor.group() == language.unnamedGroup ? afterCursor.formatted("p.name") : "")
-                + " ORDER BY p.name, p.id LIMIT :limitPlusOne";
+        String named = search.page(products,
+                " AND " + translated + " IS NOT NULL" + (cursor != null ? afterCursor.formatted(translated) : ""),
+                translated + ", p.id", true);
+        String unnamed = search.page(products,
+                " AND " + translated + " IS NULL"
+                        + (cursor != null && cursor.group() == language.unnamedGroup
+                                ? afterCursor.formatted("p.name") : ""),
+                "p.name, p.id", false);
         boolean namedFinished = cursor != null && cursor.group() > 0;
 
         if (cursor != null) {
@@ -196,11 +197,10 @@ public class DogamRepository {
                 params);
     }
 
-    /** 정렬과 커서를 뺀 목록 조회문을 만들고, 쓴 값을 {@code params}에 채운다. */
+    /** 검색·정렬·커서를 뺀 목록 조회문을 만들고, 쓴 값을 {@code params}에 채운다. */
     private static String selectProducts(
             String iso,
             String category,
-            String escapedPattern,
             String userId,
             boolean tastedOnly,
             Map<String, Object> params
@@ -231,13 +231,6 @@ public class DogamRepository {
         if (category != null) {
             sql.append(" AND p.category = :category");
             params.put("category", category);
-        }
-        if (escapedPattern != null) {
-            // 한글·영문 이름은 product_name_key()로 다듬어 비교하므로 패턴의 % _ \는 그때 지워진다.
-            sql.append(" AND (p.name ILIKE :pattern ESCAPE '\\' OR p.region ILIKE :pattern ESCAPE '\\' OR ")
-                    .append(ProductNameSearch.containsEvery(ProductNameSearch.words(escapedPattern), params))
-                    .append(")");
-            params.put("pattern", escapedPattern);
         }
         return sql.toString();
     }

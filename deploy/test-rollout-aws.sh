@@ -116,6 +116,18 @@ case "$1" in
         echo '{"auth":"degraded","dataset_error":"catalog_unavailable","flavor":{"backend":"python-ai"}}'
         exit 0
       fi
+      if [[ "$cid" == "cid-new-spring" ]]; then
+        checks=$(( $(cat "$MOCK_STATE/health_checks" 2>/dev/null || echo 0) + 1 ))
+        echo "$checks" > "$MOCK_STATE/health_checks"
+        if (( checks <= ${MOCK_FAILED_REQUESTS_NEW:-0} )); then
+          echo "curl: (22) The requested URL returned error: 503" >&2
+          exit 22
+        fi
+        if (( checks <= ${MOCK_COUNTING_CHECKS_NEW:-0} )); then
+          echo '{"auth":"ready","dataset_error":"catalog_counting","flavor":{"backend":"python-ai"}}'
+          exit 0
+        fi
+      fi
       # Old container stays healthy even during failed deployments (reproduces Codex's bug!)
       echo '{"auth":"ready","dataset_error":null,"flavor":{"backend":"python-ai"}}'
       exit 0
@@ -198,7 +210,20 @@ case "$1" in
 esac
 EOF
 
-  chmod +x "$case_dir/bin/aws" "$case_dir/bin/git" "$case_dir/bin/docker"
+  # Runs the command without a limit. MOCK_HANG_EXEC_NEW pretends that the command never ended.
+  cat > "$case_dir/bin/timeout" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == "-k" ]] && shift 2
+echo "timeout $*" >> "$MOCK_STATE/calls.log"
+shift
+if [[ "${MOCK_HANG_EXEC_NEW:-0}" == "1" && "$*" == "docker exec cid-new-spring "* ]]; then
+  exit 124
+fi
+exec "$@"
+EOF
+
+  chmod +x "$case_dir/bin/aws" "$case_dir/bin/git" "$case_dir/bin/docker" "$case_dir/bin/timeout"
 }
 
 run_case() {
@@ -215,6 +240,7 @@ run_case() {
     RELEASE_DIR="$case_dir/etc" \
     GIT_USER="-" \
     ROLLOUT_WAIT_TIMEOUT="10" \
+    HEALTH_WAIT_TIMEOUT="2" \
     MOCK_STATE="$case_dir/state" \
     MOCK_OLD_SHA="$OLD_SHA" \
     MOCK_NEW_SHA="$deploy_sha" \
@@ -228,7 +254,7 @@ setup_fixture "$c1"
 run_case "$c1" || fail "case1 happy path should succeed"
 assert_eq "$NEW_SHA" "$(cat "$c1/state/git_head")" "case1 git_head"
 assert_file_contains "$c1/etc/release.env" "IMAGE_TAG=$NEW_SHA" "case1 release.env"
-assert_file_contains "$c1/state/calls.log" "docker exec cid-new-spring curl -fsS http://127.0.0.1:8000/health" "case1 health pinned to new cid"
+assert_file_contains "$c1/state/calls.log" "timeout 15 docker exec cid-new-spring curl -fsS --max-time 10 http://127.0.0.1:8000/health" "case1 health pinned to new cid"
 
 # 2. Caddy validate fails on new release (old spring-core is still healthy!) -> must fail & roll back
 c2="$TMP_ROOT/case2"
@@ -320,4 +346,47 @@ assert_eq "$REGISTRY/$PREFIX-python-ai:$OLD_SHA" "$(cat "$c9/state/python_image"
 assert_file_contains "$c9/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case9 release.env untouched"
 assert_file_contains "$c9/stderr.log" "Rollback to $OLD_SHA succeeded" "case9 rollback to OLD_SHA logged"
 
-echo "PASS: all 9 rollout-aws.sh scenarios succeeded"
+# 10. New release is still counting the catalog on the first health check -> must ask again and succeed
+c10="$TMP_ROOT/case10"
+setup_fixture "$c10"
+run_case "$c10" MOCK_COUNTING_CHECKS_NEW=1 HEALTH_WAIT_TIMEOUT=30 || fail "case10 should succeed once the catalog is counted"
+assert_eq "2" "$(cat "$c10/state/health_checks")" "case10 health checks"
+assert_file_contains "$c10/etc/release.env" "IMAGE_TAG=$NEW_SHA" "case10 release.env"
+
+# 11. New release never confirms the database -> must not be recorded as a good release
+c11="$TMP_ROOT/case11"
+setup_fixture "$c11"
+rc=0
+run_case "$c11" MOCK_COUNTING_CHECKS_NEW=1000 || rc=$?
+assert_eq "1" "$rc" "case11 exit code"
+assert_eq "$OLD_SHA" "$(cat "$c11/state/git_head")" "case11 rolled back git_head"
+assert_file_contains "$c11/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case11 release.env untouched"
+assert_file_contains "$c11/stderr.log" "spring-core is not ready" "case11 reason logged"
+
+# 12. First health request to the new release fails -> must ask again instead of rolling back
+c12="$TMP_ROOT/case12"
+setup_fixture "$c12"
+run_case "$c12" MOCK_FAILED_REQUESTS_NEW=1 HEALTH_WAIT_TIMEOUT=30 || fail "case12 should succeed once the server answers"
+assert_eq "2" "$(cat "$c12/state/health_checks")" "case12 health checks"
+assert_file_contains "$c12/etc/release.env" "IMAGE_TAG=$NEW_SHA" "case12 release.env"
+
+# 13. New release never answers -> must fail & roll back
+c13="$TMP_ROOT/case13"
+setup_fixture "$c13"
+rc=0
+run_case "$c13" MOCK_FAILED_REQUESTS_NEW=1000 || rc=$?
+assert_eq "1" "$rc" "case13 exit code"
+assert_eq "$OLD_SHA" "$(cat "$c13/state/git_head")" "case13 rolled back git_head"
+assert_file_contains "$c13/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case13 release.env untouched"
+assert_file_contains "$c13/stderr.log" "no answer" "case13 reason logged"
+
+# 14. docker exec itself hangs for the new release -> must fail & roll back
+c14="$TMP_ROOT/case14"
+setup_fixture "$c14"
+rc=0
+run_case "$c14" MOCK_HANG_EXEC_NEW=1 || rc=$?
+assert_eq "1" "$rc" "case14 exit code"
+assert_file_contains "$c14/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case14 release.env untouched"
+assert_file_contains "$c14/stderr.log" "Rollback to $OLD_SHA succeeded" "case14 rollback logged"
+
+echo "PASS: all 14 rollout-aws.sh scenarios succeeded"

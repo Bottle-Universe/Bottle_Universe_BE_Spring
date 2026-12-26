@@ -142,7 +142,7 @@ PGPASSWORD="${DB_PASSWORD}" PGSSLMODE=require psql \
 
 ---
 
-## 5. 애플리케이션 기동 (Flyway `V1→V11` 자동 승계) 및 3D 향미 좌표 백필
+## 5. 애플리케이션 기동 (Flyway `V1→V12` 자동 승계) 및 3D 향미 좌표 백필
 
 ```bash
 cd /opt/bottle-universe
@@ -150,7 +150,7 @@ cd /opt/bottle-universe
 # 1. 전체 스택 기동 (초기 로컬 이미지 빌드)
 docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
 
-# 2. Flyway V1 베이스라인 마킹 및 V2~V11 적용 로그 확인
+# 2. Flyway V1 베이스라인 마킹 및 V2~V12 적용 로그 확인
 docker compose --env-file .env.prod -f docker-compose.prod.yml logs -f spring-core
 
 # 3. 카탈로그에서 빠진 상품 넣기 (먼저 --dry-run으로 넣을 상품 확인)
@@ -176,13 +176,14 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm \
   python-ai python -m scripts.backfill_product_flavors \
   --version anchored-v2
 
-# 6. 상품의 한글·영문 이름 넣기 (V10, 먼저 --dry-run으로 바뀔 건수와 건너뛴 상품 확인)
+# 6. 상품의 한글·영문 이름 넣기 (V10, --dry-run으로 바뀔 건수와 건너뛴 상품을 확인한 뒤 빼고 다시 실행)
 #    names.csv 열은 product_id,name,name_ko,name_en,aliases다. 원어 이름(name)은 확인용이라 DB에서 바뀌지 않는다.
+#    --dry-run도 실제로 고친 뒤 취소한다. 서비스 중인 DB에 1만 건 넘게 넣을 때는 파일을 나누고 한가한 시간에 넣는다.
 source .env.prod
 docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm \
   -e "DATABASE_URL=postgresql://${DB_USERNAME}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}/${DB_NAME}?sslmode=require" \
   -v "$PWD/names.csv:/tmp/names.csv:ro" \
-  python-ai python -m scripts.import_product_names /tmp/names.csv
+  python-ai python -m scripts.import_product_names /tmp/names.csv --dry-run
 
 # 7. 외부 HTTPS 스모크 체크 (Caddy 자동 Let's Encrypt 인증서 발급)
 curl -fsS "https://${API_DOMAIN}/health" | jq .
@@ -201,7 +202,9 @@ curl -fsS "https://${API_DOMAIN}/v1/dogam/countries" | jq '.country_count, .prod
 - GitHub Actions 변수 `AWS_REGION`에는 AWS 리전을 등록합니다. 기본값은 `ap-northeast-2`입니다.
 - GitHub Actions 변수 `AWS_DEPLOY_HEALTH_URL`에는 EC2의 공개 HTTPS `/health` 주소를 등록합니다.
 
-`main`에 코드가 머지되면 GitHub Actions가 OIDC로 AWS에 인증하고 ARM64 이미지 두 개를 커밋 SHA 태그로 비공개 ECR에 올립니다. EC2는 인스턴스 역할로 이미지를 내려받고, 워크플로는 SSM 배포와 공개 HTTPS `/health`를 확인합니다. 빈 카탈로그에서는 `catalog_empty`가 표시될 수 있습니다.
+`main`에 코드가 머지되면 GitHub Actions가 OIDC로 AWS에 인증하고 ARM64 이미지 두 개를 커밋 SHA 태그로 비공개 ECR에 올립니다. EC2는 인스턴스 역할로 이미지를 내려받고, 워크플로는 SSM 배포와 공개 HTTPS `/health`를 확인합니다. 빈 카탈로그에서는 `catalog_empty`가 표시될 수 있습니다. 서버가 막 떠서 상품을 아직 다 세지 못했으면 `catalog_counting`입니다. 배포 스크립트는 이 값이거나 요청이 실패하면 다시 묻고, 60초가 지나도 DB가 확인되지 않으면 이전 버전으로 되돌립니다. `/health`의 상품 수와 DB 상태는 1~2분(길어도 5분) 늦을 수 있습니다.
+
+이전 서버를 내리고 새 서버를 켜는 방식이라 배포하는 동안 API가 1분쯤 멈춥니다. 마이그레이션은 상품을 쓰는 작업이 끝나기를 기다리다 실패할 수 있으므로, 이름 넣기 같은 대량 쓰기나 매일 12:30(KST) 백업과 겹치지 않게 배포합니다.
 
 EC2에서 배포된 이미지 설정을 재사용하려면 Compose에 `--env-file .env.prod --env-file /etc/bottle-universe/release.env`를 지정합니다. 고정 IP에서 HTTPS를 제공하는 호스트에서는 `-f docker-compose.prod.yml -f /etc/bottle-universe/compose.ip.yml`도 함께 지정합니다.
 

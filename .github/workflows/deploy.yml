@@ -165,4 +165,4 @@ jobs:
           HEALTH_URL: ${{ vars.AWS_DEPLOY_HEALTH_URL }}
         run: |
           curl --fail --silent --show-error --max-time 10 --retry 4 --retry-all-errors "$HEALTH_URL" |
-            jq -e '.auth == "ready" and .dataset_error != "catalog_unavailable" and .flavor.backend == "python-ai"'
+            jq -e '.auth == "ready" and .dataset_error != "catalog_unavailable" and .dataset_error != "catalog_counting" and .flavor.backend == "python-ai"'

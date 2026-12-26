@@ -3,6 +3,7 @@ package app.bottleuniverse.integration;
 import app.bottleuniverse.auth.entity.User;
 import app.bottleuniverse.auth.repository.UserRepository;
 import app.bottleuniverse.auth.security.JwtTokenProvider;
+import app.bottleuniverse.catalog.ProductNameSearch;
 import app.bottleuniverse.dogam.DogamRepository;
 import app.bottleuniverse.dogam.DogamRepository.NameLanguage;
 import app.bottleuniverse.recommend.TasteSpaceCacheService;
@@ -25,9 +26,12 @@ import org.springframework.test.context.TestPropertySource;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 
+import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -208,6 +212,134 @@ class ProductDisplayNamesIntegrationTest extends PostgresRedisTestcontainersBase
         }
     }
 
+    @Test
+    void oneOrTwoKoreanLettersFindNamesLabelsAndRegions() {
+        insertProduct("beer_cass", "카스 프레시", "맥주");
+        insertWhisky("wine_barolo", "바롤로", "Barolo");
+        insertWhisky("wine_barossa", "바로사 쉬라즈", "Barossa Shiraz");
+        jdbcClient.sql("UPDATE products SET region = '야마구치현' WHERE id IN ('sake_dassai', 'whisky_yama')").update();
+        insertWhisky("whisky_ko_only", "하쿠슈", null);
+
+        Map<String, List<String>> expected = Map.of(
+                "보", List.of("sake_kubota", "sake_one"),
+                "보타", List.of("sake_kubota"),
+                "구보", List.of("sake_kubota"),
+                "야마", List.of("sake_dassai", "whisky_yama"),
+                "카스", List.of("beer_cass"),
+                "바로", List.of("wine_barossa"),
+                "하쿠", List.of("whisky_ko_only"),
+                "없다", List.of(),
+                "ㅂ", List.of(),
+                "보ㅌ", List.of());
+        for (String lang : List.of("&lang=ko", "&lang=en", "")) {
+            expected.forEach((query, found) -> assertThat(ids(JAPAN + lang + "&q=" + query))
+                    .as("%s%s", query, lang).containsExactlyInAnyOrderElementsOf(found));
+        }
+
+        insertWhisky("whisky_alias_only", null, "Latin Sample", "에이비씨", "샘플 ㅁ");
+        for (String lang : List.of("&lang=ko", "&lang=en", "")) {
+            assertThat(ids(JAPAN + lang + "&q=하")).as(lang).containsExactly("whisky_ko_only");
+            assertThat(ids(JAPAN + lang + "&q=에")).as(lang).containsExactly("whisky_alias_only");
+            assertThat(ids(JAPAN + lang + "&q=ㅁ")).as(lang).containsExactly("whisky_alias_only");
+        }
+    }
+
+    /** 짧은 검색은 여러 인덱스에서 나눠 찾는다. 빠뜨리는 상품이 없는지, 상품을 모두 견주는 조회와 비교한다. */
+    @Test
+    void shortSearchFindsTheSameProductsAsReadingThemAll() {
+        insertProduct("label_korean", "카스 프레시", "맥주");
+        insertProduct("label_jamo", "ㅎㅎ 에일", "맥주");
+        insertProduct("label_decomposed", Normalizer.normalize("말벡", Normalizer.Form.NFD), "와인");
+        insertWhisky("ko_only", "하쿠슈", null);
+        insertWhisky("en_only", null, "Latin Sample", "에이비씨");
+        insertWhisky("alias_only", null, null, "별칭뿐");
+        insertNamed("jamo", "Jamo Ale", "맥주", "ㅋㅋ 에일", "Jamo Ale", "샘플 ㅁ");
+        // 자모로 풀면 뒤의 부호가 앞 글자의 부호보다 앞으로 간다.
+        insertNamed("marks", "Marks", "와인", "마크 5년", "Marks", "\u0623\u064E", "ガ\u1CD4");
+        insertNamed("barolo", "Barolo", "와인", "바롤로", "Barolo");
+        insertNamed("barossa", "Barossa", "와인", "바로사 쉬라즈", "Barossa Shiraz");
+        jdbcClient.sql("UPDATE products SET region = '야마구치현' WHERE id IN ('sake_dassai', 'barolo')").update();
+
+        Set<String> queries = new LinkedHashSet<>(List.of("바로 쉬라즈", "바로 라", "가 토", "마크 5", "ㅋㅋ 에일", "샘플 ㅁ",
+                "별칭 ㅃ", "a a A a. s", "모엣 a a a a", "ガ 마크", "12 ya", "5년 ma"));
+        jdbcClient.sql("""
+                SELECT DISTINCT regexp_split_to_table(concat_ws(' ', name, region, name_ko, name_en,
+                                                                array_to_string(name_aliases, ' ')), ' ')
+                FROM products
+                """).query(String.class).list().forEach(word -> addShortQueries(word, queries));
+
+        for (String query : queries) {
+            String pattern = "%" + query + "%";
+            String[] words = ProductNameSearch.words(query).toArray(String[]::new);
+            List<String> expected = jdbcClient.sql("""
+                    SELECT id FROM products p
+                    WHERE is_active = true AND country_iso = '392'
+                      AND (name ILIKE :pattern OR region ILIKE :pattern
+                           OR (SELECT bool_and(strpos(p.name_search, product_name_key(word)) > 0)
+                               FROM unnest(:words::text[]) AS word))
+                    """).param("pattern", pattern).param("words", words).query(String.class).list();
+            for (NameLanguage language : NameLanguage.values()) {
+                assertThat(dogamRepository.findCountryProductsByName(
+                        "392", null, pattern, null, false, language, null, 100))
+                        .as("%s %s", query, language).extracting(DogamRepository.DogamProductRow::id)
+                        .containsExactlyInAnyOrderElementsOf(expected);
+            }
+            assertThat(dogamRepository.findCountryProducts("392", null, pattern, null, false, null, null, 100))
+                    .as("%s 언어 없음", query).extracting(DogamRepository.DogamProductRow::id)
+                    .containsExactlyInAnyOrderElementsOf(expected);
+        }
+        assertThat(queries).as("찾아본 검색어").hasSizeGreaterThan(200).contains("ㅁ", "바", "바롤", "롤ㄹ", "ガ", "\u0623");
+    }
+
+    /** {@code word}에 나오는 한두 글자를 모두 더한다. 한글은 다 치기 전의 모양(ㅂ, 바ㄹ)도 더한다. */
+    private static void addShortQueries(String word, Set<String> queries) {
+        String[] letters = word.codePoints().mapToObj(Character::toString).toArray(String[]::new);
+        for (int i = 0; i < letters.length; i++) {
+            queries.add(letters[i]);
+            String before = i > 0 ? letters[i - 1] : "";
+            queries.add(before + letters[i]);
+            if (letters[i].matches("[가-힣]")) {
+                String consonant = String.valueOf("ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ".charAt((letters[i].charAt(0) - '가') / 588));
+                queries.add(consonant);
+                queries.add(before + consonant);
+            }
+        }
+        queries.removeIf(query -> query.codePoints().noneMatch(Character::isLetterOrDigit));
+    }
+
+    @Test
+    void shortKoreanSearchCanBePagedAndCombinedWithFilters() {
+        for (int i = 1; i <= 7; i++) {
+            insertSake("sake_page_" + i, "山" + i, "야마 " + i, "Yama " + i);
+        }
+        for (int i = 1; i <= 3; i++) {
+            insertSake("sake_ko_" + i, "山ko" + i, "야마 한글 " + i, null);
+            insertSake("sake_en_" + i, "山en" + i, null, "Yama English " + i, "야마 별칭 " + i);
+        }
+        jdbcClient.sql("UPDATE products SET region = '야마구치현' WHERE id IN ('sake_dassai', 'whisky_yama')").update();
+        for (String query : List.of("야", "야마")) {
+            for (String lang : List.of("&lang=ko", "&lang=en", "")) {
+                String url = "/v1/dogam/countries/392/products?q=" + query + lang;
+                List<String> whole = ids(url + "&limit=50");
+                assertThat(whole).as(url).hasSize(15).contains("sake_dassai", "whisky_yama", "sake_ko_3", "sake_en_3");
+                List<String> walked = new ArrayList<>();
+                String cursor = null;
+                do {
+                    Map<String, Object> page = get(url + "&limit=2" + (cursor == null ? "" : "&cursor=" + cursor));
+                    items(page).forEach(item -> walked.add((String) product(item).get("id")));
+                    cursor = (String) page.get("next_cursor");
+                } while (cursor != null);
+                assertThat(walked).as(url).isEqualTo(whole);
+                assertThat(ids(url + "&limit=50&category=위스키")).as(url).containsExactly("whisky_yama");
+            }
+        }
+
+        restTemplate.exchange("/v1/users/me/products/tasted:batch", HttpMethod.POST, new HttpEntity<>(
+                Map.of("items", List.of(Map.of("product_id", "sake_page_3"), Map.of("product_id", "sake_kubota"))), auth), Map.class);
+        assertThat(names("/v1/dogam/countries/392/products?limit=50&lang=ko&tasted_only=true&q=야마", "id"))
+                .containsExactly("sake_page_3");
+    }
+
     /** 앱 {@code tests/collection/names.test.mjs}의 같은 표와 함께 바꾼다. 다르면 앱과 서버의 검색 결과가 갈린다. */
     @Test
     void namesAreTidiedTheSameWayAsInTheApp() {
@@ -254,6 +386,8 @@ class ProductDisplayNamesIntegrationTest extends PostgresRedisTestcontainersBase
         // 원어 이름이 "23"인 맥주보다 입력을 더 많이 설명하는 닷사이가 앞에 온다.
         assertThat(candidateIds(lookup(Map.of("producer", "닷사이 23")))).startsWith("sake_dassai");
         assertThat(candidateIds(lookup(Map.of("producer", "Kubota Junmai Daiginjo")))).containsExactly("sake_kubota");
+        insertSake("sake_kamo", "鴨", "카모", "Kamo");
+        assertThat(candidateIds(lookup(Map.of("producer", "카모 23")))).as("두 글자 이름").startsWith("sake_kamo");
 
         insertSake("sake_kubota_other", "窪田", "쿠보타", "Kubota");
         assertThat(candidateIds(lookup(Map.of("producer", "쿠보타"))))

@@ -17,6 +17,7 @@ import re
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from typing import Iterable
 
@@ -68,6 +69,14 @@ CONFIRMED_PAIRS: tuple[tuple[str, str], ...] = (
     ("whisky_wd_0811", "whisky_wp_0419"),  # Tomintoul With A Peaty Tang = Tomintoul Peaty Tang
     ("whisky_wd_0937", "whisky_wp_0419"),  # Tomintoul 'With a peaty tang' = Tomintoul Peaty Tang
     ("whisky_wp_0439", "whisky_wp_0438"),  # Woodford Reserve Distiller's Select = Woodford Reserve
+    # 빠져 있던 위스키를 넣고 확인한 상품 (2026-12-26)
+    ("whisky_0017", "whisky_0177"),  # Chivas, 18 year old = Chivas Regal 18 year old
+    ("whisky_0027", "whisky_wd_0009"),  # Glenfarclas 1968 Vintage, 43% ABV = Glenfarclas 1968 Vintage
+    ("whisky_0071", "whisky_wp_0308"),  # Laphroaig Triple Wood = Laphroaig Triplewood
+    ("whisky_0107", "whisky_wd_0070"),  # Dalmore 1973 Vintage Gonzalez Byass Sherry Cask Finish, 42% ABV = The Dalmore 1973 Vintage Gonzalez Byass Sherry Cask Finish
+    ("whisky_0137", "whisky_wd_0082"),  # Port Ellen, 30 year old (2009 Release), 57.7%, = Port Ellen, 30 year old (2009 Release)
+    ("whisky_0206", "whisky_1269"),  # Glenglassaugh 37 year old = Glenglassaugh Aged 37 Years
+    ("whisky_0208", "whisky_wd_0158"),  # Glengoyne 30 year old = Glengoyne 30 year old (2017 Edition)
 )
 
 
@@ -77,6 +86,7 @@ class Product:
     name: str
     abv: Decimal | None
     observations: int = 0
+    created_at: datetime = datetime.min
 
 
 def name_key(name: str) -> tuple[str, ...]:
@@ -111,7 +121,10 @@ def _same_name_groups(products: list[Product]) -> list[list[Product]]:
 def group_products(
     products: Iterable[Product], confirmed_pairs: Iterable[tuple[str, str]] = CONFIRMED_PAIRS
 ) -> list[list[Product]]:
-    """같은 술끼리 묶는다. 각 묶음의 첫 상품이 대표이고, 혼자인 상품은 빠진다."""
+    """같은 술끼리 묶는다. 각 묶음의 첫 상품이 대표이고, 혼자인 상품은 빠진다.
+
+    향미 평가 수가 같으면 먼저 등록한 상품이 대표다. 나중에 넣은 상품이 이미 쓰던 ID를 대신하지 않게 한다.
+    """
     group_of = {product.id: group for group in _same_name_groups(list(products)) for product in group}
     for left, right in confirmed_pairs:
         # 비활성화되거나 삭제된 상품은 건너뛴다.
@@ -123,7 +136,9 @@ def group_products(
             group_of[product.id] = group_of[left]
 
     unique = {id(group): group for group in group_of.values() if len(group) > 1}
-    ranked = [sorted(group, key=lambda p: (-p.observations, p.abv is None, p.id)) for group in unique.values()]
+    ranked = [
+        sorted(group, key=lambda p: (-p.observations, p.created_at, p.abv is None, p.id)) for group in unique.values()
+    ]
     return sorted(ranked, key=lambda group: group[0].id)
 
 
@@ -131,7 +146,7 @@ def fetch_products(conn: psycopg.Connection) -> list[Product]:
     rows = conn.execute(
         """
         SELECT p.id, p.name, p.abv,
-               (SELECT COUNT(*) FROM flavor_observations fo WHERE fo.product_id = p.id)
+               (SELECT COUNT(*) FROM flavor_observations fo WHERE fo.product_id = p.id), p.created_at
         FROM products p
         WHERE p.is_active = true AND p.category = %s
         """,

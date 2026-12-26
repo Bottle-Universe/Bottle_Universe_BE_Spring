@@ -93,15 +93,16 @@ verify_release() {
 
   "${compose[@]}" exec -T caddy caddy reload --config /etc/caddy/Caddyfile || return 1
 
-  # "catalog_counting" means the new server has not confirmed the database yet, so keep asking until it has.
+  # A failed request or "catalog_counting" means the server has not confirmed the database yet, so keep asking until it has.
+  # Every request needs its own limit: one that never ends would keep us from rolling back.
   local health_deadline=$((SECONDS + HEALTH_WAIT_TIMEOUT))
   while :; do
-    health_json="$(docker exec "$spring_cid" curl -fsS http://127.0.0.1:8000/health)" || return 1
-    if jq -e '.auth == "ready" and .dataset_error != "catalog_unavailable" and .dataset_error != "catalog_counting" and .flavor.backend == "python-ai"' <<< "$health_json" >/dev/null; then
+    if health_json="$(docker exec "$spring_cid" curl -fsS --max-time 10 http://127.0.0.1:8000/health)" &&
+        jq -e '.auth == "ready" and .dataset_error != "catalog_unavailable" and .dataset_error != "catalog_counting" and .flavor.backend == "python-ai"' <<< "$health_json" >/dev/null; then
       return 0
     fi
     if (( SECONDS >= health_deadline )); then
-      echo "ERROR: spring-core is not ready after ${HEALTH_WAIT_TIMEOUT}s: $health_json" >&2
+      echo "ERROR: spring-core is not ready after ${HEALTH_WAIT_TIMEOUT}s: ${health_json:-no answer}" >&2
       return 1
     fi
     sleep 2

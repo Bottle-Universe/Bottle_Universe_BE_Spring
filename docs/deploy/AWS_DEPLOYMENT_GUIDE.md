@@ -202,7 +202,7 @@ curl -fsS "https://${API_DOMAIN}/v1/dogam/countries" | jq '.country_count, .prod
 - GitHub Actions 변수 `AWS_REGION`에는 AWS 리전을 등록합니다. 기본값은 `ap-northeast-2`입니다.
 - GitHub Actions 변수 `AWS_DEPLOY_HEALTH_URL`에는 EC2의 공개 HTTPS `/health` 주소를 등록합니다.
 
-`main`에 코드가 머지되면 GitHub Actions가 OIDC로 AWS에 인증하고 ARM64 이미지 두 개를 커밋 SHA 태그로 비공개 ECR에 올립니다. EC2는 인스턴스 역할로 이미지를 내려받고, 워크플로는 SSM 배포와 공개 HTTPS `/health`를 확인합니다. 빈 카탈로그에서는 `catalog_empty`가 표시될 수 있습니다. 서버가 막 떠서 상품을 아직 다 세지 못했으면 `catalog_counting`이고, 배포 스크립트는 DB가 확인될 때까지 다시 묻습니다. 60초가 지나도 확인되지 않으면 이전 버전으로 되돌립니다. `/health`의 상품 수와 DB 상태는 1~2분 늦을 수 있습니다.
+`main`에 코드가 머지되면 GitHub Actions가 OIDC로 AWS에 인증하고 ARM64 이미지 두 개를 커밋 SHA 태그로 비공개 ECR에 올립니다. EC2는 인스턴스 역할로 이미지를 내려받고, 워크플로는 SSM 배포와 공개 HTTPS `/health`를 확인합니다. 빈 카탈로그에서는 `catalog_empty`가 표시될 수 있습니다. 서버가 막 떠서 상품을 아직 다 세지 못했으면 `catalog_counting`입니다. 배포 스크립트는 이 값이거나 요청이 실패하면 다시 묻고, 60초가 지나도 DB가 확인되지 않으면 이전 버전으로 되돌립니다. `/health`의 상품 수와 DB 상태는 1~2분 늦을 수 있습니다.
 
 이전 서버를 내리고 새 서버를 켜는 방식이라 배포하는 동안 API가 1분쯤 멈춥니다. 마이그레이션은 상품을 쓰는 작업이 끝나기를 기다리다 실패할 수 있으므로, 이름 넣기 같은 대량 쓰기나 매일 12:30(KST) 백업과 겹치지 않게 배포합니다.
 

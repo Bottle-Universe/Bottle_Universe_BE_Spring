@@ -116,10 +116,14 @@ case "$1" in
         echo '{"auth":"degraded","dataset_error":"catalog_unavailable","flavor":{"backend":"python-ai"}}'
         exit 0
       fi
-      if [[ "${MOCK_COUNTING_CHECKS_NEW:-0}" -gt 0 && "$cid" == "cid-new-spring" ]]; then
+      if [[ "$cid" == "cid-new-spring" ]]; then
         checks=$(( $(cat "$MOCK_STATE/health_checks" 2>/dev/null || echo 0) + 1 ))
         echo "$checks" > "$MOCK_STATE/health_checks"
-        if (( checks <= MOCK_COUNTING_CHECKS_NEW )); then
+        if (( checks <= ${MOCK_FAILED_REQUESTS_NEW:-0} )); then
+          echo "curl: (22) The requested URL returned error: 503" >&2
+          exit 22
+        fi
+        if (( checks <= ${MOCK_COUNTING_CHECKS_NEW:-0} )); then
           echo '{"auth":"ready","dataset_error":"catalog_counting","flavor":{"backend":"python-ai"}}'
           exit 0
         fi
@@ -237,7 +241,7 @@ setup_fixture "$c1"
 run_case "$c1" || fail "case1 happy path should succeed"
 assert_eq "$NEW_SHA" "$(cat "$c1/state/git_head")" "case1 git_head"
 assert_file_contains "$c1/etc/release.env" "IMAGE_TAG=$NEW_SHA" "case1 release.env"
-assert_file_contains "$c1/state/calls.log" "docker exec cid-new-spring curl -fsS http://127.0.0.1:8000/health" "case1 health pinned to new cid"
+assert_file_contains "$c1/state/calls.log" "docker exec cid-new-spring curl -fsS --max-time 10 http://127.0.0.1:8000/health" "case1 health pinned to new cid"
 
 # 2. Caddy validate fails on new release (old spring-core is still healthy!) -> must fail & roll back
 c2="$TMP_ROOT/case2"
@@ -332,7 +336,7 @@ assert_file_contains "$c9/stderr.log" "Rollback to $OLD_SHA succeeded" "case9 ro
 # 10. New release is still counting the catalog on the first health check -> must ask again and succeed
 c10="$TMP_ROOT/case10"
 setup_fixture "$c10"
-run_case "$c10" MOCK_COUNTING_CHECKS_NEW=1 || fail "case10 should succeed once the catalog is counted"
+run_case "$c10" MOCK_COUNTING_CHECKS_NEW=1 HEALTH_WAIT_TIMEOUT=30 || fail "case10 should succeed once the catalog is counted"
 assert_eq "2" "$(cat "$c10/state/health_checks")" "case10 health checks"
 assert_file_contains "$c10/etc/release.env" "IMAGE_TAG=$NEW_SHA" "case10 release.env"
 
@@ -346,4 +350,21 @@ assert_eq "$OLD_SHA" "$(cat "$c11/state/git_head")" "case11 rolled back git_head
 assert_file_contains "$c11/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case11 release.env untouched"
 assert_file_contains "$c11/stderr.log" "spring-core is not ready" "case11 reason logged"
 
-echo "PASS: all 11 rollout-aws.sh scenarios succeeded"
+# 12. First health request to the new release fails -> must ask again instead of rolling back
+c12="$TMP_ROOT/case12"
+setup_fixture "$c12"
+run_case "$c12" MOCK_FAILED_REQUESTS_NEW=1 HEALTH_WAIT_TIMEOUT=30 || fail "case12 should succeed once the server answers"
+assert_eq "2" "$(cat "$c12/state/health_checks")" "case12 health checks"
+assert_file_contains "$c12/etc/release.env" "IMAGE_TAG=$NEW_SHA" "case12 release.env"
+
+# 13. New release never answers -> must fail & roll back
+c13="$TMP_ROOT/case13"
+setup_fixture "$c13"
+rc=0
+run_case "$c13" MOCK_FAILED_REQUESTS_NEW=1000 || rc=$?
+assert_eq "1" "$rc" "case13 exit code"
+assert_eq "$OLD_SHA" "$(cat "$c13/state/git_head")" "case13 rolled back git_head"
+assert_file_contains "$c13/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case13 release.env untouched"
+assert_file_contains "$c13/stderr.log" "no answer" "case13 reason logged"
+
+echo "PASS: all 13 rollout-aws.sh scenarios succeeded"

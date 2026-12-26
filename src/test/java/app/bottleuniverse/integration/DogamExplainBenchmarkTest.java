@@ -41,31 +41,7 @@ class DogamExplainBenchmarkTest extends PostgresRedisTestcontainersBase {
 
     @Test
     void toBeDogamQueriesEliminateSeqScanAndSortWithPartialCompositeIndexes() throws Exception {
-        // Seed 30,000 realistic multi-country products (with UK alias fragmentation + 10% inactive)
-        jdbcClient.sql("DELETE FROM products WHERE id LIKE 'bench_%'").update();
-        jdbcClient.sql("""
-                INSERT INTO products (id, name, brand, category, country, region, abv, source, is_active)
-                SELECT
-                    'bench_' || lpad(g::text, 6, '0'),
-                    CASE (g % 6)
-                        WHEN 0 THEN 'Highland Reserve ' || lpad(g::text, 6, '0')
-                        WHEN 1 THEN 'Islay Peat Cask ' || lpad(g::text, 6, '0')
-                        WHEN 2 THEN 'Bordeaux Grand Cru ' || lpad(g::text, 6, '0')
-                        WHEN 3 THEN 'Kentucky Straight ' || lpad(g::text, 6, '0')
-                        WHEN 4 THEN 'Kyoto Single Malt ' || lpad(g::text, 6, '0')
-                        ELSE 'Craft IPA Batch ' || lpad(g::text, 6, '0')
-                    END,
-                    'Brand ' || (g % 250),
-                    (ARRAY['위스키','와인','맥주','사케'])[1 + (g % 4)],
-                    (ARRAY['스코틀랜드','영국','잉글랜드','GB','미국','프랑스','일본','이탈리아','아일랜드','독일'])[1 + (g % 10)],
-                    (ARRAY['Islay','Speyside','Highland','Bordeaux','Kentucky','Kyoto','Campbeltown','Tuscany'])[1 + (g % 8)],
-                    40.0 + (g % 20),
-                    'gold',
-                    (g % 10 <> 0)
-                FROM generate_series(1, 30000) AS g
-                """).update();
-        // ANALYZE만 하면 trgm 인덱스에 아직 정리되지 않은 항목이 남아, 앞선 테스트에 따라 Seq Scan이 더 싸 보일 때가 있다.
-        jdbcClient.sql("VACUUM (ANALYZE) products").update();
+        seedCatalog();
 
         // Warm cache & measure As-Is vs To-Be
         PlanStats asIsFirstPage = explainJson("""
@@ -121,6 +97,71 @@ class DogamExplainBenchmarkTest extends PostgresRedisTestcontainersBase {
 
         // Verify buffer reads drop dramatically (at least 10x fewer shared blocks touched)
         assertThat(toBeFirstPage.sharedBlocks()).isLessThan(asIsFirstPage.sharedBlocks() / 10);
+    }
+
+    @Test
+    void shortKoreanSearchDoesNotReadTheWholeCountry() throws Exception {
+        seedCatalog();
+        // 영국 상품 3,000개에 이름을 붙이고, 그중 셋만 찾는 이름이다.
+        jdbcClient.sql("""
+                UPDATE products
+                SET name_ko = CASE WHEN id IN ('bench_000011', 'bench_005011', 'bench_015011')
+                                   THEN '모엣 샹동 ' || right(id, 3) ELSE '하이랜드 리저브 ' || right(id, 6) END,
+                    name_en = name
+                WHERE id LIKE 'bench_%1'
+                """).update();
+        jdbcClient.sql("UPDATE products SET region = '스페이사이드' WHERE id IN ('bench_000012', 'bench_000021')").update();
+        jdbcClient.sql("VACUUM (ANALYZE) products").update();
+        long tablePages = jdbcClient.sql("SELECT relpages FROM pg_class WHERE oid = 'products'::regclass")
+                .query(Long.class).single();
+
+        // 아래 계획은 검색어를 보고 세운 것이다. 이 설정이 없으면 서버는 열 번쯤 뒤부터 검색어를 모르는 계획을 쓴다.
+        assertThat(jdbcClient.sql("SHOW plan_cache_mode").query(String.class).single()).isEqualTo("force_custom_plan");
+
+        System.out.println("=== 짧은 한글 검색 (상품 표 " + tablePages + "쪽) ===");
+        for (String query : List.of("모엣", "모엣 샹동", "스페", "ㅁ")) {
+            for (DogamRepository.NameLanguage language : DogamRepository.NameLanguage.values()) {
+                PlanStats plan = explainBuilt(dogamRepository.buildCountryProductsByNameQuery(
+                        "826", null, "%" + query + "%", null, false, language, null, 21));
+                assertReadsLittle(query + " " + language, plan, tablePages);
+            }
+            assertReadsLittle(query + " 이전 앱", explainBuilt(dogamRepository.buildCountryProductsQuery(
+                    "826", null, "%" + query + "%", null, false, null, null, 21)), tablePages);
+        }
+    }
+
+    private static void assertReadsLittle(String search, PlanStats plan, long tablePages) {
+        System.out.println(search + " : " + plan);
+        assertThat(plan.nodeTypes()).as(search).doesNotContain("Seq Scan");
+        assertThat(plan.sharedBlocks()).as(search).isLessThan(tablePages / 5);
+    }
+
+    private void seedCatalog() {
+        // Seed 30,000 realistic multi-country products (with UK alias fragmentation + 10% inactive)
+        jdbcClient.sql("DELETE FROM products WHERE id LIKE 'bench_%'").update();
+        jdbcClient.sql("""
+                INSERT INTO products (id, name, brand, category, country, region, abv, source, is_active)
+                SELECT
+                    'bench_' || lpad(g::text, 6, '0'),
+                    CASE (g % 6)
+                        WHEN 0 THEN 'Highland Reserve ' || lpad(g::text, 6, '0')
+                        WHEN 1 THEN 'Islay Peat Cask ' || lpad(g::text, 6, '0')
+                        WHEN 2 THEN 'Bordeaux Grand Cru ' || lpad(g::text, 6, '0')
+                        WHEN 3 THEN 'Kentucky Straight ' || lpad(g::text, 6, '0')
+                        WHEN 4 THEN 'Kyoto Single Malt ' || lpad(g::text, 6, '0')
+                        ELSE 'Craft IPA Batch ' || lpad(g::text, 6, '0')
+                    END,
+                    'Brand ' || (g % 250),
+                    (ARRAY['위스키','와인','맥주','사케'])[1 + (g % 4)],
+                    (ARRAY['스코틀랜드','영국','잉글랜드','GB','미국','프랑스','일본','이탈리아','아일랜드','독일'])[1 + (g % 10)],
+                    (ARRAY['Islay','Speyside','Highland','Bordeaux','Kentucky','Kyoto','Campbeltown','Tuscany'])[1 + (g % 8)],
+                    40.0 + (g % 20),
+                    'gold',
+                    (g % 10 <> 0)
+                FROM generate_series(1, 30000) AS g
+                """).update();
+        // ANALYZE만 하면 trgm 인덱스에 아직 정리되지 않은 항목이 남아, 앞선 테스트에 따라 Seq Scan이 더 싸 보일 때가 있다.
+        jdbcClient.sql("VACUUM (ANALYZE) products").update();
     }
 
     private PlanStats explainBuilt(DogamRepository.BuiltQuery built) throws Exception {

@@ -208,6 +208,63 @@ class ProductDisplayNamesIntegrationTest extends PostgresRedisTestcontainersBase
         }
     }
 
+    @Test
+    void oneOrTwoKoreanLettersFindNamesLabelsAndRegions() {
+        insertProduct("beer_cass", "카스 프레시", "맥주");
+        insertWhisky("wine_barolo", "바롤로", "Barolo");
+        insertWhisky("wine_barossa", "바로사 쉬라즈", "Barossa Shiraz");
+        jdbcClient.sql("UPDATE products SET region = '야마구치현' WHERE id IN ('sake_dassai', 'whisky_yama')").update();
+        insertWhisky("whisky_ko_only", "하쿠슈", null);
+
+        Map<String, List<String>> expected = Map.of(
+                "보", List.of("sake_kubota", "sake_one"),
+                "보타", List.of("sake_kubota"),
+                "구보", List.of("sake_kubota"),
+                "야마", List.of("sake_dassai", "whisky_yama"),
+                "카스", List.of("beer_cass"),
+                "바로", List.of("wine_barossa"),
+                "하쿠", List.of("whisky_ko_only"),
+                "없다", List.of(),
+                "ㅂ", List.of(),
+                "보ㅌ", List.of());
+        for (String lang : List.of("&lang=ko", "&lang=en", "")) {
+            expected.forEach((query, found) -> assertThat(ids(JAPAN + lang + "&q=" + query))
+                    .as("%s%s", query, lang).containsExactlyInAnyOrderElementsOf(found));
+        }
+
+        assertThat(ids(JAPAN + "&lang=ko&q=하")).containsExactly("whisky_ko_only");
+        assertThat(ids(JAPAN + "&lang=en&q=하")).as("영문 이름이 없으면 영어 목록에서는 두 글자부터").isEmpty();
+    }
+
+    @Test
+    void shortKoreanSearchCanBePagedAndCombinedWithFilters() {
+        for (int i = 1; i <= 7; i++) {
+            insertSake("sake_page_" + i, "山" + i, "야마 " + i, "Yama " + i);
+        }
+        jdbcClient.sql("UPDATE products SET region = '야마구치현' WHERE id IN ('sake_dassai', 'whisky_yama')").update();
+        for (String query : List.of("야", "야마")) {
+            for (String lang : List.of("&lang=ko", "&lang=en", "")) {
+                String url = "/v1/dogam/countries/392/products?q=" + query + lang;
+                List<String> whole = ids(url + "&limit=50");
+                assertThat(whole).as(url).hasSize(9).contains("sake_dassai", "whisky_yama");
+                List<String> walked = new ArrayList<>();
+                String cursor = null;
+                do {
+                    Map<String, Object> page = get(url + "&limit=2" + (cursor == null ? "" : "&cursor=" + cursor));
+                    items(page).forEach(item -> walked.add((String) product(item).get("id")));
+                    cursor = (String) page.get("next_cursor");
+                } while (cursor != null);
+                assertThat(walked).as(url).isEqualTo(whole);
+                assertThat(ids(url + "&limit=50&category=위스키")).as(url).containsExactly("whisky_yama");
+            }
+        }
+
+        restTemplate.exchange("/v1/users/me/products/tasted:batch", HttpMethod.POST, new HttpEntity<>(
+                Map.of("items", List.of(Map.of("product_id", "sake_page_3"), Map.of("product_id", "sake_kubota"))), auth), Map.class);
+        assertThat(names("/v1/dogam/countries/392/products?limit=50&lang=ko&tasted_only=true&q=야마", "id"))
+                .containsExactly("sake_page_3");
+    }
+
     /** 앱 {@code tests/collection/names.test.mjs}의 같은 표와 함께 바꾼다. 다르면 앱과 서버의 검색 결과가 갈린다. */
     @Test
     void namesAreTidiedTheSameWayAsInTheApp() {

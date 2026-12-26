@@ -14,7 +14,7 @@ GIT_USER="${GIT_USER:-ubuntu}"
 ROLLOUT_WAIT_TIMEOUT="${ROLLOUT_WAIT_TIMEOUT:-120}"
 [[ "$ROLLOUT_WAIT_TIMEOUT" =~ ^[0-9]+$ ]]
 HEALTH_WAIT_TIMEOUT="${HEALTH_WAIT_TIMEOUT:-60}"
-[[ "$HEALTH_WAIT_TIMEOUT" =~ ^[0-9]+$ ]]
+[[ "$HEALTH_WAIT_TIMEOUT" =~ ^[1-9][0-9]*$ ]]
 
 run_git() {
   if [[ "$GIT_USER" == "-" ]]; then

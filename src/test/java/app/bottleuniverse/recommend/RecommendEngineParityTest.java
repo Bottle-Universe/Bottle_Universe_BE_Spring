@@ -22,7 +22,7 @@ class RecommendEngineParityTest {
     private static ReviewRepository.FlavorProfile profile(
             String id, String brand, String category, Map<String, Double> averages, long userReviews
     ) {
-        return new ReviewRepository.FlavorProfile(id, id, brand, category, null, averages, Map.of(), userReviews, 0);
+        return new ReviewRepository.FlavorProfile(id, id, null, null, brand, category, null, averages, Map.of(), userReviews, 0);
     }
 
     @Test

@@ -34,6 +34,8 @@ public final class DogamDtos {
     public record DogamProductOut(
             String id,
             String name,
+            String nameKo,
+            String nameEn,
             String brand,
             String category,
             String region,

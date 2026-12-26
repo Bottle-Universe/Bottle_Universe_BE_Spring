@@ -19,6 +19,10 @@ import java.util.Set;
 public class DogamService {
 
     private static final Set<String> VALID_CATEGORIES = Set.of("위스키", "와인", "맥주", "사케");
+    private static final Map<String, DogamRepository.NameLanguage> NAME_LANGUAGES = Map.of(
+            "ko", DogamRepository.NameLanguage.KO,
+            "en", DogamRepository.NameLanguage.EN
+    );
 
     private final DogamRepository dogamRepository;
     private final CursorCodec cursorCodec;
@@ -50,12 +54,14 @@ public class DogamService {
             boolean tastedOnly,
             int limit,
             String cursor,
+            String lang,
             AuthenticatedUser user
     ) {
         if (category != null && !VALID_CATEGORIES.contains(category)) {
-            throw new ApiException(ErrorCode.VALIDATION_ERROR, List.of(
-                    new ErrorResponse.ErrorField(List.of("query", "category"), "literal_error")
-            ));
+            throw invalidLiteral("category");
+        }
+        if (lang != null && !NAME_LANGUAGES.containsKey(lang)) {
+            throw invalidLiteral("lang");
         }
 
         DogamDtos.CountryOut countryStat = buildCountryStats(user).stream()
@@ -68,31 +74,35 @@ public class DogamService {
             throw new ApiException(ErrorCode.MISSING_ACCESS_TOKEN);
         }
 
-        String cursorName = null;
-        String cursorId = null;
-        if (cursor != null && !cursor.isBlank()) {
-            CursorCodec.DogamCursor decoded = cursorCodec.decodeDogam(cursor);
-            cursorName = decoded.name();
-            cursorId = decoded.productId();
-        }
-
         String escapedPattern = escapeIlikePattern(q);
-        List<DogamRepository.DogamProductRow> rows = dogamRepository.findCountryProducts(
-                iso,
-                category,
-                escapedPattern,
-                user != null ? user.id() : null,
-                tastedOnly,
-                cursorName,
-                cursorId,
-                limit + 1
-        );
+        String userId = user != null ? user.id() : null;
+        boolean hasCursor = cursor != null && !cursor.isBlank();
+        List<DogamRepository.DogamProductRow> rows;
+        if (lang == null) {
+            CursorCodec.DogamCursor after = hasCursor ? cursorCodec.decodeDogam(cursor) : null;
+            rows = dogamRepository.findCountryProducts(
+                    iso, category, escapedPattern, userId, tastedOnly,
+                    after != null ? after.name() : null,
+                    after != null ? after.productId() : null,
+                    limit + 1
+            );
+        } else {
+            DogamRepository.NameLanguage language = NAME_LANGUAGES.get(lang);
+            rows = dogamRepository.findCountryProductsByName(
+                    iso, category, escapedPattern, userId, tastedOnly,
+                    language,
+                    hasCursor ? cursorCodec.decodeDogamName(cursor, lang, language.unnamedGroup()) : null,
+                    limit + 1
+            );
+        }
 
         String nextCursor = null;
         if (rows.size() > limit) {
             rows = rows.subList(0, limit);
             DogamRepository.DogamProductRow last = rows.get(rows.size() - 1);
-            nextCursor = cursorCodec.encodeDogam(last.name(), last.id());
+            nextCursor = lang == null
+                    ? cursorCodec.encodeDogam(last.name(), last.id())
+                    : cursorCodec.encodeDogamName(lang, NAME_LANGUAGES.get(lang).cursorAfter(last));
         }
 
         List<DogamDtos.DogamItemOut> items = rows.stream()
@@ -100,6 +110,8 @@ public class DogamService {
                         new DogamDtos.DogamProductOut(
                                 row.id(),
                                 row.name(),
+                                row.nameKo(),
+                                row.nameEn(),
                                 row.brand(),
                                 row.category(),
                                 row.region(),
@@ -113,6 +125,12 @@ public class DogamService {
                 .toList();
 
         return new DogamDtos.DogamProductPageOut(countryStat, items, nextCursor);
+    }
+
+    private static ApiException invalidLiteral(String parameter) {
+        return new ApiException(ErrorCode.VALIDATION_ERROR, List.of(
+                new ErrorResponse.ErrorField(List.of("query", parameter), "literal_error")
+        ));
     }
 
     private List<DogamDtos.CountryOut> buildCountryStats(AuthenticatedUser user) {

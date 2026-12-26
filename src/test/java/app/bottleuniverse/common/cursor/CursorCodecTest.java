@@ -52,6 +52,26 @@ class CursorCodecTest {
     }
 
     @Test
+    void dogamNameCursorRoundTripRejectsOtherLanguagesAndMalformedPayload() {
+        CursorCodec.DogamNameCursor cursor = new CursorCodec.DogamNameCursor(1, "닷사이", "sake_0474");
+        String encoded = codec.encodeDogamName("ko", cursor);
+        assertThat(codec.decodeDogamName(encoded, "ko", 1)).isEqualTo(cursor);
+
+        for (String wrong : new String[]{
+                encoded,
+                codec.encodeDogam("닷사이", "sake_0474"),
+                codec.encodeDogamName("en", new CursorCodec.DogamNameCursor(1, "Dassai", "sake_0474")),
+                "bnVsbA",
+                "!!!not-base64!!!"
+        }) {
+            assertThatThrownBy(() -> codec.decodeDogamName(wrong, "en", 0))
+                    .isInstanceOf(ApiException.class)
+                    .extracting(ex -> ((ApiException) ex).errorCode())
+                    .isEqualTo(ErrorCode.INVALID_CURSOR);
+        }
+    }
+
+    @Test
     void timestampUuidCursorRoundTripAndNaiveTimestampRejection() {
         OffsetDateTime ts = OffsetDateTime.of(2026, 11, 22, 3, 0, 0, 0, ZoneOffset.UTC);
         UUID id = UUID.fromString("123e4567-e89b-12d3-a456-426614174000");

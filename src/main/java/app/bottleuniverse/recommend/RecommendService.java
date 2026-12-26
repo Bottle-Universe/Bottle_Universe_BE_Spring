@@ -59,6 +59,8 @@ public class RecommendService {
                         new RecommendDtos.RecommendedProductOut(
                                 rec.profile().productId(),
                                 rec.profile().name(),
+                                rec.profile().nameKo(),
+                                rec.profile().nameEn(),
                                 rec.profile().brand(),
                                 rec.profile().category(),
                                 rec.profile().imageUrl()

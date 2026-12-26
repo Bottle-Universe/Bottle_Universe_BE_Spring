@@ -36,8 +36,9 @@ public class DogamController {
             @RequestParam(name = "tasted_only", defaultValue = "false") boolean tastedOnly,
             @RequestParam(defaultValue = "20") @Min(1) @Max(50) int limit,
             @RequestParam(required = false) @Size(max = 2048) String cursor,
+            @RequestParam(required = false) String lang,
             @AuthenticationPrincipal AuthenticatedUser user
     ) {
-        return dogamService.listCountryProducts(iso, category, q, tastedOnly, limit, cursor, user);
+        return dogamService.listCountryProducts(iso, category, q, tastedOnly, limit, cursor, lang, user);
     }
 }

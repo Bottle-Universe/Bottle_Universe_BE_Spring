@@ -27,6 +27,8 @@ public final class ReviewDtos {
     public record ReviewProductOut(
             String id,
             String name,
+            String nameKo,
+            String nameEn,
             String category,
             @JsonProperty("is_active") boolean isActive
     ) {

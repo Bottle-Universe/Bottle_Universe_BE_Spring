@@ -20,6 +20,8 @@ public final class PersonalDtos {
     public record PersonalProductOut(
             String id,
             String name,
+            String nameKo,
+            String nameEn,
             String brand,
             String category,
             String country,

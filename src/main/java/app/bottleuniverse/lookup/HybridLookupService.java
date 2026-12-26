@@ -1,5 +1,6 @@
 package app.bottleuniverse.lookup;
 
+import app.bottleuniverse.catalog.ProductNameSearch;
 import app.bottleuniverse.common.error.ApiException;
 import app.bottleuniverse.common.error.ErrorCode;
 import app.bottleuniverse.infra.ai.PythonAiGateway;
@@ -21,15 +22,22 @@ import java.security.MessageDigest;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Function;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 /**
  * 16.8만 건 하이브리드 라벨 검색·매칭 서비스 (PostgreSQL GIN FTS + {@code search_tokens &&} +
@@ -46,6 +54,10 @@ public class HybridLookupService {
     public static final double THETA_HIGH = 0.62;
     public static final double THETA_LOW = 0.38;
     public static final double CONF_MIN = 0.5;
+    /** 사용자가 후보 중에서 고르게 하려고 {@link #THETA_HIGH}보다 낮게 둔다. */
+    private static final double DISPLAY_NAME_CANDIDATE_SCORE = 0.6;
+    private static final int MAX_TYPED_WORDS = 15;
+    private static final Pattern DIGITS = Pattern.compile("[0-9]+");
     private static final Set<String> ALLOWED_CATEGORIES = Set.of("위스키", "와인", "맥주", "사케");
     private static final Set<String> ALLOWED_WEB_ATTRIBUTE_KEYS = Set.of(
             "producer", "age", "vintage", "abv", "price_usd", "rarity", "web_confidence"
@@ -91,11 +103,18 @@ public class HybridLookupService {
 
     public Map<String, Object> lookup(LookupModels.LabelExtraction ex) {
         requireCatalogReady();
-        return lookupCatalogChecked(ex);
+        return toLookupResult(ex, withDisplayNameMatches(ex, rank(ex)));
     }
 
+    /** 라벨을 읽은 결과로 찾는다. 라벨에는 원어 이름이 적혀 있으므로 한글·영문 이름은 비교하지 않는다. */
     public Map<String, Object> lookupCatalogChecked(LookupModels.LabelExtraction ex) {
-        List<LookupModels.RankedCandidate> ranked = rank(ex);
+        return toLookupResult(ex, rank(ex));
+    }
+
+    private Map<String, Object> toLookupResult(
+            LookupModels.LabelExtraction ex,
+            List<LookupModels.RankedCandidate> ranked
+    ) {
         LookupModels.RankedCandidate top = ranked.isEmpty() ? null : ranked.get(0);
         double topScore = top != null ? top.score() : 0.0;
 
@@ -193,22 +212,28 @@ public class HybridLookupService {
                     .collect(Collectors.joining(" | "));
             String[] termArray = filteredTerms.toArray(String[]::new);
 
+            // 흔한 단어로 된 이름은 설명에 그 단어가 든 상품에 밀려, 그대로 적어도 후보에 들지 못할 때가 있다. (예: Big Juicy)
             List<String> ids = jdbcClient.sql("""
                     SELECT id
-                    FROM products
-                    WHERE is_active = true
-                      AND (search_doc @@ to_tsquery('simple', :query) OR search_tokens && :terms::text[])
-                      AND (:category::text IS NULL OR category = :category::text)
-                    ORDER BY (
-                        SELECT COUNT(*)
-                        FROM unnest(:terms::text[]) AS q(token)
-                        WHERE q.token = ANY(products.search_tokens)
-                    ) DESC, id ASC
-                    LIMIT :limit
+                    FROM (
+                        SELECT id, (
+                                   SELECT COUNT(*)
+                                   FROM unnest(:terms::text[]) AS q(token)
+                                   WHERE q.token = ANY(products.search_tokens)
+                               ) AS matched
+                        FROM products
+                        WHERE is_active = true
+                          AND (search_doc @@ to_tsquery('simple', :query) OR search_tokens && :terms::text[])
+                          AND (:category::text IS NULL OR category = :category::text)
+                        ORDER BY lower(name) = lower(:typed::text) DESC, matched DESC, id ASC
+                        LIMIT :limit
+                    ) AS candidates
+                    ORDER BY matched DESC, id ASC
                     """)
                     .param("query", tsQuery)
                     .param("terms", termArray)
                     .param("category", (ex.category() != null && !ex.category().isBlank()) ? ex.category() : null)
+                    .param("typed", ex.isTypedSearch() ? ex.producer().strip() : null)
                     .param("limit", LookupMatcher.DEFAULT_CAND_LIMIT)
                     .query(String.class)
                     .list();
@@ -217,25 +242,7 @@ public class HybridLookupService {
                 return List.of();
             }
 
-            // Filter product_flavors strictly by currently active flavor_models version
-            List<LookupModels.CatalogProductRecord> fetched = jdbcClient.sql("""
-                    SELECT p.id, p.name, p.brand, p.category, p.variety, p.abv,
-                           p.country, p.region, p.description, p.attributes::text AS attributes_json, p.source,
-                           pf.x, pf.y, pf.z, pf.scores::text AS pf_scores, pf.coverage AS pf_coverage
-                    FROM products p
-                    LEFT JOIN product_flavors pf
-                      ON pf.product_id = p.id
-                     AND pf.model_version = (SELECT version FROM flavor_models WHERE is_active = true LIMIT 1)
-                    WHERE p.id IN (:ids)
-                    """)
-                    .param("ids", ids)
-                    .query((rs, rowNum) -> mapProductRow(rs))
-                    .list();
-
-            Map<String, LookupModels.CatalogProductRecord> byId = new HashMap<>(fetched.size() * 2);
-            for (LookupModels.CatalogProductRecord p : fetched) {
-                byId.put(p.id(), p);
-            }
+            Map<String, LookupModels.CatalogProductRecord> byId = fetchProducts(ids);
             List<LookupModels.CatalogProductRecord> orderedProducts = new ArrayList<>(ids.size());
             Set<String> neededTokens = new TreeSet<>();
             if (!qd.isEmpty()) {
@@ -261,8 +268,304 @@ public class HybridLookupService {
                     .orElse(null);
 
             LookupMatcher matcher = new LookupMatcher(orderedProducts, corpusSize, frequencies);
-            return matcher.rank(ex);
+            return mergeLinkedDuplicates(matcher.rank(ex));
         });
+    }
+
+    /** 출처만 다른 같은 상품({@code product_groups})은 하나만 남긴다. */
+    private List<LookupModels.RankedCandidate> mergeLinkedDuplicates(List<LookupModels.RankedCandidate> ranked) {
+        Map<String, LookupModels.CatalogProductRecord> byId = new HashMap<>();
+        ranked.forEach(candidate -> byId.put(candidate.product().id(), candidate.product()));
+        Map<String, String> keptIds = findKeptIds(ranked.stream().map(candidate -> candidate.product().id()).toList());
+        List<String> notRanked = keptIds.values().stream().filter(id -> !byId.containsKey(id)).toList();
+        if (!notRanked.isEmpty()) {
+            byId.putAll(fetchProducts(notRanked));
+        }
+        return distinctBy(ranked.stream().map(candidate -> {
+            String id = candidate.product().id();
+            return new LookupModels.RankedCandidate(
+                    byId.get(keptIds.getOrDefault(id, id)), candidate.score(), candidate.why());
+        }), candidate -> candidate.product().id());
+    }
+
+    /**
+     * 같은 상품 묶음에서 대신 내보낼 상품. 묶음에서 먼저 등록한 상품을, 함께 등록했으면 {@code ids}에서 앞에 있는 상품을 고른다.
+     *
+     * <p>나중에 넣은 같은 상품이 이미 쓰던 ID를 밀어내면, 같은 병을 다시 찾았을 때 사용자의 기록이 둘로 나뉜다.
+     * 추천에 쓰는 묶음의 대표({@code group_id})는 향미 평가가 많은 상품이라 이것과 다를 수 있다.</p>
+     */
+    private Map<String, String> findKeptIds(List<String> ids) {
+        Map<String, String> keptIds = new HashMap<>();
+        jdbcClient.sql("""
+                SELECT DISTINCT ON (g.product_id) g.product_id, p.id AS kept_id
+                FROM product_groups g
+                JOIN product_groups linked ON linked.group_id = g.group_id
+                JOIN products p ON p.id = linked.product_id
+                WHERE g.product_id = ANY (:ids::text[]) AND p.is_active = true
+                ORDER BY g.product_id, p.created_at, array_position(:ids::text[], p.id), p.id = g.group_id DESC, p.id
+                """)
+                .param("ids", ids.toArray(String[]::new))
+                .query(rs -> {
+                    keptIds.put(rs.getString("product_id"), rs.getString("kept_id"));
+                });
+        return keptIds;
+    }
+
+    /**
+     * 사용자가 직접 입력한 검색어를 한글·영문 이름과도 비교한다. (예: 닷사이, 맥캘란 더블 캐스크)
+     *
+     * <p>원어 이름으로 찾은 상품은 달리 맞는 이름이 없을 때 확정한다. 일부만 적으면 여러 상품에 똑같이 맞을 수 있다.
+     * (예: johnnie walker blue) 이름 전체를 적었으면 이름이 같지만 다른 상품({@link #hasDifferentProducts})이 있을 때만,
+     * 와인·맥주처럼 이름을 아직 붙이지 않은 상품은 이름 전체가 맞는 상품이 따로 있을 때만 확정하지 않는다.
+     * 한글·영문 이름으로 찾은 상품은 이름 전체가 같고 달리 맞는 상품이 없을 때만 확정한다.
+     * 나머지는 입력을 더 많이 설명하는 쪽을 앞에 놓아 사용자가 고르게 한다.</p>
+     */
+    private List<LookupModels.RankedCandidate> withDisplayNameMatches(
+            LookupModels.LabelExtraction ex,
+            List<LookupModels.RankedCandidate> byScore
+    ) {
+        if (!ex.isTypedSearch()) {
+            return byScore;
+        }
+        // 점수는 설명까지 비교해 매기므로, 이름을 그대로 적어도 빈티지나 등급이 다른 상품이 더 높을 수 있다.
+        List<LookupModels.RankedCandidate> ranked = byScore.stream()
+                .sorted(Comparator.comparing(candidate -> !isWholeName(candidate.product(), ex.producer())))
+                .toList();
+        LookupModels.CatalogProductRecord found = !ranked.isEmpty() && ranked.get(0).score() >= THETA_HIGH
+                ? ranked.get(0).product()
+                : null;
+        List<String> words = ProductNameSearch.words(ex.producer());
+        if (words.isEmpty() || words.size() > MAX_TYPED_WORDS) {
+            return ranked;
+        }
+        List<DisplayNameMatch> containing = toMatches(findNamesContaining(words), found, ex.producer());
+        if (found != null && isWholeName(found, ex.producer())) {
+            List<LookupModels.RankedCandidate> sameNamed = distinctStrengths(mergeLinkedDuplicates(Stream.concat(
+                            ranked.stream()
+                                    .map(LookupModels.RankedCandidate::product)
+                                    .filter(product -> isWholeName(product, ex.producer())),
+                            containing.stream().filter(DisplayNameMatch::isWhole).map(DisplayNameMatch::product))
+                    .map(HybridLookupService::displayNameCandidate)
+                    .toList()));
+            return hasDifferentProducts(sameNamed) ? sameNamed : ranked;
+        }
+        if (found != null && containing.stream()
+                .filter(match -> !match.product().id().equals(found.id()))
+                .noneMatch(match -> match.isWhole() || found.hasDisplayName())) {
+            return ranked;
+        }
+        List<DisplayNameMatch> matches = containing.isEmpty()
+                ? toMatches(findNamesStartingInput(words), found, ex.producer())
+                : containing;
+        if (matches.isEmpty()) {
+            return ranked;
+        }
+
+        // 단어가 모두 맞는 이름을 찾았으면, 이름을 아직 붙이지 않은 상품 중 똑같이 모두 맞는 것만 함께 보여 준다.
+        List<LookupModels.RankedCandidate> others = ranked.stream()
+                .filter(candidate -> candidate.score() >= THETA_LOW)
+                .filter(candidate -> containing.isEmpty() || (!candidate.product().hasDisplayName()
+                        && typedShareIn(candidate.product(), ex.producer()) == 1))
+                .toList();
+        List<LookupModels.RankedCandidate> named = matches.stream()
+                .map(match -> displayNameCandidate(match.product()))
+                .toList();
+        boolean namedFirst = others.isEmpty()
+                || matches.get(0).typedShare() >= typedShareIn(others.get(0).product(), ex.producer());
+        List<LookupModels.RankedCandidate> candidates = mergeLinkedDuplicates(Stream.concat(
+                (namedFirst ? named : others).stream(),
+                (namedFirst ? others : named).stream()).toList());
+        if (candidates.size() == 1 && matches.get(0).isWhole()) {
+            LookupModels.RankedCandidate only = candidates.get(0);
+            return List.of(new LookupModels.RankedCandidate(only.product(), 1.0, only.why()));
+        }
+        return candidates;
+    }
+
+    private static LookupModels.RankedCandidate displayNameCandidate(LookupModels.CatalogProductRecord product) {
+        return new LookupModels.RankedCandidate(
+                product, DISPLAY_NAME_CANDIDATE_SCORE, Map.of("display_name", "match"));
+    }
+
+    /**
+     * 이름이 같은 상품 중에 주종이나 도수가 다른 것이 있는지.
+     * 도수를 모르면 출처만 다른 같은 상품일 때가 많으므로 다르다고 보지 않는다.
+     */
+    private static boolean hasDifferentProducts(List<LookupModels.RankedCandidate> sameNamed) {
+        List<LookupModels.CatalogProductRecord> products =
+                sameNamed.stream().map(LookupModels.RankedCandidate::product).toList();
+        return products.stream().map(LookupModels.CatalogProductRecord::category).distinct().count() > 1
+                || products.stream().map(LookupModels.CatalogProductRecord::abv)
+                        .filter(Objects::nonNull).distinct().count() > 1;
+    }
+
+    /** 이름이 같은 상품을 주종과 도수마다 앞의 것 하나만 남긴다. 화면에 나오는 셋 안에 다른 도수가 들어가게 한다. */
+    private static List<LookupModels.RankedCandidate> distinctStrengths(List<LookupModels.RankedCandidate> sameNamed) {
+        return distinctBy(sameNamed.stream(),
+                candidate -> Arrays.asList(candidate.product().category(), candidate.product().abv()));
+    }
+
+    /** {@code key}가 같으면 앞의 것만 남긴다. */
+    private static List<LookupModels.RankedCandidate> distinctBy(
+            Stream<LookupModels.RankedCandidate> candidates,
+            Function<LookupModels.RankedCandidate, Object> key
+    ) {
+        return List.copyOf(candidates
+                .collect(Collectors.toMap(key, candidate -> candidate, (first, second) -> first, LinkedHashMap::new))
+                .values());
+    }
+
+    /**
+     * 이름으로 찾은 상품을 읽는다. 같은 상품 묶음이면 라벨로 찾을 때처럼 하나로 정한다.
+     *
+     * @param found 원어 이름으로 찾은 상품. 같은 묶음이면 이것을 남긴다. 없으면 {@code null}
+     */
+    private List<DisplayNameMatch> toMatches(
+            List<FoundName> names,
+            LookupModels.CatalogProductRecord found,
+            String typed
+    ) {
+        if (names.isEmpty()) {
+            return List.of();
+        }
+        Map<String, String> keptIds = findKeptIds(Stream.concat(
+                Stream.ofNullable(found).map(LookupModels.CatalogProductRecord::id),
+                names.stream().map(FoundName::id)).toList());
+        Map<String, LookupModels.CatalogProductRecord> byId = fetchProducts(names.stream()
+                .map(name -> keptIds.getOrDefault(name.id(), name.id()))
+                .toList());
+        return names.stream()
+                .map(name -> {
+                    LookupModels.CatalogProductRecord product = byId.get(keptIds.getOrDefault(name.id(), name.id()));
+                    return new DisplayNameMatch(
+                            product, name.isWhole() || isWholeName(product, typed), name.typedShare());
+                })
+                .toList();
+    }
+
+    /**
+     * 입력한 단어가 모두 들어 있는 이름. 이름 전체가 같은 것, 입력이 그대로 이어진 것, 짧은 것 순서다.
+     * 화면에는 셋까지 나오지만, 이름이 같고 도수가 다른 상품을 놓치지 않게 더 읽는다.
+     *
+     * <p>숫자는 통째로 맞아야 한다. ("맥캘란 18"은 "맥캘란 1841 레플리카"가, "글렌피딕 5년"은 "글렌피딕 15년"이 아니다)
+     * 출처만 다른 같은 상품({@code product_groups})은 하나만 돌려준다.</p>
+     */
+    private List<FoundName> findNamesContaining(List<String> words) {
+        Map<String, Object> params = new HashMap<>();
+        String containsEvery = ProductNameSearch.containsEvery(words, params);
+        params.put("typed", String.join(" ", words));
+        params.put("numbers", words.stream()
+                .flatMap(word -> DIGITS.matcher(word).results())
+                .map(number -> "(?<![0-9])" + number.group() + "(?![0-9])")
+                .toArray(String[]::new));
+        return jdbcClient.sql("""
+                SELECT id, is_whole, 1.0 AS typed_share
+                FROM (
+                    SELECT DISTINCT ON (COALESCE(g.group_id, p.id))
+                           p.id,
+                           COALESCE(p.name_ko, p.name_en) COLLATE "C" AS display_name,
+                           typed.key = ANY (string_to_array(p.name_search, ' ')) AS is_whole,
+                           p.name_search LIKE '%%' || typed.key || '%%' AS is_phrase
+                    FROM products p
+                    CROSS JOIN (SELECT product_name_key(:typed) AS key) AS typed
+                    LEFT JOIN product_groups g ON g.product_id = p.id
+                    WHERE p.is_active = true
+                      AND normalize(concat_ws(' ', p.name_ko, p.name_en, array_to_string(p.name_aliases, ' ')), NFKC)
+                          ~ ALL (:numbers::text[])
+                      AND %s
+                    ORDER BY COALESCE(g.group_id, p.id), is_whole DESC, p.id = g.group_id DESC, p.id
+                ) AS matched
+                ORDER BY is_whole DESC, is_phrase DESC, length(display_name), display_name, id
+                LIMIT 10
+                """.formatted(containsEvery))
+                .params(params)
+                .query(HybridLookupService::mapFoundName)
+                .list();
+    }
+
+    /**
+     * 입력의 앞부분과 이름이 같은 상품 중 가장 길게 맞는 것. 길이가 같으면 모두 돌려준다.
+     *
+     * <p>이름 뒤에 등급이나 숫자를 붙여 적는 일이 많다. (예: 닷사이 23)</p>
+     */
+    private List<FoundName> findNamesStartingInput(List<String> words) {
+        String[] prefixes = IntStream.range(1, words.size())
+                .mapToObj(count -> String.join(" ", words.subList(0, count)))
+                .toArray(String[]::new);
+        // 같은 이름은 = ANY로 가리고, LIKE는 상품을 모두 읽지 않고 ix_products_name_search_trgm에서 찾게 한다.
+        List<FoundName> names = jdbcClient.sql("""
+                WITH typed AS MATERIALIZED (
+                    SELECT product_name_key(prefix) AS key FROM unnest(:prefixes::text[]) AS prefix
+                )
+                SELECT DISTINCT ON (typed_share, COALESCE(g.group_id, p.id))
+                       p.id, false AS is_whole,
+                       length(typed.key) / length(product_name_key(:typed))::float8 AS typed_share
+                FROM typed
+                JOIN products p ON p.name_search LIKE '%' || typed.key || '%'
+                               AND typed.key = ANY (string_to_array(p.name_search, ' '))
+                LEFT JOIN product_groups g ON g.product_id = p.id
+                WHERE p.is_active = true
+                  AND length(typed.key) >= 2
+                ORDER BY typed_share DESC, COALESCE(g.group_id, p.id), p.id = g.group_id DESC, p.id
+                """)
+                .param("prefixes", prefixes)
+                .param("typed", String.join(" ", words))
+                .query(HybridLookupService::mapFoundName)
+                .list();
+        return names.stream()
+                .filter(name -> name.typedShare() == names.get(0).typedShare())
+                .toList();
+    }
+
+    private static FoundName mapFoundName(ResultSet rs, int rowNum) throws SQLException {
+        return new FoundName(rs.getString("id"), rs.getBoolean("is_whole"), rs.getDouble("typed_share"));
+    }
+
+    /** 이름 전체를 적었는지. 숙성 연수의 단위는 흔히 빼고 적으므로 비교하지 않는다. (macallan 12 = Macallan 12 Year Old) */
+    private static boolean isWholeName(LookupModels.CatalogProductRecord product, String typed) {
+        return Stream.of(product.name(), product.nameKo(), product.nameEn())
+                .filter(Objects::nonNull)
+                .map(HybridLookupService::withoutAgeUnit)
+                .anyMatch(withoutAgeUnit(typed)::equals);
+    }
+
+    private static String withoutAgeUnit(String name) {
+        return TextNormalizer.normText(name).replaceAll("(?<=[0-9]) ?(년|years? old)", "");
+    }
+
+    /** 입력한 글자 중 상품의 원어 이름에 들어 있는 비율. */
+    private static double typedShareIn(LookupModels.CatalogProductRecord product, String typed) {
+        Set<String> nameTokens = Set.copyOf(TextNormalizer.tokens(product.matchKey()));
+        List<String> typedTokens = TextNormalizer.tokens(typed);
+        int found = typedTokens.stream().filter(nameTokens::contains).mapToInt(String::length).sum();
+        return found / (double) Math.max(1, typedTokens.stream().mapToInt(String::length).sum());
+    }
+
+    /** @param typedShare 입력한 글자 중 이름과 맞은 비율 */
+    private record FoundName(String id, boolean isWhole, double typedShare) {
+    }
+
+    private record DisplayNameMatch(LookupModels.CatalogProductRecord product, boolean isWhole, double typedShare) {
+    }
+
+    private Map<String, LookupModels.CatalogProductRecord> fetchProducts(List<String> ids) {
+        Map<String, LookupModels.CatalogProductRecord> byId = new HashMap<>(ids.size() * 2);
+        // Filter product_flavors strictly by currently active flavor_models version
+        jdbcClient.sql("""
+                SELECT p.id, p.name, p.name_ko, p.name_en, p.brand, p.category, p.variety, p.abv,
+                       p.country, p.region, p.description, p.attributes::text AS attributes_json, p.source,
+                       pf.x, pf.y, pf.z, pf.scores::text AS pf_scores, pf.coverage AS pf_coverage
+                FROM products p
+                LEFT JOIN product_flavors pf
+                  ON pf.product_id = p.id
+                 AND pf.model_version = (SELECT version FROM flavor_models WHERE is_active = true LIMIT 1)
+                WHERE p.id IN (:ids)
+                """)
+                .param("ids", ids)
+                .query((rs, rowNum) -> mapProductRow(rs))
+                .list()
+                .forEach(product -> byId.put(product.id(), product));
+        return byId;
     }
 
     /**
@@ -463,7 +766,9 @@ public class HybridLookupService {
                 nullToEmpty(rs.getString("description")),
                 parseObject(rs.getString("attributes_json")),
                 nullToEmpty(rs.getString("source")),
-                pf
+                pf,
+                rs.getString("name_ko"),
+                rs.getString("name_en")
         );
     }
 

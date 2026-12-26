@@ -5,6 +5,8 @@ import jakarta.validation.constraints.NotNull;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.stream.Stream;
 
 public final class LookupModels {
 
@@ -23,6 +25,12 @@ public final class LookupModels {
             String country,
             Double confidence
     ) {
+        /** 앱의 이름 검색은 검색어를 {@code producer} 하나에만 담아 보낸다. */
+        public boolean isTypedSearch() {
+            return producer != null && !producer.isBlank()
+                    && Stream.of(brand, expression, age, cask, vintage, category, country).allMatch(Objects::isNull);
+        }
+
         public String queryKey() {
             Integer normAge = TextNormalizer.normAge(age);
             Integer normVintage = TextNormalizer.normAge(vintage);
@@ -82,8 +90,33 @@ public final class LookupModels {
             String description,
             Map<String, Object> attributes,
             String source,
-            PrecomputedFlavor precomputedFlavor
+            PrecomputedFlavor precomputedFlavor,
+            String nameKo,
+            String nameEn
     ) {
+        /** 한글·영문 이름이 없는 상품(웹에서 찾은 상품 등). */
+        public CatalogProductRecord(
+                String id,
+                String name,
+                String brand,
+                String category,
+                String variety,
+                Double abv,
+                String country,
+                String region,
+                String description,
+                Map<String, Object> attributes,
+                String source,
+                PrecomputedFlavor precomputedFlavor
+        ) {
+            this(id, name, brand, category, variety, abv, country, region, description, attributes, source,
+                    precomputedFlavor, null, null);
+        }
+
+        public boolean hasDisplayName() {
+            return nameKo != null || nameEn != null;
+        }
+
         public String matchKey() {
             Map<String, Object> a = attributes != null ? attributes : Map.of();
             String joined = String.join(" ",
@@ -119,6 +152,8 @@ public final class LookupModels {
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("id", id);
             out.put("name", name);
+            out.put("name_ko", nameKo);
+            out.put("name_en", nameEn);
             out.put("category", category);
             out.put("variety", nullToEmpty(variety));
             out.put("country", nullToEmpty(country));

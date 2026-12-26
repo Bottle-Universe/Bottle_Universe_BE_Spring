@@ -210,7 +210,20 @@ case "$1" in
 esac
 EOF
 
-  chmod +x "$case_dir/bin/aws" "$case_dir/bin/git" "$case_dir/bin/docker"
+  # Runs the command without a limit. MOCK_HANG_EXEC_NEW pretends that the command never ended.
+  cat > "$case_dir/bin/timeout" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == "-k" ]] && shift 2
+echo "timeout $*" >> "$MOCK_STATE/calls.log"
+shift
+if [[ "${MOCK_HANG_EXEC_NEW:-0}" == "1" && "$*" == "docker exec cid-new-spring "* ]]; then
+  exit 124
+fi
+exec "$@"
+EOF
+
+  chmod +x "$case_dir/bin/aws" "$case_dir/bin/git" "$case_dir/bin/docker" "$case_dir/bin/timeout"
 }
 
 run_case() {
@@ -227,7 +240,7 @@ run_case() {
     RELEASE_DIR="$case_dir/etc" \
     GIT_USER="-" \
     ROLLOUT_WAIT_TIMEOUT="10" \
-    HEALTH_WAIT_TIMEOUT="1" \
+    HEALTH_WAIT_TIMEOUT="2" \
     MOCK_STATE="$case_dir/state" \
     MOCK_OLD_SHA="$OLD_SHA" \
     MOCK_NEW_SHA="$deploy_sha" \
@@ -241,7 +254,7 @@ setup_fixture "$c1"
 run_case "$c1" || fail "case1 happy path should succeed"
 assert_eq "$NEW_SHA" "$(cat "$c1/state/git_head")" "case1 git_head"
 assert_file_contains "$c1/etc/release.env" "IMAGE_TAG=$NEW_SHA" "case1 release.env"
-assert_file_contains "$c1/state/calls.log" "docker exec cid-new-spring curl -fsS --max-time 10 http://127.0.0.1:8000/health" "case1 health pinned to new cid"
+assert_file_contains "$c1/state/calls.log" "timeout 15 docker exec cid-new-spring curl -fsS --max-time 10 http://127.0.0.1:8000/health" "case1 health pinned to new cid"
 
 # 2. Caddy validate fails on new release (old spring-core is still healthy!) -> must fail & roll back
 c2="$TMP_ROOT/case2"
@@ -367,4 +380,13 @@ assert_eq "$OLD_SHA" "$(cat "$c13/state/git_head")" "case13 rolled back git_head
 assert_file_contains "$c13/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case13 release.env untouched"
 assert_file_contains "$c13/stderr.log" "no answer" "case13 reason logged"
 
-echo "PASS: all 13 rollout-aws.sh scenarios succeeded"
+# 14. docker exec itself hangs for the new release -> must fail & roll back
+c14="$TMP_ROOT/case14"
+setup_fixture "$c14"
+rc=0
+run_case "$c14" MOCK_HANG_EXEC_NEW=1 || rc=$?
+assert_eq "1" "$rc" "case14 exit code"
+assert_file_contains "$c14/etc/release.env" "IMAGE_TAG=$OLD_SHA" "case14 release.env untouched"
+assert_file_contains "$c14/stderr.log" "Rollback to $OLD_SHA succeeded" "case14 rollback logged"
+
+echo "PASS: all 14 rollout-aws.sh scenarios succeeded"

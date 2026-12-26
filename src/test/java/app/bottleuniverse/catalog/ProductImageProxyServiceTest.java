@@ -142,7 +142,9 @@ class ProductImageProxyServiceTest {
         });
         server.start();
 
-        var fetcher = new ProductImageProxyService.HttpUpstreamImageFetcher(
+        // The first request on a cold JVM can take longer than 300ms, so only the trickle case uses the short deadline
+        var fetcher = new ProductImageProxyService.HttpUpstreamImageFetcher();
+        var impatientFetcher = new ProductImageProxyService.HttpUpstreamImageFetcher(
                 1_000, 1_000, Duration.ofMillis(300).toNanos()
         );
 
@@ -162,7 +164,7 @@ class ProductImageProxyServiceTest {
         // 6. Chunked > 2MB without Content-Length rejected
         assertImageUnavailable(() -> fetcher.fetch(base + "/too-big-chunked"));
         // 7. Trickle response exceeding total wall-clock deadline rejected
-        assertImageUnavailable(() -> fetcher.fetch(base + "/trickle"));
+        assertImageUnavailable(() -> impatientFetcher.fetch(base + "/trickle"));
     }
 
     private void assertImageUnavailable(Runnable action) {

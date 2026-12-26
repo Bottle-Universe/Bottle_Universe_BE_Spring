@@ -4,10 +4,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.NestedExceptionUtils;
+import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
 import javax.sql.DataSource;
+import java.sql.ResultSet;
+import java.sql.Statement;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -26,15 +29,18 @@ class CatalogSize {
 
     private static final Logger log = LoggerFactory.getLogger(CatalogSize.class);
     private static final String COUNT = "SELECT COUNT(*) FROM products WHERE is_active = true";
-    private static final int COUNT_TIMEOUT_SECONDS = 30;
+    private static final Duration COUNT_TIMEOUT = Duration.ofSeconds(30);
 
-    /** 센 지 이만큼 지나면 다시 센다. DB가 끊긴 것도 이만큼 늦게 알 수 있다. */
+    /** 센 지 이만큼 지나면 다시 센다. */
     private static final Duration FRESH_FOR = Duration.ofMinutes(1);
-    /** 돌려줄 값이 없거나 지난번에 실패했을 때만 이만큼 기다린다. AI 서비스 확인(1초)까지 더해 5초를 넘지 않는다. */
+    /** 다시 세는 동안에도 이만큼까지만 지난 값을 돌려준다. */
+    private static final Duration USABLE_FOR = Duration.ofMinutes(5);
+    /** 돌려줄 값이 없을 때만 이만큼 기다린다. AI 서비스 확인(1초)까지 더해 5초를 넘지 않는다. */
     private static final Duration LONGEST_WAIT = Duration.ofSeconds(3);
 
     private final LongSupplier counter;
     private final Duration freshFor;
+    private final Duration usableFor;
     private final Duration longestWait;
 
     private volatile Size last;
@@ -42,12 +48,13 @@ class CatalogSize {
 
     @Autowired
     CatalogSize(DataSource dataSource) {
-        this(counterOf(dataSource), FRESH_FOR, LONGEST_WAIT);
+        this(counterOf(dataSource, COUNT_TIMEOUT), FRESH_FOR, USABLE_FOR, LONGEST_WAIT);
     }
 
-    CatalogSize(LongSupplier counter, Duration freshFor, Duration longestWait) {
+    CatalogSize(LongSupplier counter, Duration freshFor, Duration usableFor, Duration longestWait) {
         this.counter = counter;
         this.freshFor = freshFor;
+        this.usableFor = usableFor;
         this.longestWait = longestWait;
     }
 
@@ -57,29 +64,32 @@ class CatalogSize {
      */
     record Size(long count, String error, long countedAtNanos) {
 
-        boolean isUsable() {
-            return error == null;
+        private static Size failed(String error) {
+            return new Size(0L, error, System.nanoTime());
+        }
+
+        private boolean isUsableFor(Duration age) {
+            return error == null && System.nanoTime() - countedAtNanos < age.toNanos();
         }
     }
 
     Size current() {
         Size known = last;
-        boolean usable = known != null && known.isUsable();
-        if (usable && System.nanoTime() - known.countedAtNanos() < freshFor.toNanos()) {
+        if (known != null && known.isUsableFor(freshFor)) {
             return known;
         }
         CompletableFuture<Size> next = recount();
-        if (usable) {
+        if (known != null && known.isUsableFor(usableFor)) {
             return known;
         }
         try {
             return next.get(longestWait.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException ex) {
-            // DB에 연결되지 않은 것과 구분한다. 배포 스크립트는 catalog_unavailable이면 이전 버전으로 되돌린다.
-            return known != null ? known : new Size(0L, "catalog_counting", System.nanoTime());
+            // DB에 연결되지 않은 것(catalog_unavailable)과 구분한다. 배포 스크립트는 이 값이면 조금 더 기다린다.
+            return known != null && known.error() != null ? known : Size.failed("catalog_counting");
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-            return new Size(0L, "catalog_counting", System.nanoTime());
+            return Size.failed("catalog_counting");
         } catch (ExecutionException ex) {
             throw new IllegalStateException(ex.getCause());
         }
@@ -100,18 +110,27 @@ class CatalogSize {
             counted = new Size(count, count == 0L ? "catalog_empty" : null, System.nanoTime());
         } catch (RuntimeException ex) {
             log.warn("Catalog health check failed: {}", NestedExceptionUtils.getMostSpecificCause(ex).getMessage());
-            counted = new Size(0L, "catalog_unavailable", System.nanoTime());
+            counted = Size.failed("catalog_unavailable");
         }
         last = counted;
         return counted;
     }
 
-    private static LongSupplier counterOf(DataSource dataSource) {
+    /** {@code timeout} 안에 세지 못하면 실패하는 조회. */
+    static LongSupplier counterOf(DataSource dataSource, Duration timeout) {
         JdbcTemplate jdbc = new JdbcTemplate(dataSource);
-        jdbc.setQueryTimeout(COUNT_TIMEOUT_SECONDS);
-        return () -> {
-            Long count = jdbc.queryForObject(COUNT, Long.class);
-            return count != null ? count : 0L;
+        ConnectionCallback<Long> count = connection -> {
+            // 조회 제한 시간은 DB가 답해야 끝난다. 연결이 응답 없이 멈추면 읽기를 끊어야 다음에 다시 셀 수 있다.
+            // 연결을 풀에 돌려주면 HikariCP가 원래 값으로 되돌린다.
+            connection.setNetworkTimeout(Runnable::run, Math.toIntExact(timeout.plusSeconds(1).toMillis()));
+            try (Statement statement = connection.createStatement()) {
+                statement.setQueryTimeout(Math.toIntExact(timeout.toSeconds()));
+                try (ResultSet rows = statement.executeQuery(COUNT)) {
+                    rows.next();
+                    return rows.getLong(1);
+                }
+            }
         };
+        return () -> jdbc.execute(count);
     }
 }

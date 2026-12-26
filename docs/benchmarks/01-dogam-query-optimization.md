@@ -85,5 +85,5 @@
 
 ## 5. 한계점 및 후속 계획
 
-- `q` 검색어 길이가 1~2글자이거나 매우 흔한 문자열(예: `"a"`, `"10"`)인 경우 `pg_trgm`의 선택도가 낮아져 `Bitmap Heap Scan` 대상 행이 늘어날 수 있다. 이 경우에도 `country_iso = :iso` 결합 조건이 국가 단위로 후보를 제한한다.
+- `q` 검색어 길이가 1~2글자이거나 매우 흔한 문자열(예: `"a"`, `"10"`)인 경우 `pg_trgm`의 선택도가 낮아져 `Bitmap Heap Scan` 대상 행이 늘어날 수 있다. 이 경우에도 `country_iso = :iso` 결합 조건이 국가 단위로 후보를 제한한다. 한글 한두 글자는 `V12`에서 따로 처리한다([작업 일지 6장](../logs/03-phase2-catalog-dogam-personal.md)).
 - Phase 4 통합 검증([03-end-to-end-load-and-chaos-test.md](./03-end-to-end-load-and-chaos-test.md))에서는 AI 장애 격리 및 비동기 워커 동시성 검증을 기록하며, 실운영 168k 전체 데이터셋 대상 k6 다중 VU 부하 시험은 스테이징 환경 컷오버 단계의 후속 검증 과제로 분리한다.

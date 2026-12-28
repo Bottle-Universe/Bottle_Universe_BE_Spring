@@ -54,6 +54,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * - AI 정상 200 미인식(null / low confidence) -> 200 MISS / LOW_CONFIDENCE + 이력 기록, 정상 인식 -> 200 HIT
  * - 잘못된 이미지(빈 값·공백·빈 data URL·디코딩 불가·비이미지 바이트) -> 422 validation_error, 비전 미호출, 이력 미기록, 서킷 미집계
  * - 빌드 5 JPEG(mime 미전달) 및 mime 불일치 시 실제 매직바이트 기반 형식 자동 판별 전달
+ * - 웹 검색이 실패하면 AI가 검색했을 수 있는 시간 초과만 횟수에 넣고, 나머지는 되돌려준다
  * - aiVision Bulkhead 포화 10회 시 서킷 OPEN 미전이, HALF_OPEN 상태에서 힌트 전용 /scan 10회 시 CLOSED 미전이 및 confidence=0.9 유지
  */
 class VisionScanFailureIntegrationTest extends PostgresRedisTestcontainersBase {
@@ -63,6 +64,7 @@ class VisionScanFailureIntegrationTest extends PostgresRedisTestcontainersBase {
     private static final AtomicInteger VISION_STATUS = new AtomicInteger(200);
     private static final AtomicReference<String> VISION_BODY = new AtomicReference<>("{}");
     private static final AtomicInteger VISION_CALL_COUNT = new AtomicInteger(0);
+    private static final AtomicInteger ENRICH_STATUS = new AtomicInteger(200);
     private static final AtomicReference<String> LAST_RECEIVED_MIME = new AtomicReference<>(null);
     private static final String INTERNAL_TOKEN = "vision-test-secret-token-777";
 
@@ -100,7 +102,7 @@ class VisionScanFailureIntegrationTest extends PostgresRedisTestcontainersBase {
             MOCK_AI_SERVER.createContext("/internal/v1/enrich", ex -> {
                 byte[] bytes = "{\"product\":null}".getBytes(StandardCharsets.UTF_8);
                 ex.getResponseHeaders().set("Content-Type", "application/json");
-                ex.sendResponseHeaders(200, bytes.length);
+                ex.sendResponseHeaders(ENRICH_STATUS.get(), bytes.length);
                 try (OutputStream os = ex.getResponseBody()) {
                     os.write(bytes);
                 }
@@ -158,6 +160,7 @@ class VisionScanFailureIntegrationTest extends PostgresRedisTestcontainersBase {
         circuitBreakerRegistry.getAllCircuitBreakers().forEach(CircuitBreaker::reset);
         VISION_CALL_COUNT.set(0);
         LAST_RECEIVED_MIME.set(null);
+        ENRICH_STATUS.set(200);
 
         User user = User.createSocialUser("vision-scan@gmail.com", "비전유저", "visionuser", null);
         userRepository.save(user);
@@ -173,6 +176,31 @@ class VisionScanFailureIntegrationTest extends PostgresRedisTestcontainersBase {
                      'lagavulin 16 islay', ARRAY['lagavulin','16','islay'], ARRAY['lagavulin','16','islay'])
                 """).update();
         jdbcClient.sql("REFRESH MATERIALIZED VIEW product_term_stats").update();
+    }
+
+    @Test
+    void webSearchThatNeverRanIsNotCounted() {
+        long left = searchWeb(200, null);
+
+        assertThat(searchWeb(502, "unavailable")).as("AI에 연결하지 못함").isEqualTo(left);
+        assertThat(searchWeb(504, "unavailable")).as("시간 초과: AI는 검색했을 수 있다").isEqualTo(left - 1);
+        assertThat(searchWeb(200, null)).as("찾아봤지만 없음").isEqualTo(left - 2);
+
+        circuitBreakerRegistry.circuitBreaker("aiEnrich").transitionToOpenState();
+        assertThat(searchWeb(200, "unavailable")).as("서킷이 열려 부르지 않음").isEqualTo(left - 2);
+    }
+
+    /** @return 검색하고 남은 횟수 */
+    private long searchWeb(int aiStatus, String expectedSkipped) {
+        ENRICH_STATUS.set(aiStatus);
+        HttpHeaders auth = new HttpHeaders();
+        auth.setBearerAuth(accessToken);
+        ResponseEntity<Map> resp = restTemplate.exchange("/lookup", HttpMethod.POST,
+                new HttpEntity<>(Map.of("producer", "Kilchoman Machir Bay", "web_search", true), auth), Map.class);
+        assertThat(resp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(resp.getBody().get("status")).isEqualTo("MISS");
+        assertThat(resp.getBody().get("web_skipped")).isEqualTo(expectedSkipped);
+        return ((Number) resp.getBody().get("web_searches_left")).longValue();
     }
 
     @Test

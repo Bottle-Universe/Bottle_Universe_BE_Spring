@@ -175,6 +175,7 @@ app:
     usage-limit:
       member-daily: ${AI_MEMBER_DAILY_LIMIT:50}
       guest-daily: ${AI_GUEST_DAILY_LIMIT:10}
+      web-search-monthly: ${AI_WEB_SEARCH_MONTHLY_LIMIT:10}
 
 # aiVision uses Java HttpClient with a 23s wall-clock deadline + cancellation (python-ai async vision enforces a 20s wall-clock deadline and concurrency cap); aiFlavor(8s), aiEnrich(45s > python 38s deadline), and aiReviewAnalysis(50s) use synchronous RestClient connect/read timeouts.
 resilience4j:

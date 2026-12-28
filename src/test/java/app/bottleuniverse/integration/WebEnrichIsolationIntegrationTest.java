@@ -28,7 +28,10 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -117,7 +120,7 @@ class WebEnrichIsolationIntegrationTest extends PostgresRedisTestcontainersBase 
         // 1. User A calls /lookup -> receives ephemeral ENRICHED response (Cache-Control: no-store, persisted=false)
         ResponseEntity<Map> respA = restTemplate.postForEntity(
                 "/lookup",
-                Map.of("producer", echoedInput, "expression", "Single Malt"),
+                Map.of("producer", echoedInput, "expression", "Single Malt", "web_search", true),
                 Map.class
         );
         assertThat(respA.getStatusCode()).isEqualTo(HttpStatus.OK);
@@ -132,7 +135,7 @@ class WebEnrichIsolationIntegrationTest extends PostgresRedisTestcontainersBase 
         // 2. Repeated lookup succeeds identically without any re-registration / DB conflict
         ResponseEntity<Map> respA2 = restTemplate.postForEntity(
                 "/lookup",
-                Map.of("producer", echoedInput, "expression", "Single Malt"),
+                Map.of("producer", echoedInput, "expression", "Single Malt", "web_search", true),
                 Map.class
         );
         assertThat(respA2.getStatusCode()).isEqualTo(HttpStatus.OK);
@@ -149,7 +152,7 @@ class WebEnrichIsolationIntegrationTest extends PostgresRedisTestcontainersBase 
         when(aiGateway.enrichProduct(any())).thenReturn(Optional.empty());
         ResponseEntity<Map> respB = restTemplate.postForEntity(
                 "/lookup",
-                Map.of("producer", echoedInput, "expression", "Single Malt"),
+                Map.of("producer", echoedInput, "expression", "Single Malt", "web_search", true),
                 Map.class
         );
         assertThat(respB.getStatusCode()).isEqualTo(HttpStatus.OK);
@@ -199,11 +202,12 @@ class WebEnrichIsolationIntegrationTest extends PostgresRedisTestcontainersBase 
                 Map.class);
         assertThat(reviewResp.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
 
-        // 6. Authenticated /scan returning ENRICHED saves scan history ONLY for User A with matched_product_id = NULL
+        // 6. Authenticated /scan of the same bottle does not search the web and saves scan history ONLY for User A
         when(aiGateway.extractLabel(any(), any(), any())).thenReturn(
                 new LookupModels.LabelExtraction(echoedInput, null, "Single Malt", null, 46.0, null, null, "위스키", null, 0.9)
         );
         when(aiGateway.enrichProduct(any())).thenReturn(Optional.of(echoedCandidate));
+        clearInvocations(aiGateway);
 
         HttpHeaders mpA = new HttpHeaders();
         mpA.setBearerAuth(userAToken);
@@ -216,11 +220,12 @@ class WebEnrichIsolationIntegrationTest extends PostgresRedisTestcontainersBase 
         assertThat(scanA.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(scanA.getHeaders().getCacheControl()).contains("no-store");
         assertThat(scanA.getBody().get("scan_id")).isNotNull();
-        assertThat(((Map<?, ?>) scanA.getBody().get("result")).get("status")).isEqualTo("ENRICHED");
+        assertThat(((Map<?, ?>) scanA.getBody().get("result")).get("status")).isEqualTo("MISS");
+        verify(aiGateway, never()).enrichProduct(any());
 
         // Shared products still untouched; scan_histories has 1 private row with matched_product_id IS NULL
         assertThat(jdbcClient.sql("SELECT count(*) FROM products").query(Long.class).single()).isEqualTo(1L);
-        assertThat(jdbcClient.sql("SELECT count(*) FROM scan_histories WHERE result_status = 'ENRICHED' AND matched_product_id IS NULL")
+        assertThat(jdbcClient.sql("SELECT count(*) FROM scan_histories WHERE result_status = 'MISS' AND matched_product_id IS NULL")
                 .query(Long.class).single()).isEqualTo(1L);
 
         // User B's scan history does NOT include User A's scan

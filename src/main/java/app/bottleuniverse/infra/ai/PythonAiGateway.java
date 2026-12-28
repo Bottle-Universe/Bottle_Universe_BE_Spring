@@ -87,8 +87,24 @@ public interface PythonAiGateway {
         }
     }
 
+    /** 웹에서 찾아보지 못했다. 찾아봤지만 없는 것({@link Optional#empty()})과 구분한다. */
+    class WebSearchFailedException extends RuntimeException {
+        private final boolean mayHaveCost;
+
+        public WebSearchFailedException(boolean mayHaveCost) {
+            super("web_search_failed");
+            this.mayHaveCost = mayHaveCost;
+        }
+
+        /** 답을 받지는 못했지만 AI가 검색해 비용이 들었을 수 있는지. */
+        public boolean mayHaveCost() {
+            return mayHaveCost;
+        }
+    }
+
     LookupModels.LabelExtraction extractLabel(byte[] imageBytes, String mime, Map<String, Object> hint);
 
+    /** @throws WebSearchFailedException 웹에서 찾아보지 못했을 때 */
     Optional<LookupModels.CatalogProductRecord> enrichProduct(LookupModels.LabelExtraction extraction);
 
     Map<String, Object> vectorizeFlavor(String text, String category);

@@ -29,3 +29,4 @@ app:
     usage-limit:
       member-daily: 1000000
       guest-daily: 1000000
+      web-search-monthly: 1000000

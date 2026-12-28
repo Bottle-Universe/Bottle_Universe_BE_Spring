@@ -187,7 +187,8 @@ public final class LookupModels {
             String cask,
             String vintage,
             String category,
-            String country
+            String country,
+            Boolean webSearch
     ) {
         public LabelExtraction toExtraction() {
             String resolvedProducer = (producer != null && !producer.isBlank()) ? producer : distillery;

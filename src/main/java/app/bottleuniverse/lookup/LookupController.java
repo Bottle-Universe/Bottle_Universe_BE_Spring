@@ -61,7 +61,10 @@ public class LookupController {
         LookupModels.LabelExtraction ex = request != null
                 ? request.toExtraction()
                 : new LookupModels.LabelExtraction(null, null, null, null, null, null, null, null, null, null);
-        return lookupService.lookup(ex, AiUsageLimiter.Caller.of(user, httpRequest));
+        AiUsageLimiter.Caller caller = AiUsageLimiter.Caller.of(user, httpRequest);
+        Map<String, Object> result = lookupService.lookup(ex, request != null ? request.webSearch() : null, caller);
+        putWebSearchesLeft(result, caller);
+        return result;
     }
 
     @PostMapping(value = "/scan", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -99,16 +102,7 @@ public class LookupController {
             useLabelScan(caller);
             ex = aiGateway.extractLabel(imageBytes, detectedMime, hint);
         }
-
-        Map<String, Object> result = lookupService.lookupCatalogChecked(ex, caller);
-        Map<String, Object> exMap = ex.toMap();
-        UUID scanId = scanHistoryService.recordScanSafely(user != null ? user.id() : null, exMap, result);
-
-        Map<String, Object> resp = new LinkedHashMap<>();
-        resp.put("extraction", exMap);
-        resp.put("result", result);
-        resp.put("scan_id", scanId);
-        return resp;
+        return scanResponse(ex, user, caller);
     }
 
     @PostMapping("/scan_base64")
@@ -130,7 +124,13 @@ public class LookupController {
         } catch (PythonAiGateway.VisionInvalidImageException invalidEx) {
             throw invalidImageException("image_base64", "invalid_image");
         }
-        Map<String, Object> result = lookupService.lookupCatalogChecked(ex, caller);
+        return scanResponse(ex, user, caller);
+    }
+
+    private Map<String, Object> scanResponse(
+            LookupModels.LabelExtraction ex, AuthenticatedUser user, AiUsageLimiter.Caller caller
+    ) {
+        Map<String, Object> result = lookupService.lookupCatalogChecked(ex);
         Map<String, Object> exMap = ex.toMap();
         UUID scanId = scanHistoryService.recordScanSafely(user != null ? user.id() : null, exMap, result);
 
@@ -138,7 +138,13 @@ public class LookupController {
         resp.put("extraction", exMap);
         resp.put("result", result);
         resp.put("scan_id", scanId);
+        putWebSearchesLeft(resp, caller);
         return resp;
+    }
+
+    /** 앱은 '웹에서 찾기' 버튼 옆에 이번 달에 남은 횟수를 보여준다. */
+    private void putWebSearchesLeft(Map<String, Object> response, AiUsageLimiter.Caller caller) {
+        response.put("web_searches_left", usageLimiter.left(AiUsageLimiter.Feature.WEB_SEARCH, caller));
     }
 
     private void useLabelScan(AiUsageLimiter.Caller caller) {
@@ -147,7 +153,7 @@ public class LookupController {
             case ALLOWED -> {
             }
             case LOGIN_REQUIRED -> throw new ApiException(ErrorCode.MISSING_ACCESS_TOKEN);
-            case DAILY_LIMIT_REACHED -> throw new RateLimitExceededException(decision.retryAfterSeconds());
+            case LIMIT_REACHED -> throw new RateLimitExceededException(decision.retryAfterSeconds());
         }
     }
 

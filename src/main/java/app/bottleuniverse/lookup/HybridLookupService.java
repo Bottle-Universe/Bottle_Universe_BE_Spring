@@ -105,20 +105,31 @@ public class HybridLookupService {
         }
     }
 
-    public Map<String, Object> lookup(LookupModels.LabelExtraction ex, AiUsageLimiter.Caller caller) {
+    /**
+     * 웹 검색은 비싸므로 사용자가 '웹에서 찾기'를 눌렀을 때({@code webSearch = true})만 한다.
+     * 도감에서 비슷한 술을 보고도 누른 것이므로 도감은 다시 찾지 않는다.
+     */
+    public Map<String, Object> lookup(
+            LookupModels.LabelExtraction ex, Boolean webSearch, AiUsageLimiter.Caller caller
+    ) {
         requireCatalogReady();
-        return toLookupResult(ex, withDisplayNameMatches(ex, rank(ex)), caller);
+        if (Boolean.TRUE.equals(webSearch)) {
+            return searchWeb(ex, caller);
+        }
+        Map<String, Object> result = toLookupResult(ex, withDisplayNameMatches(ex, rank(ex)));
+        // 1.2.0 빌드 13까지의 앱은 web_search를 보내지 않는다. 버튼을 누르면 라벨에서 읽은 값이 오고,
+        // 이름 하나만 온 것은 입력하는 동안 저절로 나간 검색이다.
+        boolean pressedInOldApp = webSearch == null && !ex.isTypedSearch();
+        return pressedInOldApp && "MISS".equals(result.get("status")) ? searchWeb(ex, caller) : result;
     }
 
     /** 라벨을 읽은 결과로 찾는다. 라벨에는 원어 이름이 적혀 있으므로 한글·영문 이름은 비교하지 않는다. */
-    public Map<String, Object> lookupCatalogChecked(LookupModels.LabelExtraction ex, AiUsageLimiter.Caller caller) {
-        return toLookupResult(ex, rank(ex), caller);
+    public Map<String, Object> lookupCatalogChecked(LookupModels.LabelExtraction ex) {
+        return toLookupResult(ex, rank(ex));
     }
 
-    private Map<String, Object> toLookupResult(
-            LookupModels.LabelExtraction ex,
-            List<LookupModels.RankedCandidate> ranked,
-            AiUsageLimiter.Caller caller
+    private static Map<String, Object> toLookupResult(
+            LookupModels.LabelExtraction ex, List<LookupModels.RankedCandidate> ranked
     ) {
         LookupModels.RankedCandidate top = ranked.isEmpty() ? null : ranked.get(0);
         double topScore = top != null ? top.score() : 0.0;
@@ -166,31 +177,48 @@ public class HybridLookupService {
             return out;
         }
 
-        // Lock-free Resilience4j-guarded web enrichment fallback.
-        // Request-scoped only: NEVER persisted to shared catalog tables (products, product_sources, product_term_stats).
-        AiUsageLimiter.Decision webSearch = usageLimiter.use(AiUsageLimiter.Feature.WEB_SEARCH, caller);
-        Optional<LookupModels.CatalogProductRecord> enriched =
-                webSearch.allowed() ? aiGateway.enrichProduct(ex) : Optional.empty();
-        if (enriched.isPresent()) {
-            LookupModels.CatalogProductRecord ephemeral = buildEphemeralWebProduct(enriched.get());
-            if (ephemeral != null) {
-                Map<String, Object> out = new LinkedHashMap<>();
-                out.put("status", "ENRICHED");
-                out.put("trust", "web_low");
-                out.put("persisted", false);
-                out.put("product", ephemeral.toPublicRecord());
-                return out;
-            }
-        }
-
         Map<String, Object> miss = new LinkedHashMap<>();
         miss.put("status", "MISS");
         miss.put("top_local_score", RecommendEngine.roundHalfEven(topScore, 3));
         miss.put("web_result", null);
-        if (!webSearch.allowed()) {
-            // 웹에서도 못 찾은 것과 찾아보지 않은 것을 앱이 구분해 안내할 수 있게 한다.
-            miss.put("web_skipped",
-                    webSearch.outcome() == AiUsageLimiter.Outcome.LOGIN_REQUIRED ? "login_required" : "daily_limit");
+        return miss;
+    }
+
+    /** 찾은 술은 요청한 사용자에게만 돌려주고 공용 카탈로그에는 저장하지 않는다. */
+    private Map<String, Object> searchWeb(LookupModels.LabelExtraction ex, AiUsageLimiter.Caller caller) {
+        AiUsageLimiter.Decision decision = usageLimiter.use(AiUsageLimiter.Feature.WEB_SEARCH, caller);
+        if (!decision.allowed()) {
+            return webMiss(decision.outcome() == AiUsageLimiter.Outcome.LOGIN_REQUIRED
+                    ? "login_required" : "monthly_limit");
+        }
+        Optional<LookupModels.CatalogProductRecord> found;
+        try {
+            found = aiGateway.enrichProduct(ex);
+        } catch (PythonAiGateway.WebSearchFailedException failed) {
+            if (!failed.mayHaveCost()) {
+                usageLimiter.giveBack(AiUsageLimiter.Feature.WEB_SEARCH, caller);
+            }
+            return webMiss("unavailable");
+        }
+        LookupModels.CatalogProductRecord ephemeral = found.map(this::buildEphemeralWebProduct).orElse(null);
+        if (ephemeral == null) {
+            return webMiss(null);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("status", "ENRICHED");
+        out.put("trust", "web_low");
+        out.put("persisted", false);
+        out.put("product", ephemeral.toPublicRecord());
+        return out;
+    }
+
+    /** @param skipped 웹에서 찾아보지 못한 이유. 찾아봤지만 없으면 {@code null}이며, 앱은 둘을 다르게 안내한다. */
+    private static Map<String, Object> webMiss(String skipped) {
+        Map<String, Object> miss = new LinkedHashMap<>();
+        miss.put("status", "MISS");
+        miss.put("web_result", null);
+        if (skipped != null) {
+            miss.put("web_skipped", skipped);
         }
         return miss;
     }

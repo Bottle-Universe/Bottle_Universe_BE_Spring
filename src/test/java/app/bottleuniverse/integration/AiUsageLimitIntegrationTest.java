@@ -28,6 +28,7 @@ import org.springframework.util.MultiValueMap;
 
 import java.time.Duration;
 import java.time.LocalDate;
+import java.time.YearMonth;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.Base64;
@@ -230,6 +231,8 @@ class AiUsageLimitIntegrationTest extends PostgresRedisTestcontainersBase {
         verify(aiGateway, never()).enrichProduct(any());
         assertThat(lookup(caller, Map.of("producer", "Kilchoman", "expression", "Machir Bay", "category", "위스키")))
                 .containsEntry("status", "ENRICHED");
+        assertThat(lookup(caller, Map.of("producer", "Kilchoman", "abv", 46.0)))
+                .containsEntry("status", "ENRICHED");
     }
 
     @Test
@@ -245,7 +248,7 @@ class AiUsageLimitIntegrationTest extends PostgresRedisTestcontainersBase {
                 .containsEntry("web_skipped", "monthly_limit")
                 .containsEntry("web_searches_left", 0);
         verify(aiGateway, times(WEB_MONTHLY)).enrichProduct(any());
-        assertThat(redis.getExpire("rl:ai:web-month:user:" + memberId))
+        assertThat(redis.getExpire("rl:ai:web:" + YearMonth.now(KOREA) + ":user:" + memberId))
                 .isCloseTo(secondsUntil(LocalDate.now(KOREA).plusMonths(1).withDayOfMonth(1)), within(5L));
 
         // 다 써도 도감에서 찾기와 스캔은 계속 된다.
@@ -267,10 +270,30 @@ class AiUsageLimitIntegrationTest extends PostgresRedisTestcontainersBase {
     }
 
     @Test
-    void givingBackAfterTheCountWasResetDoesNotStartACountThatNeverEnds() {
-        usageLimiter.giveBack(AiUsageLimiter.Feature.WEB_SEARCH, new AiUsageLimiter.Caller(true, "user-1"));
+    void givingBackLastMonthsUseLeavesThisMonthAlone() {
+        AiUsageLimiter.Caller caller = new AiUsageLimiter.Caller(true, "user-1");
+        String thisMonth = usageLimiter.use(AiUsageLimiter.Feature.WEB_SEARCH, caller).countedKey();
+        String lastMonth = thisMonth.replace(
+                YearMonth.now(KOREA).toString(), YearMonth.now(KOREA).minusMonths(1).toString());
 
-        assertThat(redis.keys("rl:ai:*")).isEmpty();
+        usageLimiter.giveBack(new AiUsageLimiter.Decision(AiUsageLimiter.Outcome.ALLOWED, 0, lastMonth));
+
+        assertThat(usageLimiter.left(AiUsageLimiter.Feature.WEB_SEARCH, caller)).isEqualTo(WEB_MONTHLY - 1);
+        // 이미 끝난 달의 횟수가 만료 없이 다시 생기지 않는다.
+        assertThat(redis.keys("rl:ai:*")).containsExactly(thisMonth);
+    }
+
+    @Test
+    void refusedUsesAreNotCountedSoAGivenBackUseCanBeUsedAgain() {
+        AiUsageLimiter.Caller caller = new AiUsageLimiter.Caller(true, "user-1");
+        List<AiUsageLimiter.Decision> used = IntStream.range(0, WEB_MONTHLY)
+                .mapToObj(i -> usageLimiter.use(AiUsageLimiter.Feature.WEB_SEARCH, caller))
+                .toList();
+        assertThat(usageLimiter.use(AiUsageLimiter.Feature.WEB_SEARCH, caller).allowed()).isFalse();
+
+        usageLimiter.giveBack(used.getLast());
+
+        assertThat(usageLimiter.left(AiUsageLimiter.Feature.WEB_SEARCH, caller)).isEqualTo(1);
     }
 
     @Test
@@ -312,7 +335,7 @@ class AiUsageLimitIntegrationTest extends PostgresRedisTestcontainersBase {
                 .count();
 
         assertThat(allowed).isEqualTo(MEMBER_DAILY);
-        assertThat(redis.getExpire("rl:ai:scan:user:parallel-user"))
+        assertThat(redis.getExpire("rl:ai:scan:" + LocalDate.now(KOREA) + ":user:parallel-user"))
                 .isCloseTo(secondsUntil(LocalDate.now(KOREA).plusDays(1)), within(5L));
     }
 

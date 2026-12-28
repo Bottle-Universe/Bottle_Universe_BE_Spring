@@ -196,7 +196,7 @@ public class HybridLookupService {
             found = aiGateway.enrichProduct(ex);
         } catch (PythonAiGateway.WebSearchFailedException failed) {
             if (!failed.mayHaveCost()) {
-                usageLimiter.giveBack(AiUsageLimiter.Feature.WEB_SEARCH, caller);
+                usageLimiter.giveBack(decision);
             }
             return webMiss("unavailable");
         }

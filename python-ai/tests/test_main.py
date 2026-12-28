@@ -151,6 +151,26 @@ class PythonAiContractTest(unittest.TestCase):
         self.assertEqual(requests[0]["output_config"], {"effort": "low"})
         self.assertGreaterEqual(requests[0]["max_tokens"], 4096)
 
+    def test_enrich_reports_504_when_a_search_already_paid_for_is_interrupted(self):
+        """Java는 504일 때 사용자의 횟수를 돌려주지 않는다. 첫 호출부터 실패하면 비용이 들지 않았으므로 504가 아니어야 한다."""
+        request = httpx.Request("POST", "https://api.bizrouter.ai/v1/messages")
+        for finished_calls, expected_status in ((0, 502), (1, 504)):
+            calls = []
+
+            def fake_create(**kwargs):
+                calls.append(kwargs)
+                if len(calls) <= finished_calls:
+                    return types.SimpleNamespace(stop_reason="pause_turn", content=[])
+                raise anthropic.APIConnectionError(request=request)
+
+            fake_client = types.SimpleNamespace(messages=types.SimpleNamespace(create=fake_create))
+            with self.subTest(finished_calls=finished_calls), \
+                 patch.object(ai_main, "BIZROUTER_API_KEY", "test-key"), \
+                 patch.object(ai_main, "WEB_ENRICH_ENABLED", True), \
+                 patch.object(ai_main, "_bizrouter_client", return_value=fake_client):
+                resp = self.client.post("/internal/v1/enrich", json={"producer": "Kilchoman"}, headers=self.headers)
+                self.assertEqual(resp.status_code, expected_status)
+
     def test_enrich_ignores_a_tool_call_cut_off_by_max_tokens(self):
         cut_off = types.SimpleNamespace(
             type="tool_use",

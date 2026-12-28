@@ -8,6 +8,7 @@ import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.time.LocalDate;
+import java.time.YearMonth;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 
@@ -31,7 +32,7 @@ public class AiUsageLimiter {
 
     public enum Feature {
         LABEL_SCAN("scan"),
-        WEB_SEARCH("web-month");
+        WEB_SEARCH("web");
 
         private final String key;
 
@@ -53,7 +54,8 @@ public class AiUsageLimiter {
         LIMIT_REACHED
     }
 
-    public record Decision(Outcome outcome, long retryAfterSeconds) {
+    /** @param countedKey 쓴 것으로 센 Redis 키. 쓰지 못했으면 {@code null}이다. */
+    public record Decision(Outcome outcome, long retryAfterSeconds, String countedKey) {
 
         public boolean allowed() {
             return outcome == Outcome.ALLOWED;
@@ -63,23 +65,28 @@ public class AiUsageLimiter {
     /** 쓸 수 있는지 확인하고, 쓸 수 있으면 한 번 쓴 것으로 센다. */
     public Decision use(Feature feature, Caller caller) {
         if (mustSignIn(caller)) {
-            return new Decision(Outcome.LOGIN_REQUIRED, 0);
+            return new Decision(Outcome.LOGIN_REQUIRED, 0, null);
         }
+        ZonedDateTime now = ZonedDateTime.now(RESET_ZONE);
         int limit = limit(feature, caller);
-        long untilReset = secondsUntilReset(feature, ZonedDateTime.now(RESET_ZONE));
+        long untilReset = secondsUntilReset(feature, now);
         if (limit == 0) {
             // Redis가 멈추면 제한기는 통과시킨다. 0으로 꺼 둔 유료 호출은 그때도 나가면 안 되므로 먼저 막는다.
-            return new Decision(Outcome.LIMIT_REACHED, untilReset);
+            return new Decision(Outcome.LIMIT_REACHED, untilReset, null);
         }
-        FixedWindowRateLimiter.Decision decision = rateLimiter.hit(key(feature, caller), limit, untilReset);
-        return decision.allowed()
-                ? new Decision(Outcome.ALLOWED, 0)
-                : new Decision(Outcome.LIMIT_REACHED, decision.retryAfterSeconds());
+        String key = key(feature, caller, now.toLocalDate());
+        FixedWindowRateLimiter.Decision decision = rateLimiter.hit(key, limit, untilReset);
+        if (!decision.allowed()) {
+            // 거절한 것까지 세어 두면, 앞서 쓴 것을 되돌려도 남은 횟수가 늘지 않는다.
+            rateLimiter.undo(key);
+            return new Decision(Outcome.LIMIT_REACHED, decision.retryAfterSeconds(), null);
+        }
+        return new Decision(Outcome.ALLOWED, 0, key);
     }
 
     /** {@link #use}로 센 것을 되돌린다. AI를 부르지 못해 비용이 들지 않았을 때 쓴다. */
-    public void giveBack(Feature feature, Caller caller) {
-        rateLimiter.undo(key(feature, caller));
+    public void giveBack(Decision used) {
+        rateLimiter.undo(used.countedKey());
     }
 
     /** 이번 기간에 더 쓸 수 있는 횟수. */
@@ -87,7 +94,8 @@ public class AiUsageLimiter {
         if (mustSignIn(caller)) {
             return 0;
         }
-        return Math.max(0, limit(feature, caller) - rateLimiter.count(key(feature, caller)));
+        String key = key(feature, caller, LocalDate.now(RESET_ZONE));
+        return Math.max(0, limit(feature, caller) - rateLimiter.count(key));
     }
 
     private boolean mustSignIn(Caller caller) {
@@ -101,8 +109,13 @@ public class AiUsageLimiter {
         };
     }
 
-    private static String key(Feature feature, Caller caller) {
-        return "rl:ai:" + feature.key + (caller.member() ? ":user:" : ":ip:") + caller.id();
+    /** 기간을 넣어, 자정을 넘겨 되돌려도 새 기간의 횟수가 줄지 않게 한다. */
+    private static String key(Feature feature, Caller caller, LocalDate today) {
+        Object period = switch (feature) {
+            case LABEL_SCAN -> today;
+            case WEB_SEARCH -> YearMonth.from(today);
+        };
+        return "rl:ai:" + feature.key + ":" + period + (caller.member() ? ":user:" : ":ip:") + caller.id();
     }
 
     static long secondsUntilReset(Feature feature, ZonedDateTime now) {

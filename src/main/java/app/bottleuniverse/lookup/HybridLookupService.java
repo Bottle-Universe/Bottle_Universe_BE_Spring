@@ -3,6 +3,7 @@ package app.bottleuniverse.lookup;
 import app.bottleuniverse.catalog.ProductNameSearch;
 import app.bottleuniverse.common.error.ApiException;
 import app.bottleuniverse.common.error.ErrorCode;
+import app.bottleuniverse.infra.ai.AiUsageLimiter;
 import app.bottleuniverse.infra.ai.PythonAiGateway;
 import app.bottleuniverse.recommend.RecommendEngine;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -69,12 +70,14 @@ public class HybridLookupService {
     private final ObjectMapper objectMapper;
     private final ObjectMapper canonicalMapper;
     private final PythonAiGateway aiGateway;
+    private final AiUsageLimiter usageLimiter;
     private final TransactionTemplate repeatableReadTx;
 
     public HybridLookupService(
             JdbcClient jdbcClient,
             ObjectMapper objectMapper,
             PythonAiGateway aiGateway,
+            AiUsageLimiter usageLimiter,
             PlatformTransactionManager transactionManager
     ) {
         this.jdbcClient = jdbcClient;
@@ -82,6 +85,7 @@ public class HybridLookupService {
         this.canonicalMapper = objectMapper.copy()
                 .configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true);
         this.aiGateway = aiGateway;
+        this.usageLimiter = usageLimiter;
 
         this.repeatableReadTx = new TransactionTemplate(transactionManager);
         this.repeatableReadTx.setReadOnly(true);
@@ -101,19 +105,20 @@ public class HybridLookupService {
         }
     }
 
-    public Map<String, Object> lookup(LookupModels.LabelExtraction ex) {
+    public Map<String, Object> lookup(LookupModels.LabelExtraction ex, AiUsageLimiter.Caller caller) {
         requireCatalogReady();
-        return toLookupResult(ex, withDisplayNameMatches(ex, rank(ex)));
+        return toLookupResult(ex, withDisplayNameMatches(ex, rank(ex)), caller);
     }
 
     /** 라벨을 읽은 결과로 찾는다. 라벨에는 원어 이름이 적혀 있으므로 한글·영문 이름은 비교하지 않는다. */
-    public Map<String, Object> lookupCatalogChecked(LookupModels.LabelExtraction ex) {
-        return toLookupResult(ex, rank(ex));
+    public Map<String, Object> lookupCatalogChecked(LookupModels.LabelExtraction ex, AiUsageLimiter.Caller caller) {
+        return toLookupResult(ex, rank(ex), caller);
     }
 
     private Map<String, Object> toLookupResult(
             LookupModels.LabelExtraction ex,
-            List<LookupModels.RankedCandidate> ranked
+            List<LookupModels.RankedCandidate> ranked,
+            AiUsageLimiter.Caller caller
     ) {
         LookupModels.RankedCandidate top = ranked.isEmpty() ? null : ranked.get(0);
         double topScore = top != null ? top.score() : 0.0;
@@ -163,7 +168,9 @@ public class HybridLookupService {
 
         // Lock-free Resilience4j-guarded web enrichment fallback.
         // Request-scoped only: NEVER persisted to shared catalog tables (products, product_sources, product_term_stats).
-        Optional<LookupModels.CatalogProductRecord> enriched = aiGateway.enrichProduct(ex);
+        AiUsageLimiter.Decision webSearch = usageLimiter.use(AiUsageLimiter.Feature.WEB_SEARCH, caller);
+        Optional<LookupModels.CatalogProductRecord> enriched =
+                webSearch.allowed() ? aiGateway.enrichProduct(ex) : Optional.empty();
         if (enriched.isPresent()) {
             LookupModels.CatalogProductRecord ephemeral = buildEphemeralWebProduct(enriched.get());
             if (ephemeral != null) {
@@ -180,6 +187,11 @@ public class HybridLookupService {
         miss.put("status", "MISS");
         miss.put("top_local_score", RecommendEngine.roundHalfEven(topScore, 3));
         miss.put("web_result", null);
+        if (!webSearch.allowed()) {
+            // 웹에서도 못 찾은 것과 찾아보지 않은 것을 앱이 구분해 안내할 수 있게 한다.
+            miss.put("web_skipped",
+                    webSearch.outcome() == AiUsageLimiter.Outcome.LOGIN_REQUIRED ? "login_required" : "daily_limit");
+        }
         return miss;
     }
 

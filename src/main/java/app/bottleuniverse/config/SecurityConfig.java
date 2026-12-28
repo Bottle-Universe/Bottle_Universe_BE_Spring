@@ -72,9 +72,7 @@ public class SecurityConfig {
                                 "/v1/auth/logout",
                                 "/lookup",
                                 "/scan",
-                                "/scan_base64",
-                                "/flavor/vectorize",
-                                "/flavor/position").permitAll()
+                                "/scan_base64").permitAll()
                         .requestMatchers(HttpMethod.GET,
                                 "/v1/dogam/countries",
                                 "/v1/dogam/countries/*/products",
@@ -83,6 +81,8 @@ public class SecurityConfig {
                                 "/v1/products/*/reviews",
                                 "/v1/products/*/flavor",
                                 "/v1/products/*/recommendations").permitAll()
+                        // 앱이 쓰지 않는 유료 AI 호출이라 막아 둔다. 다시 열려면 AiUsageLimiter로 횟수부터 제한한다.
+                        .requestMatchers("/flavor/**").denyAll()
                         .anyRequest().authenticated()
                 )
                 .exceptionHandling(ex -> ex

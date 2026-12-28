@@ -24,3 +24,8 @@ app:
   review:
     worker:
       enabled: false
+  ai:
+    # 테스트는 Redis를 함께 쓰므로, 제한을 확인하는 테스트만 횟수를 낮춘다.
+    usage-limit:
+      member-daily: 1000000
+      guest-daily: 1000000

@@ -62,13 +62,16 @@ public class AiUsageLimiter {
 
     /** 쓸 수 있는지 확인하고, 쓸 수 있으면 한 번 쓴 것으로 센다. */
     public Decision use(Feature feature, Caller caller) {
-        if (!caller.member() && properties.getGuestDaily() == 0) {
-            return new Decision(Outcome.LOGIN_REQUIRED, 0);
-        }
         int limit = caller.member() ? properties.getMemberDaily() : properties.getGuestDaily();
+        long untilReset = secondsUntilReset(ZonedDateTime.now(RESET_ZONE));
+        if (limit == 0) {
+            // Redis가 멈추면 제한기는 통과시킨다. 0으로 꺼 둔 유료 호출은 그때도 나가면 안 되므로 먼저 막는다.
+            return caller.member()
+                    ? new Decision(Outcome.DAILY_LIMIT_REACHED, untilReset)
+                    : new Decision(Outcome.LOGIN_REQUIRED, 0);
+        }
         String key = "rl:ai:" + feature.key + (caller.member() ? ":user:" : ":ip:") + caller.id();
-        FixedWindowRateLimiter.Decision decision =
-                rateLimiter.hit(key, limit, secondsUntilReset(ZonedDateTime.now(RESET_ZONE)));
+        FixedWindowRateLimiter.Decision decision = rateLimiter.hit(key, limit, untilReset);
         return decision.allowed()
                 ? new Decision(Outcome.ALLOWED, 0)
                 : new Decision(Outcome.DAILY_LIMIT_REACHED, decision.retryAfterSeconds());

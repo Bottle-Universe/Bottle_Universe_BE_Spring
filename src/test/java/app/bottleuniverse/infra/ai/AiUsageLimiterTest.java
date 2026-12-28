@@ -1,11 +1,17 @@
 package app.bottleuniverse.infra.ai;
 
+import app.bottleuniverse.common.ratelimit.FixedWindowRateLimiter;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.time.ZonedDateTime;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class AiUsageLimiterTest {
 
@@ -20,5 +26,23 @@ class AiUsageLimiterTest {
     })
     void countsUntilMidnightInKorea(ZonedDateTime now, long expectedSeconds) {
         assertThat(AiUsageLimiter.secondsUntilReset(now)).isEqualTo(expectedSeconds);
+    }
+
+    @ParameterizedTest
+    @EnumSource(AiUsageLimiter.Feature.class)
+    void keepsPaidCallsOffAtZeroEvenWhenRedisIsDown(AiUsageLimiter.Feature feature) {
+        FixedWindowRateLimiter redisDown = mock(FixedWindowRateLimiter.class);
+        when(redisDown.hit(anyString(), anyLong(), anyLong())).thenReturn(FixedWindowRateLimiter.Decision.ALLOWED);
+        AiUsageProperties off = new AiUsageProperties();
+        off.setMemberDaily(0);
+        off.setGuestDaily(0);
+        AiUsageLimiter limiter = new AiUsageLimiter(redisDown, off);
+
+        AiUsageLimiter.Decision member = limiter.use(feature, new AiUsageLimiter.Caller(true, "user-1"));
+        AiUsageLimiter.Decision guest = limiter.use(feature, new AiUsageLimiter.Caller(false, "203.0.113.7"));
+
+        assertThat(member.outcome()).isEqualTo(AiUsageLimiter.Outcome.DAILY_LIMIT_REACHED);
+        assertThat(member.retryAfterSeconds()).isBetween(1L, 86_401L);
+        assertThat(guest.outcome()).isEqualTo(AiUsageLimiter.Outcome.LOGIN_REQUIRED);
     }
 }

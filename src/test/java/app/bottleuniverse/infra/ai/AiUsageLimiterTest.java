@@ -24,8 +24,20 @@ class AiUsageLimiterTest {
             "2026-12-28T14:59:59Z, 2",
             "2026-12-28T15:00:00Z, 86401"
     })
-    void countsUntilMidnightInKorea(ZonedDateTime now, long expectedSeconds) {
-        assertThat(AiUsageLimiter.secondsUntilReset(now)).isEqualTo(expectedSeconds);
+    void labelScansAreCountedUntilMidnightInKorea(ZonedDateTime now, long expectedSeconds) {
+        assertThat(AiUsageLimiter.secondsUntilReset(AiUsageLimiter.Feature.LABEL_SCAN, now)).isEqualTo(expectedSeconds);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "2027-02-01T00:00:00+09:00, 2419201",
+            "2026-12-31T23:59:59.500+09:00, 1",
+            "2027-01-31T12:00:00+09:00, 43201",
+            "2026-12-31T14:59:59Z, 2",
+            "2026-12-31T15:00:00Z, 2678401"
+    })
+    void webSearchesAreCountedUntilTheFirstOfNextMonthInKorea(ZonedDateTime now, long expectedSeconds) {
+        assertThat(AiUsageLimiter.secondsUntilReset(AiUsageLimiter.Feature.WEB_SEARCH, now)).isEqualTo(expectedSeconds);
     }
 
     @ParameterizedTest
@@ -36,13 +48,14 @@ class AiUsageLimiterTest {
         AiUsageProperties off = new AiUsageProperties();
         off.setMemberDaily(0);
         off.setGuestDaily(0);
+        off.setWebSearchMonthly(0);
         AiUsageLimiter limiter = new AiUsageLimiter(redisDown, off);
 
         AiUsageLimiter.Decision member = limiter.use(feature, new AiUsageLimiter.Caller(true, "user-1"));
         AiUsageLimiter.Decision guest = limiter.use(feature, new AiUsageLimiter.Caller(false, "203.0.113.7"));
 
-        assertThat(member.outcome()).isEqualTo(AiUsageLimiter.Outcome.DAILY_LIMIT_REACHED);
-        assertThat(member.retryAfterSeconds()).isBetween(1L, 86_401L);
+        assertThat(member.outcome()).isEqualTo(AiUsageLimiter.Outcome.LIMIT_REACHED);
+        assertThat(member.retryAfterSeconds()).isPositive();
         assertThat(guest.outcome()).isEqualTo(AiUsageLimiter.Outcome.LOGIN_REQUIRED);
     }
 }

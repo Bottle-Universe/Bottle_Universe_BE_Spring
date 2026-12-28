@@ -409,8 +409,10 @@ public class HttpPythonAiGateway implements PythonAiGateway {
     private Optional<LookupModels.CatalogProductRecord> enrichProductFallback(
             LookupModels.LabelExtraction extraction, Throwable cause
     ) {
-        log.warn("aiEnrich fallback triggered; returning MISS gracefully: {}", cause.getClass().getSimpleName());
-        return Optional.empty();
+        log.warn("aiEnrich web search failed: {}", cause.getClass().getSimpleName());
+        // 우리가 기다리기를 그만둬도 AI는 검색을 계속해 비용이 들 수 있다. Python은 검색하는 중에 끊긴 것도 504로 알린다.
+        throw new WebSearchFailedException(
+                isTimeoutCause(cause) || cause instanceof HttpServerErrorException.GatewayTimeout);
     }
 
     @Override

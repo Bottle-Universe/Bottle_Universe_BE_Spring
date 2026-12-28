@@ -31,6 +31,14 @@ public class FixedWindowRateLimiter {
             return {current, ttl}
             """, List.class);
 
+    /** 세던 구간이 그사이 끝났으면 만료 없는 키가 새로 생기지 않게 그대로 둔다. */
+    private static final DefaultRedisScript<Long> DECREMENT_SCRIPT = new DefaultRedisScript<>("""
+            if redis.call('EXISTS', KEYS[1]) == 1 then
+                return redis.call('DECR', KEYS[1])
+            end
+            return 0
+            """, Long.class);
+
     private final StringRedisTemplate redisTemplate;
 
     public FixedWindowRateLimiter(StringRedisTemplate redisTemplate) {
@@ -54,6 +62,26 @@ public class FixedWindowRateLimiter {
         } catch (Exception ex) {
             log.warn("Rate limiter Redis error (fail-open): {}", ex.getMessage());
             return Decision.ALLOWED;
+        }
+    }
+
+    /** 이번 구간에 지금까지 센 횟수. */
+    public long count(String key) {
+        try {
+            String count = redisTemplate.opsForValue().get(key);
+            return count == null ? 0 : Long.parseLong(count);
+        } catch (Exception ex) {
+            log.warn("Rate limiter Redis error (count unknown): {}", ex.getMessage());
+            return 0;
+        }
+    }
+
+    /** {@link #hit}로 센 것을 하나 되돌린다. */
+    public void undo(String key) {
+        try {
+            redisTemplate.execute(DECREMENT_SCRIPT, List.of(key));
+        } catch (Exception ex) {
+            log.warn("Rate limiter Redis error (hit not undone): {}", ex.getMessage());
         }
     }
 }

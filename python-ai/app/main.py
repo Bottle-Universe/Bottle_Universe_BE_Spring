@@ -520,13 +520,20 @@ def enrich_product(body: EnrichIn):
             logger.warning("web_search enrich exceeded total deadline (%.1fs); returning MISS", ENRICH_TOTAL_DEADLINE_SECONDS)
             break
         client = _bizrouter_client("bottle-universe-enrich", timeout=min(15.0, remaining))
-        resp = client.messages.create(
-            model=ENRICH_MODEL,
-            max_tokens=ENRICH_MAX_TOKENS,
-            extra_body=LOW_EFFORT,
-            tools=[WEB_SEARCH_TOOL, EMIT_PRODUCT_TOOL],
-            messages=messages,
-        )
+        try:
+            resp = client.messages.create(
+                model=ENRICH_MODEL,
+                max_tokens=ENRICH_MAX_TOKENS,
+                extra_body=LOW_EFFORT,
+                tools=[WEB_SEARCH_TOOL, EMIT_PRODUCT_TOOL],
+                messages=messages,
+            )
+        except anthropic.APIError as exc:
+            if len(messages) == 1:
+                raise
+            # 앞선 호출이 이미 검색해 비용이 들었다. Java는 504를 받으면 사용자가 쓴 횟수를 돌려주지 않는다.
+            logger.warning("web_search enrich interrupted after pause_turn: %s", type(exc).__name__)
+            return JSONResponse(status_code=504, content={"error": {"code": "web_search_interrupted"}})
         stop_reason = getattr(resp, "stop_reason", None)
         emit = next(
             (

@@ -177,14 +177,14 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
         assertThat(sakeResp.getBody().get("status")).isEqualTo("HIT");
         assertThat(((Map<String, Object>) sakeResp.getBody().get("product")).get("id")).isEqualTo("s_otoko");
 
-        // 4. POST /lookup MISS triggers aiEnrich fallback gracefully (returns MISS, never 500)
+        // 4. POST /lookup web search fails gracefully (returns MISS, never 500)
         ResponseEntity<Map> missResp = restTemplate.postForEntity(
                 "/lookup",
-                Map.of("producer", "NonExistentDistilleryXYZ", "expression", "999"),
+                Map.of("producer", "NonExistentDistilleryXYZ", "expression", "999", "web_search", true),
                 Map.class
         );
         assertThat(missResp.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(missResp.getBody().get("status")).isEqualTo("MISS");
+        assertThat(missResp.getBody()).containsEntry("status", "MISS").containsEntry("web_skipped", "unavailable");
 
         // 5. POST /scan multipart with hint + authenticated user -> Resilience4j fallback preserves hints & saves scan_histories!
         HttpHeaders mpHeaders = new HttpHeaders();

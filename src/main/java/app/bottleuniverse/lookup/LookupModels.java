@@ -28,7 +28,7 @@ public final class LookupModels {
         /** 앱의 이름 검색은 검색어를 {@code producer} 하나에만 담아 보낸다. */
         public boolean isTypedSearch() {
             return producer != null && !producer.isBlank()
-                    && Stream.of(brand, expression, age, cask, vintage, category, country).allMatch(Objects::isNull);
+                    && Stream.of(brand, expression, age, abv, cask, vintage, category, country).allMatch(Objects::isNull);
         }
 
         public String queryKey() {
@@ -187,7 +187,8 @@ public final class LookupModels {
             String cask,
             String vintage,
             String category,
-            String country
+            String country,
+            Boolean webSearch
     ) {
         public LabelExtraction toExtraction() {
             String resolvedProducer = (producer != null && !producer.isBlank()) ? producer : distillery;

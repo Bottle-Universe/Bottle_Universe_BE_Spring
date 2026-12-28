@@ -42,8 +42,13 @@ if VISION_MAX_CONCURRENT <= 0:
     VISION_MAX_CONCURRENT = 10
 _VISION_INFLIGHT_LOCK = threading.Lock()
 _VISION_INFLIGHT = 0
-VISION_MODEL = os.getenv("VISION_MODEL", "anthropic/claude-sonnet-4-5")
-ENRICH_MODEL = os.getenv("ENRICH_MODEL", "anthropic/claude-sonnet-4-5")
+VISION_MODEL = os.getenv("VISION_MODEL", "anthropic/claude-sonnet-5.6")
+ENRICH_MODEL = os.getenv("ENRICH_MODEL", "anthropic/claude-sonnet-5.6")
+# Sonnet 5.6은 생각을 끌 수 없고, 생각에 쓴 토큰도 max_tokens에 들어간다. 답의 길이에만 맞추면 답이 잘린다.
+VISION_MAX_TOKENS = 2048
+ENRICH_MAX_TOKENS = 4096
+# 기본값(medium)보다 덜 생각하게 한다. 지금 쓰는 SDK에는 이 항목이 없어 extra_body로 보낸다.
+LOW_EFFORT = {"output_config": {"effort": "low"}}
 FLAVOR_MODEL = os.getenv("FLAVOR_MODEL", "anthropic/claude-haiku-4-5")
 REVIEW_ANALYSIS_MODEL = os.getenv("REVIEW_ANALYSIS_MODEL", "anthropic/claude-opus-5.5")
 FLAVOR_MODEL_PATH = os.getenv("BOTTLE_FLAVOR_MODEL_PATH", "")
@@ -427,7 +432,8 @@ async def extract_label(body: VisionExtractIn):
             resp = await asyncio.wait_for(
                 client.messages.create(
                     model=VISION_MODEL,
-                    max_tokens=512,
+                    max_tokens=VISION_MAX_TOKENS,
+                    extra_body=LOW_EFFORT,
                     messages=[{
                         "role": "user",
                         "content": [
@@ -438,6 +444,9 @@ async def extract_label(body: VisionExtractIn):
                 ),
                 timeout=VISION_TIMEOUT_SECONDS,
             )
+            stop_reason = getattr(resp, "stop_reason", None)
+            if stop_reason not in (None, "end_turn"):
+                logger.warning("vision_extract stopped early stop_reason=%s", stop_reason)
             text = "\n".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
             parsed = _extract_json_object(text)
     except asyncio.CancelledError:
@@ -513,10 +522,12 @@ def enrich_product(body: EnrichIn):
         client = _bizrouter_client("bottle-universe-enrich", timeout=min(15.0, remaining))
         resp = client.messages.create(
             model=ENRICH_MODEL,
-            max_tokens=1200,
+            max_tokens=ENRICH_MAX_TOKENS,
+            extra_body=LOW_EFFORT,
             tools=[WEB_SEARCH_TOOL, EMIT_PRODUCT_TOOL],
             messages=messages,
         )
+        stop_reason = getattr(resp, "stop_reason", None)
         emit = next(
             (
                 b.input
@@ -525,7 +536,8 @@ def enrich_product(body: EnrichIn):
             ),
             None,
         )
-        if isinstance(emit, dict):
+        # 답이 중간에 끊기면 도구 호출도 값이 빠진 채로 올 수 있어, 끝까지 쓴 호출만 받는다.
+        if isinstance(emit, dict) and stop_reason == "tool_use":
             if emit.get("found") is not True:
                 return {"product": None}
             # Never fall back to user-submitted request fields (producer/expression/cask) or placeholder strings.
@@ -558,9 +570,10 @@ def enrich_product(body: EnrichIn):
                     "source": "web_ondemand",
                 }
             }
-        if getattr(resp, "stop_reason", None) == "pause_turn":
+        if stop_reason == "pause_turn":
             messages.append({"role": "assistant", "content": resp.content})
             continue
+        logger.warning("web_search enrich ended without emit_product stop_reason=%s", stop_reason)
         break
     return {"product": None}
 

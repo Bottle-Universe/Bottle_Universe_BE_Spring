@@ -91,6 +91,90 @@ class PythonAiContractTest(unittest.TestCase):
             self.assertIn("emit_product", tool_types)
             self.assertEqual(resp.json()["product"]["name"], "Kilchoman Sanaig")
 
+    def test_enrich_resends_thinking_and_search_blocks_unchanged_after_pause_turn(self):
+        """생각 블록을 고쳐 보내면 400이 난다. SDK가 모르는 블록도 받은 그대로 다시 보내는지 실제 HTTP로 확인한다."""
+        import http.server
+        import json
+        import threading
+
+        paused = [
+            {"type": "thinking", "thinking": "", "signature": "c2lnbmF0dXJl"},
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "Kilchoman Sanaig"}},
+            {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [
+                {"type": "web_search_result", "title": "Kilchoman", "url": "https://example.com", "encrypted_content": "ZW5j", "page_age": None},
+            ]},
+        ]
+        finished = [{"type": "tool_use", "id": "toolu_1", "name": "emit_product", "input": {
+            "found": True, "name": "Kilchoman Sanaig", "producer": "Kilchoman", "category": "위스키",
+            "abv": 46.0, "age": None, "vintage": None, "confidence": 0.9,
+        }}]
+        requests = []
+
+        class Upstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                pass
+
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                first = len(requests) == 1
+                body = json.dumps({
+                    "id": "msg_1", "type": "message", "role": "assistant", "model": "test",
+                    "content": paused if first else finished,
+                    "stop_reason": "pause_turn" if first else "tool_use",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with patch.object(ai_main, "BIZROUTER_API_KEY", "test-key"), \
+                 patch.object(ai_main, "WEB_ENRICH_ENABLED", True), \
+                 patch.object(ai_main, "BIZROUTER_BASE_URL", f"http://127.0.0.1:{server.server_address[1]}"):
+                resp = self.client.post(
+                    "/internal/v1/enrich",
+                    json={"producer": "Kilchoman", "expression": "Sanaig"},
+                    headers=self.headers,
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(resp.json()["product"]["name"], "Kilchoman Sanaig")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[1]["messages"], requests[0]["messages"] + [{"role": "assistant", "content": paused}])
+        self.assertEqual(requests[1]["tools"], requests[0]["tools"])
+        self.assertEqual(requests[0]["output_config"], {"effort": "low"})
+        self.assertGreaterEqual(requests[0]["max_tokens"], 4096)
+
+    def test_enrich_ignores_a_tool_call_cut_off_by_max_tokens(self):
+        cut_off = types.SimpleNamespace(
+            type="tool_use",
+            name="emit_product",
+            input={"found": True, "name": "Kilchoman Sanaig", "category": "위스키"},
+        )
+        fake_client = types.SimpleNamespace(
+            messages=types.SimpleNamespace(
+                create=lambda **kwargs: types.SimpleNamespace(stop_reason="max_tokens", content=[cut_off])
+            )
+        )
+        with patch.object(ai_main, "BIZROUTER_API_KEY", "test-key"), \
+             patch.object(ai_main, "WEB_ENRICH_ENABLED", True), \
+             patch.object(ai_main, "_bizrouter_client", return_value=fake_client), \
+             self.assertLogs("python_ai", level="WARNING") as logs:
+            resp = self.client.post(
+                "/internal/v1/enrich",
+                json={"producer": "Kilchoman", "expression": "Sanaig"},
+                headers=self.headers,
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(resp.json()["product"])
+        self.assertIn("stop_reason=max_tokens", "\n".join(logs.output))
+
     def test_enrich_rejects_missing_or_placeholder_name_and_never_copies_user_input(self):
         # 1. Missing/blank/placeholder name with found=True MUST return product=None (never fallback to body.*)
         for bad_name in (None, "", "   ", "(미상)"):
@@ -382,6 +466,52 @@ class PythonAiContractTest(unittest.TestCase):
         self.assertEqual(resp3.status_code, 200)
         self.assertIsNone(resp3.json()["producer"])
         self.assertEqual(resp3.json()["confidence"], 0.0)
+
+    def test_vision_request_leaves_room_for_thinking_and_reads_only_the_answer(self):
+        import base64
+
+        calls = []
+        answers = [
+            types.SimpleNamespace(stop_reason="end_turn", content=[
+                types.SimpleNamespace(type="thinking", thinking='{"producer": "생각 속의 값"}', signature="s"),
+                types.SimpleNamespace(type="text", text='{"producer": "Lagavulin", "age": 16, "confidence": 0.95}'),
+            ]),
+            types.SimpleNamespace(stop_reason="refusal", content=[]),
+        ]
+
+        async def create(**kwargs):
+            calls.append(kwargs)
+            return answers[len(calls) - 1]
+
+        class _Client:
+            messages = types.SimpleNamespace(create=create)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return False
+
+        def scan():
+            return self.client.post(
+                "/internal/v1/vision/extract",
+                json={"image_base64": base64.b64encode(b"\xff\xd8\xff\xe0").decode("ascii"), "mime": "image/jpeg"},
+                headers=self.headers,
+            )
+
+        with patch.object(ai_main, "BIZROUTER_API_KEY", "test-key"), \
+             patch.object(ai_main, "_bizrouter_vision_async_client", return_value=_Client()):
+            read = scan()
+            with self.assertLogs("python_ai", level="WARNING") as logs:
+                refused = scan()
+
+        self.assertEqual(read.json()["producer"], "Lagavulin")
+        self.assertEqual(read.json()["age"], "16")
+        self.assertEqual(calls[0]["extra_body"], {"output_config": {"effort": "low"}})
+        self.assertGreaterEqual(calls[0]["max_tokens"], 2048)
+        self.assertEqual(refused.status_code, 502)
+        self.assertEqual(refused.json()["error"]["code"], "invalid_llm_output")
+        self.assertIn("stop_reason=refusal", "\n".join(logs.output))
 
     def test_vision_wall_clock_deadline_cancels_chunked_upstream_and_enforces_concurrency_cap(self):
         import base64

@@ -45,6 +45,8 @@ services:
       VISION_TIMEOUT_SECONDS: ${VISION_TIMEOUT_SECONDS:-20.0}
       VISION_MAX_CONCURRENT: ${VISION_MAX_CONCURRENT:-10}
       ENRICH_TOTAL_DEADLINE_SECONDS: ${ENRICH_TOTAL_DEADLINE_SECONDS:-38.0}
+      VISION_MODEL: ${VISION_MODEL:-anthropic/claude-sonnet-5.6}
+      ENRICH_MODEL: ${ENRICH_MODEL:-anthropic/claude-sonnet-5.6}
       REVIEW_ANALYSIS_MODEL: ${REVIEW_ANALYSIS_MODEL:-anthropic/claude-opus-5.5}
       BOTTLE_FLAVOR_MODEL_PATH: /models/flavor_embedder.pkl
     volumes:

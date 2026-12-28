@@ -232,7 +232,7 @@ Bottle_Universe_BE_Spring/
    - **검증 오류 상태코드는 반드시 HTTP `422 Unprocessable Entity`** (Spring 기본 `400` 아님!)이며, `fields: [{"location": ["body", "<field_name>"], "type": "<error_type>"}]` 배열을 포함한다.
    - FE `src/auth/errors.ts`(`fieldNames()`)는 `fields[].location`의 **마지막 문자열 요소**(`email`, `password`, `nickname`, `display_name`, `token`)로 안내 문구를 분기하며, 비밀번호·토큰 등 입력 원문(`rejectedValue`)은 절대 응답이나 로그에 노출하지 않는다.
 2. **Optional Auth 엔드포인트의 엄격한 401 규칙 (`personal/router.py` `optional_user`)**:
-   - 인증 선택 API(`/scan`, `/scan_base64`, `/v1/products/{id}`, `/v1/dogam/countries`, `/v1/dogam/countries/{iso}/products`)에서 `Authorization` 헤더가 **아예 없으면 익명(200)** 으로 처리하되, **만료되었거나 잘못된 Bearer 토큰이 전달된 경우에는 익명으로 무시하지 않고 반드시 `401 invalid_access_token`(비활성 계정은 `403 user_unavailable`)을 반환**해야 한다. 프론트 `authorizedFetch`가 이 `401 invalid_access_token`을 감지해 토큰을 자동 갱신하고 재요청하기 때문이다.
+   - 인증 선택 API(`/lookup`, `/scan`, `/scan_base64`, `/v1/products/{id}`, `/v1/dogam/countries`, `/v1/dogam/countries/{iso}/products`)에서 `Authorization` 헤더가 **아예 없으면 익명(200)** 으로 처리하되, **만료되었거나 잘못된 Bearer 토큰이 전달된 경우에는 익명으로 무시하지 않고 반드시 `401 invalid_access_token`(비활성 계정은 `403 user_unavailable`)을 반환**해야 한다. 프론트 `authorizedFetch`가 이 `401 invalid_access_token`을 감지해 토큰을 자동 갱신하고 재요청하기 때문이다.
 3. **시간 및 JSON 직렬화**:
    - 모든 시각은 UTC ISO-8601 (`2026-11-22T03:00:00Z`)로 직렬화한다.
    - `snake_case` 필드명을 전역 또는 DTO `@JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)`로 100% 일치시킨다.
@@ -242,11 +242,11 @@ Bottle_Universe_BE_Spring/
 | # | 도메인 | 메서드 | 경로 | 인증 | 성공 코드 | 필수 오류 코드 / 호환 주의사항 |
 |---:|---|---|---|---|---|---|
 | 1 | System | `GET` | `/health` | 없음 | 200 | 카탈로그 0건/DB 장애 시 HTTP 200 + `status: "degraded"`, `dataset_error: "catalog_empty"\|"catalog_unavailable"`. `extractor`, `enricher`, `flavor.{vectorizer,fitted,backend}` 구조 유지 |
-| 2 | Scan/Lookup | `POST` | `/lookup` | 없음 | 200 | 카탈로그 미준비 시 `503 catalog_unavailable`. `distillery` 입력 별칭 → `producer` 수용(`LabelExtraction.from_dict`). `HIT`/`AMBIGUOUS`/`LOW_CONFIDENCE`/`ENRICHED`/`MISS` 판정 및 `product.description` 200자 말줄임(`…`) 유지 |
-| 3 | Scan/Lookup | `POST` | `/scan` | 선택 | 200 | `multipart/form-data` (`image` + 개발용 `hint` 폼 필드 6종). 로그인 시 `scan_histories` 저장 후 `scan_id` 반환(실패 시에도 응답은 200 + `scan_id: null`) |
-| 4 | Scan/Lookup | `POST` | `/scan_base64` | 선택 | 200 | `data:image/...;base64,` 프리픽스 자동 제거. 손상된 base64 입력 시 예외 대신 빈 바이트(`confidence=0.0` → `LOW_CONFIDENCE`/`MISS`) 처리 호환(또는 크기 초과 413/422 방어) |
-| 5 | Flavor Space | `POST` | `/flavor/vectorize` | 없음 | 200 | `{text, category?}` → `{scores(15축), labels, known(축 배열!), coverage, category(영문 정규화), source}` (`FlavorVector.to_public()` 주의: `api-spec.md` 예시의 숫자 `known: 9`와 달리 실제 코드 `types.py`는 `known: list[str]` 반환 — 실제 코드 기준 유지) |
-| 6 | Flavor Space | `POST` | `/flavor/position` | 없음 | 200 | `text`·`scores` 둘 다 비면 `400 text_or_scores_required`. 모델 미로드 시 `409 flavor_space_not_built`. `{coordinates:{x,y,z}, flavor:{...}}` |
+| 2 | Scan/Lookup | `POST` | `/lookup` | 선택 | 200 | 카탈로그 미준비 시 `503 catalog_unavailable`. `distillery` 입력 별칭 → `producer` 수용(`LabelExtraction.from_dict`). `HIT`/`AMBIGUOUS`/`LOW_CONFIDENCE`/`ENRICHED`/`MISS` 판정 및 `product.description` 200자 말줄임(`…`) 유지. 하루 웹 검색 횟수를 넘으면 `MISS`에 `web_skipped`를 더해 반환 |
+| 3 | Scan/Lookup | `POST` | `/scan` | 선택 | 200 | `multipart/form-data` (`image` + 개발용 `hint` 폼 필드 6종). 로그인 시 `scan_histories` 저장 후 `scan_id` 반환(실패 시에도 응답은 200 + `scan_id: null`). 하루 스캔 횟수를 넘으면 `429 rate_limit_exceeded` + `Retry-After`, 비회원 횟수가 0이면 `401 missing_access_token` |
+| 4 | Scan/Lookup | `POST` | `/scan_base64` | 선택 | 200 | `data:image/...;base64,` 프리픽스 자동 제거. 손상된 base64 입력 시 예외 대신 빈 바이트(`confidence=0.0` → `LOW_CONFIDENCE`/`MISS`) 처리 호환(또는 크기 초과 413/422 방어). 횟수 제한은 `/scan`과 같음 |
+| 5 | Flavor Space | `POST` | `/flavor/vectorize` | 닫음 | 200 | `{text, category?}` → `{scores(15축), labels, known(축 배열!), coverage, category(영문 정규화), source}` (`FlavorVector.to_public()` 주의: `api-spec.md` 예시의 숫자 `known: 9`와 달리 실제 코드 `types.py`는 `known: list[str]` 반환 — 실제 코드 기준 유지). 앱이 쓰지 않아 2026-12-28에 닫음(비회원 `401`, 회원 `403`) |
+| 6 | Flavor Space | `POST` | `/flavor/position` | 닫음 | 200 | `text`·`scores` 둘 다 비면 `400 text_or_scores_required`. 모델 미로드 시 `409 flavor_space_not_built`. `{coordinates:{x,y,z}, flavor:{...}}`. 앱이 쓰지 않아 2026-12-28에 닫음(비회원 `401`, 회원 `403`) |
 | 7 | Auth | `POST` | `/v1/auth/email/signup` | 없음 | **202** | `password` 10~128자, `nickname` NFKC 정규화 후 `^[A-Za-z0-9_가-힣]{2,20}$` 불일치 시 `422 invalid_nickname`. 중복 `409 email_already_registered` / `409 nickname_already_taken`. SMTP 실패 `503 email_delivery_failed` |
 | 8 | Auth | `POST` | `/v1/auth/email/resend` | 없음 | **202** | 계정 존재·인증 여부를 노출하지 않고 항상 `{"message":"verification_email_sent_if_eligible"}`. 재발송 시 기존 미사용 토큰 즉시 무효화 |
 | 9 | Auth | `POST` | `/v1/auth/email/verify` | 없음 | 200 | SHA-256 해시 대조, 만료(24h)·재사용 시 `400 invalid_or_expired_verification_token`, 비활성 계정 `403 user_unavailable`. 성공 시 즉시 `TokenOut` 발급 |

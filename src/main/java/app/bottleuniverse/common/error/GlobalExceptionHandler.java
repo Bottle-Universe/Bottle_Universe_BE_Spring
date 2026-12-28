@@ -65,6 +65,9 @@ public class GlobalExceptionHandler {
             builder.cacheControl(CacheControl.noStore())
                     .header(HttpHeaders.RETRY_AFTER, "5");
         }
+        if (ex instanceof RateLimitExceededException limited) {
+            builder.header(HttpHeaders.RETRY_AFTER, String.valueOf(limited.retryAfterSeconds()));
+        }
         return builder.body(ErrorResponse.of(code, ex.fields()));
     }
 

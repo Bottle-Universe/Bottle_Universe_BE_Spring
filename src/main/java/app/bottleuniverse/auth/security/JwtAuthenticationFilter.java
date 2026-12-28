@@ -40,10 +40,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     private static final Set<String> SKIP_EXACT_PATHS = Set.of(
             "/health",
             "/v1/auth/refresh",
-            "/v1/auth/logout",
-            "/lookup",
-            "/flavor/vectorize",
-            "/flavor/position"
+            "/v1/auth/logout"
     );
 
     private static final Set<String> SKIP_PREFIXES = Set.of(

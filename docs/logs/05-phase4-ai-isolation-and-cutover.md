@@ -59,3 +59,26 @@
   - **P1 #2 (`web_search` enrich 타임아웃 예산 정렬)**: Python 전체 루프 벽시계 마감(`ENRICH_TOTAL_DEADLINE_SECONDS=38s`) < Spring `enrichClient` read timeout(`45s`)으로 정렬하고 `WEB_ENRICH_ENABLED=false` 안전 옵트인 기본값 적용.
   - **P2 (`backfill_product_flavors.py` 운영 안전성)**: SELECT 후 읽기 트랜잭션 종료(`idle in transaction` 제거), 임시 파일 저장 → DB 커밋 → `os.replace` 원자적 교체, 실행 후 `docker compose restart python-ai` 절차 명문화.
 - **P1-6 / P1-7 / P3 & 마이그레이션 유의사항**: `TextNormalizer` `U+3000`/NBSP 유니코드 공백 분리 + `SequenceMatcher` UTF-32 코드포인트 배열, `ScanHistoryService.recordScanSafely` `REQUIRES_NEW` 롤백 안전성, `/scan_base64` `@NotNull` 422 검증. *(주의: 리뷰 반영 과정에서 `V3`/`V4` 체크섬이 수정되었으므로 기존 공유 DB에 이미 초기 `V3`/`V4`가 적용된 경우 `flyway repair` 또는 신규 마이그레이션 적용이 필요하다.)*
+
+---
+
+## 5. AI 사용량 제한 (2026-12-28 추가)
+
+- **배경**: 라벨 스캔과 웹 검색은 부를 때마다 AI 비용이 든다. 그런데 비회원도 쓸 수 있고, 동시에 부르는 수(Bulkhead)만 제한할 뿐 횟수는 제한하지 않았다.
+- **제한**: `AiUsageLimiter`가 하루 횟수를 Redis에 센다. 한국 시간 자정부터 다시 센다.
+
+  | 대상 | 세는 단위 | 라벨 스캔 | 웹 검색 | 설정 |
+  |---|---|---:|---:|---|
+  | 회원 | 계정 | 50번 | 50번 | `AI_MEMBER_DAILY_LIMIT` |
+  | 비회원 | IP | 10번 | 10번 | `AI_GUEST_DAILY_LIMIT` |
+
+  - 스캔과 웹 검색은 따로 센다. 앱은 이름을 입력하는 동안에도 검색하고, 도감에 없는 이름이면 웹 검색까지 한다. 함께 세면 이름만 몇 번 찾아도 스캔할 수 없게 된다.
+  - AI를 부르기 직전에 센다. 잘못된 이미지와 도감에서 찾은 검색은 세지 않는다. AI가 실패한 요청은 비용이 들었을 수 있어 센다.
+  - Redis가 멈추면 제한하지 않고 통과시킨다. 인증 요청 제한과 같은 방식이며, Lua 스크립트를 `FixedWindowRateLimiter`로 옮겨 함께 쓴다.
+- **응답**:
+  - 스캔은 횟수를 넘으면 `429 rate_limit_exceeded`와 `Retry-After`(자정까지 남은 초)로 거절한다. 비회원 횟수가 0이면 `401 missing_access_token`이다.
+  - `/lookup`은 거절하지 않고 웹 검색만 건너뛴다. 이때 `MISS`에 `web_skipped`(`daily_limit` 또는 `login_required`)를 더해, 웹에도 없는 것과 찾아보지 않은 것을 앱이 구분할 수 있게 했다.
+  - `/lookup`도 로그인 정보를 읽는다. 토큰을 보내지 않는 앱 1.2.0 빌드 12까지는 회원도 IP로 센다. 토큰이 잘못되면 다른 선택 인증 API처럼 `401 invalid_access_token`이다.
+- **비회원 차단**: 스토어에 있는 앱 1.1.0은 거절된 스캔을 서버 장애로 안내한다. 로그인을 안내하는 버전이 스토어에 나올 때까지 비회원에게 10번을 허용하고, 그 뒤 `AI_GUEST_DAILY_LIMIT=0`으로 바꾼다.
+- **닫은 주소**: `/flavor/vectorize`와 `/flavor/position`도 AI를 부르지만 앱은 쓴 적이 없다. 비회원에게는 `401`, 회원에게는 `403`을 돌려준다.
+- **검증**: `AiUsageLimitIntegrationTest`가 실제 Redis로 계정별·IP별 횟수, 위조한 `X-Forwarded-For`, 동시 요청 40개, 거절할 때 AI를 부르지 않는 것을 확인한다.

@@ -4,8 +4,11 @@ import app.bottleuniverse.auth.security.AuthenticatedUser;
 import app.bottleuniverse.common.error.ApiException;
 import app.bottleuniverse.common.error.ErrorCode;
 import app.bottleuniverse.common.error.ErrorResponse;
+import app.bottleuniverse.common.error.RateLimitExceededException;
+import app.bottleuniverse.infra.ai.AiUsageLimiter;
 import app.bottleuniverse.infra.ai.PythonAiGateway;
 import app.bottleuniverse.personal.ScanHistoryService;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import org.springframework.http.CacheControl;
@@ -32,28 +35,33 @@ public class LookupController {
 
     private final HybridLookupService lookupService;
     private final PythonAiGateway aiGateway;
+    private final AiUsageLimiter usageLimiter;
     private final ScanHistoryService scanHistoryService;
 
     public LookupController(
             HybridLookupService lookupService,
             PythonAiGateway aiGateway,
+            AiUsageLimiter usageLimiter,
             ScanHistoryService scanHistoryService
     ) {
         this.lookupService = lookupService;
         this.aiGateway = aiGateway;
+        this.usageLimiter = usageLimiter;
         this.scanHistoryService = scanHistoryService;
     }
 
     @PostMapping("/lookup")
     public Map<String, Object> lookup(
             @RequestBody(required = false) LookupModels.ExtractionRequest request,
+            @AuthenticationPrincipal AuthenticatedUser user,
+            HttpServletRequest httpRequest,
             HttpServletResponse response
     ) {
         response.setHeader(HttpHeaders.CACHE_CONTROL, CacheControl.noStore().getHeaderValue());
         LookupModels.LabelExtraction ex = request != null
                 ? request.toExtraction()
                 : new LookupModels.LabelExtraction(null, null, null, null, null, null, null, null, null, null);
-        return lookupService.lookup(ex);
+        return lookupService.lookup(ex, AiUsageLimiter.Caller.of(user, httpRequest));
     }
 
     @PostMapping(value = "/scan", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -66,6 +74,7 @@ public class LookupController {
             @RequestParam(required = false) String cask,
             @RequestParam(required = false) String vintage,
             @AuthenticationPrincipal AuthenticatedUser user,
+            HttpServletRequest httpRequest,
             HttpServletResponse response
     ) throws IOException {
         response.setHeader(HttpHeaders.CACHE_CONTROL, CacheControl.noStore().getHeaderValue());
@@ -79,6 +88,7 @@ public class LookupController {
         if (cask != null) hint.put("cask", cask);
         if (vintage != null) hint.put("vintage", vintage);
 
+        AiUsageLimiter.Caller caller = AiUsageLimiter.Caller.of(user, httpRequest);
         LookupModels.LabelExtraction ex;
         if (image == null) {
             // 힌트 전용 스캔은 aiVision CircuitBreaker/Bulkhead 진입 전에 분기해 HALF_OPEN 판정을 오염시키지 않는다.
@@ -86,10 +96,11 @@ public class LookupController {
         } else {
             byte[] imageBytes = image.getBytes();
             String detectedMime = validateAndDetectImageMime(imageBytes, "image");
+            useLabelScan(caller);
             ex = aiGateway.extractLabel(imageBytes, detectedMime, hint);
         }
 
-        Map<String, Object> result = lookupService.lookupCatalogChecked(ex);
+        Map<String, Object> result = lookupService.lookupCatalogChecked(ex, caller);
         Map<String, Object> exMap = ex.toMap();
         UUID scanId = scanHistoryService.recordScanSafely(user != null ? user.id() : null, exMap, result);
 
@@ -104,19 +115,22 @@ public class LookupController {
     public Map<String, Object> scanBase64(
             @Valid @RequestBody LookupModels.ScanBase64Request request,
             @AuthenticationPrincipal AuthenticatedUser user,
+            HttpServletRequest httpRequest,
             HttpServletResponse response
     ) {
         response.setHeader(HttpHeaders.CACHE_CONTROL, CacheControl.noStore().getHeaderValue());
         lookupService.requireCatalogReady();
         byte[] imageBytes = decodeStrictBase64Image(request.imageBase64());
         String detectedMime = validateAndDetectImageMime(imageBytes, "image_base64");
+        AiUsageLimiter.Caller caller = AiUsageLimiter.Caller.of(user, httpRequest);
+        useLabelScan(caller);
         LookupModels.LabelExtraction ex;
         try {
             ex = aiGateway.extractLabel(imageBytes, detectedMime, Map.of());
         } catch (PythonAiGateway.VisionInvalidImageException invalidEx) {
             throw invalidImageException("image_base64", "invalid_image");
         }
-        Map<String, Object> result = lookupService.lookupCatalogChecked(ex);
+        Map<String, Object> result = lookupService.lookupCatalogChecked(ex, caller);
         Map<String, Object> exMap = ex.toMap();
         UUID scanId = scanHistoryService.recordScanSafely(user != null ? user.id() : null, exMap, result);
 
@@ -125,6 +139,16 @@ public class LookupController {
         resp.put("result", result);
         resp.put("scan_id", scanId);
         return resp;
+    }
+
+    private void useLabelScan(AiUsageLimiter.Caller caller) {
+        AiUsageLimiter.Decision decision = usageLimiter.use(AiUsageLimiter.Feature.LABEL_SCAN, caller);
+        switch (decision.outcome()) {
+            case ALLOWED -> {
+            }
+            case LOGIN_REQUIRED -> throw new ApiException(ErrorCode.MISSING_ACCESS_TOKEN);
+            case DAILY_LIMIT_REACHED -> throw new RateLimitExceededException(decision.retryAfterSeconds());
+        }
     }
 
     private static LookupModels.LabelExtraction buildHintOnlyExtraction(Map<String, Object> hint) {

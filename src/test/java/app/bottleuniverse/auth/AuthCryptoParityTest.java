@@ -7,6 +7,7 @@ import app.bottleuniverse.auth.security.AuthRateLimiter;
 import app.bottleuniverse.auth.security.JwtTokenProvider;
 import app.bottleuniverse.common.error.ApiException;
 import app.bottleuniverse.common.error.ErrorCode;
+import app.bottleuniverse.common.ratelimit.FixedWindowRateLimiter;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.FilterChain;
 import org.junit.jupiter.api.Test;
@@ -166,7 +167,7 @@ public class AuthCryptoParityTest {
     void rateLimitFilterNeverTrustsRawXForwardedForHeaderDirectly() throws Exception {
         AuthRateLimiter limiter = Mockito.mock(AuthRateLimiter.class);
         when(limiter.check(eq("_v1_auth_email_login"), eq("203.0.113.10")))
-                .thenReturn(new AuthRateLimiter.RateLimitDecision(false, 0, 42));
+                .thenReturn(new FixedWindowRateLimiter.Decision(false, 42));
 
         AuthRateLimitFilter filter = new AuthRateLimitFilter(limiter, new ObjectMapper());
         MockHttpServletRequest req = new MockHttpServletRequest("POST", "/v1/auth/email/login");
@@ -183,7 +184,7 @@ public class AuthCryptoParityTest {
 
         // Percent-encoded path (e.g., /v1/auth/email/%73ignup) must NOT bypass IP rate limit
         when(limiter.check(eq("_v1_auth_email_signup"), eq("203.0.113.10")))
-                .thenReturn(new AuthRateLimiter.RateLimitDecision(false, 0, 30));
+                .thenReturn(new FixedWindowRateLimiter.Decision(false, 30));
         MockHttpServletRequest encodedReq = new MockHttpServletRequest("POST", "/v1/auth/email/%73ignup");
         encodedReq.setRemoteAddr("203.0.113.10");
         MockHttpServletResponse encodedResp = new MockHttpServletResponse();

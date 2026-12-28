@@ -1156,8 +1156,7 @@ public class AuthService {
 
     private void enforceAccountRateLimit(String bucket, String normalizedEmail) {
         String emailHash = authCrypto.tokenDigest(normalizedEmail).substring(0, 16);
-        AuthRateLimiter.RateLimitDecision decision = authRateLimiter.check(bucket, emailHash);
-        if (!decision.allowed()) {
+        if (!authRateLimiter.check(bucket, emailHash).allowed()) {
             throw new ApiException(ErrorCode.RATE_LIMIT_EXCEEDED);
         }
     }

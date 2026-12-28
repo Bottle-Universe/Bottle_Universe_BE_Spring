@@ -3,6 +3,9 @@ package app.bottleuniverse.integration;
 import app.bottleuniverse.auth.entity.User;
 import app.bottleuniverse.auth.repository.UserRepository;
 import app.bottleuniverse.auth.security.JwtTokenProvider;
+import app.bottleuniverse.common.error.ApiException;
+import app.bottleuniverse.common.error.ErrorCode;
+import app.bottleuniverse.flavor.FlavorController;
 import app.bottleuniverse.infra.ai.PythonAiGateway;
 import app.bottleuniverse.lookup.CatalogTermStatsRefresher;
 import app.bottleuniverse.lookup.HybridLookupService;
@@ -35,11 +38,12 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Phase 4 통합 · 카오스 · 동시성 검증:
  * - Python AI 서비스가 완전히 중단된 상태(unreachable port 19999)에서 Resilience4j 폴백으로
- *   코어 API(/health, /lookup, /scan, /flavor/vectorize, /v1/dogam/countries) 100% 가용성 검증
+ *   코어 API(/health, /lookup, /scan, /v1/dogam/countries) 100% 가용성 검증
  * - PostgreSQL GIN FTS + product_term_stats + 사전 계산된 V4 product_flavors 3D 좌표 부착 검증
  * - 비동기 CONCURRENTLY MV 갱신 검증
  * - 긴 리뷰 3단계 워커 상태 머신(Claim -> Grounding -> content_version Stale Write 차단 -> AFTER_COMMIT 캐시 무효화) 검증
@@ -79,6 +83,9 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
 
     @Autowired
     private CircuitBreakerRegistry circuitBreakerRegistry;
+
+    @Autowired
+    private FlavorController flavorController;
 
     private String userId;
     private String token;
@@ -240,27 +247,17 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
         assertThat(jdbcClient.sql("SELECT count(*) FROM scan_histories").query(Long.class).single())
                 .isEqualTo(scansBeforeFailed);
 
-        // 7. POST /flavor/vectorize -> Resilience4j fallback uses deterministic StubFlavorVectorizer
-        ResponseEntity<Map> vecResp = restTemplate.postForEntity(
-                "/flavor/vectorize",
-                Map.of("text", "강한 피트 스모키와 달콤한 바닐라 여운", "category", "위스키"),
-                Map.class
-        );
-        assertThat(vecResp.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(vecResp.getBody().get("source")).isEqualTo("stub");
-        Map<String, Object> vecScores = (Map<String, Object>) vecResp.getBody().get("scores");
+        // 7. flavor vectorize (closed to the public, so called directly) -> fallback uses deterministic StubFlavorVectorizer
+        Map<String, Object> vectorized = flavorController.vectorize(
+                new FlavorController.FlavorVectorizeRequest("강한 피트 스모키와 달콤한 바닐라 여운", "위스키"));
+        assertThat(vectorized.get("source")).isEqualTo("stub");
+        Map<String, Object> vecScores = (Map<String, Object>) vectorized.get("scores");
         assertThat(vecScores.get("peat_smoky")).isNotNull();
         assertThat(vecScores.get("carbonation")).isNull();
 
-        // 8. POST /flavor/position -> 400 when neither text nor scores, 409 when AI/model unavailable
-        ResponseEntity<Map> posBad = restTemplate.postForEntity("/flavor/position", Map.of(), Map.class);
-        assertThat(posBad.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
-        assertThat(errorCode(posBad)).isEqualTo("text_or_scores_required");
-
-        ResponseEntity<Map> posUnbuilt = restTemplate.postForEntity(
-                "/flavor/position", Map.of("text", "스모키"), Map.class);
-        assertThat(posUnbuilt.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
-        assertThat(errorCode(posUnbuilt)).isEqualTo("flavor_space_not_built");
+        // 8. flavor position -> text_or_scores_required when neither is given, flavor_space_not_built when AI/model unavailable
+        assertPositionFails(null, ErrorCode.TEXT_OR_SCORES_REQUIRED);
+        assertPositionFails("스모키", ErrorCode.FLAVOR_SPACE_NOT_BUILT);
 
         // 9. buildEphemeralWebProduct: request-scoped user:web_* ID, zero DB writes to shared catalog, strict validation
         long productsBefore = jdbcClient.sql("SELECT count(*) FROM products").query(Long.class).single();
@@ -315,11 +312,10 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
         ResponseEntity<Map> missingB64 = restTemplate.postForEntity("/scan_base64", Map.of(), Map.class);
         assertThat(missingB64.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
 
-        // 12. P1-1 & P1-2: /flavor/position 409s do NOT open aiVision CB; repeated aiVision failures DO open aiVision CB!
+        // 12. P1-1 & P1-2: flavor position 409s do NOT open aiVision CB; repeated aiVision failures DO open aiVision CB!
         circuitBreakerRegistry.getAllCircuitBreakers().forEach(CircuitBreaker::reset);
         for (int i = 0; i < 15; i++) {
-            ResponseEntity<Map> r = restTemplate.postForEntity("/flavor/position", Map.of("text", "스모키"), Map.class);
-            assertThat(r.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+            assertPositionFails("스모키", ErrorCode.FLAVOR_SPACE_NOT_BUILT);
         }
         // aiVision is completely isolated from aiFlavor
         assertThat(circuitBreakerRegistry.circuitBreaker("aiVision").getState())
@@ -454,6 +450,11 @@ class Phase4LookupWorkerChaosIntegrationTest extends PostgresRedisTestcontainers
                 .param("id", review2Id).query().singleRow();
         assertThat(rev2Row.get("analysis_status")).isEqualTo("pending");
         assertThat(((Number) rev2Row.get("analysis_attempts")).intValue()).isZero();
+    }
+
+    private void assertPositionFails(String text, ErrorCode expected) {
+        assertThatThrownBy(() -> flavorController.position(new FlavorController.FlavorPositionRequest(text, null, null)))
+                .isInstanceOfSatisfying(ApiException.class, ex -> assertThat(ex.errorCode()).isEqualTo(expected));
     }
 
     @SuppressWarnings("unchecked")

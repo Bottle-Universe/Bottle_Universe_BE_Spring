@@ -107,7 +107,7 @@ flowchart TB
 ### 2.3 내부 통신, 비동기 큐 및 Resilience4j 장애 격리 설계
 
 1. **Spring Core ↔ Python AI 내부 통신**:
-   - Java 21 **Virtual Threads (`spring.threads.virtual.enabled=true`)** + 동기 `RestClient`(Apache HttpClient 5 커넥션 풀) 조합을 사용한다. WebFlux 리액티브 오염 없이 블로킹 대기 비용을 제거하고 직관적인 트랜잭션·예외 흐름을 유지한다.
+   - Java 21 **Virtual Threads (`spring.threads.virtual.enabled=true`)** + 동기 `RestClient`(Apache HttpClient 5 커넥션 풀) 조합을 사용한다. WebFlux 리액티브 오염 없이 블로킹 대기 비용을 제거하고 직관적인 트랜잭션·예외 흐름을 유지한다. 2026-12-29부터 요청은 플랫폼 스레드로 처리한다([이유](../troubleshooting/02-virtual-thread-freeze.md)).
    - 내부 인증: `X-Internal-Token` 공유 시크릿 헤더 및 Docker 내부 브리지 네트워크 격리.
 2. **Resilience4j 인스턴스별 격리 정책**:
    - `aiVision` (`/scan`, `/scan_base64`): Timeout **8s**, Bulkhead 동시 **10**, CircuitBreaker 실패율 **50%**(최소 10건, 오픈 유지 30s). 서킷 오픈 시 500 에러 대신 `Stub/Empty Extraction(confidence=0.0)`으로 폴백하여 프론트엔드가 수동 검색 화면으로 자연스럽게 전환되도록 보장한다.

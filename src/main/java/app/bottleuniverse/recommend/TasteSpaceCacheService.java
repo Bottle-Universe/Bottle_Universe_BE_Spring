@@ -14,12 +14,15 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 전체 활성 상품의 향미 프로필과 {@link TasteSpace} 백분위 분포를 Caffeine L1에 캐싱한다.
  *
  * <ul>
- *   <li>Single-flight 로딩({@link Cache#get}): 캐시 미스 시 동시 요청이 DB {@code GROUP BY}를 중복 실행하지 않는다.</li>
+ *   <li>Single-flight 로딩: 캐시 미스 시 동시 요청이 DB {@code GROUP BY}를 중복 실행하지 않는다.
+ *       {@link Cache#get(Object, java.util.function.Function)}은 쓰지 않는다. 읽는 내내 {@code synchronized}를 쥐고 있어,
+ *       기다리는 가상 스레드가 일꾼 스레드를 놓지 않고 서버 전체를 멈춘다.</li>
  *   <li>세대(Generation) 키 격리: 커밋 전 읽기가 시작된 스냅샷이 {@code AFTER_COMMIT} 무효화 이후 늦게 저장되더라도
  *       새 세대 키를 조회하는 후속 요청을 절대 오염시키지 않는다.</li>
  *   <li>{@code fallbackExecution = true}: 트랜잭션 내부 발행은 {@code AFTER_COMMIT}에만 실행(롤백 시 무시)되며,
@@ -33,6 +36,7 @@ public class TasteSpaceCacheService {
 
     private final ReviewRepository reviewRepository;
     private final AtomicLong generation = new AtomicLong(0);
+    private final ReentrantLock loading = new ReentrantLock();
     private final Cache<String, TasteSpaceSnapshot> cache = Caffeine.newBuilder()
             .maximumSize(64)
             .expireAfterWrite(Duration.ofMinutes(5))
@@ -53,7 +57,21 @@ public class TasteSpaceCacheService {
     public TasteSpaceSnapshot getSnapshot(int minCategorySamples) {
         long gen = generation.get();
         String key = "snapshot:" + minCategorySamples + ":g" + gen;
-        return cache.get(key, k -> loadSnapshot(minCategorySamples));
+        TasteSpaceSnapshot snapshot = cache.getIfPresent(key);
+        if (snapshot != null) {
+            return snapshot;
+        }
+        loading.lock();
+        try {
+            snapshot = cache.getIfPresent(key); // 기다리는 동안 앞선 요청이 읽어 두었을 수 있다.
+            if (snapshot == null) {
+                snapshot = loadSnapshot(minCategorySamples);
+                cache.put(key, snapshot);
+            }
+            return snapshot;
+        } finally {
+            loading.unlock();
+        }
     }
 
     private TasteSpaceSnapshot loadSnapshot(int minCategorySamples) {

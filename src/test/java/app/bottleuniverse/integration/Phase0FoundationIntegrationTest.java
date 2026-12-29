@@ -7,6 +7,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.boot.web.embedded.tomcat.TomcatWebServer;
+import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
@@ -15,6 +17,8 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -33,6 +37,9 @@ class Phase0FoundationIntegrationTest extends PostgresRedisTestcontainersBase {
     @Autowired
     private AiProperties aiProperties;
 
+    @Autowired
+    private ServletWebServerApplicationContext webServerContext;
+
     @BeforeEach
     void cleanProducts() {
         jdbcClient.sql("DELETE FROM flavor_observations").update();
@@ -40,6 +47,15 @@ class Phase0FoundationIntegrationTest extends PostgresRedisTestcontainersBase {
         jdbcClient.sql("DELETE FROM scan_histories").update();
         jdbcClient.sql("DELETE FROM user_products").update();
         jdbcClient.sql("DELETE FROM products").update();
+    }
+
+    @Test
+    void requestsRunOnPlatformThreads() throws Exception {
+        CompletableFuture<Boolean> virtual = new CompletableFuture<>();
+        ((TomcatWebServer) webServerContext.getWebServer()).getTomcat().getConnector().getProtocolHandler().getExecutor()
+                .execute(() -> virtual.complete(Thread.currentThread().isVirtual()));
+
+        assertThat(virtual.get(5, TimeUnit.SECONDS)).as("application.yml의 spring.threads.virtual.enabled 설명 참고").isFalse();
     }
 
     @Test

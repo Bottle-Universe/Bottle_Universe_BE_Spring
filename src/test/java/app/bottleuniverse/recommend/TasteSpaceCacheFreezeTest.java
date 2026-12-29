@@ -12,6 +12,7 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.function.BooleanSupplier;
 
@@ -48,17 +49,19 @@ class TasteSpaceCacheFreezeTest {
             TasteSpaceCacheService service = new TasteSpaceCacheService(repository);
             Connection lastConnection = pool.getConnection();
             List<Thread> requests = new ArrayList<>();
+            List<Throwable> failures = new CopyOnWriteArrayList<>();
+            Thread.Builder newRequest = Thread.ofVirtual().uncaughtExceptionHandler((thread, ex) -> failures.add(ex));
 
             // 추천 요청 하나가 DB 연결을 쥐고 스냅샷을 읽는다.
-            requests.add(Thread.startVirtualThread(() -> service.getSnapshot(30)));
+            requests.add(newRequest.start(() -> service.getSnapshot(30)));
             reading.await();
             // 다른 요청은 남은 연결이 없어 기다린다.
-            Thread borrower = Thread.startVirtualThread(() -> borrow(pool));
+            Thread borrower = newRequest.start(() -> borrow(pool));
             requests.add(borrower);
             waitUntil(() -> pool.getHikariPoolMXBean().getThreadsAwaitingConnection() == 1 && isWaiting(borrower));
             // 그사이 추천 요청이 더 들어와 같은 스냅샷을 기다린다.
             for (int i = 1; i < CARRIERS; i++) {
-                Thread waiting = Thread.startVirtualThread(() -> service.getSnapshot(30));
+                Thread waiting = newRequest.start(() -> service.getSnapshot(30));
                 requests.add(waiting);
                 waitUntil(() -> isWaiting(waiting));
             }
@@ -73,6 +76,7 @@ class TasteSpaceCacheFreezeTest {
             // 멈췄다면 연결을 버려야 헛도는 스레드가 끝난다.
             pool.getHikariPoolMXBean().softEvictConnections();
             assertThat(finished).as("모든 요청이 끝난다").isTrue();
+            assertThat(failures).as("예외로 끝난 요청").isEmpty();
             verify(repository).findActiveFlavorProfiles(); // 기다린 요청은 앞선 요청이 읽은 것을 쓴다.
         }
     }

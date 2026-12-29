@@ -6,7 +6,7 @@
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20(pgvector)-4169E1?logo=postgresql&logoColor=white)
 ![Redis](https://img.shields.io/badge/Redis-7-DC382D?logo=redis&logoColor=white)
 
-> 기존 FastAPI 단일 백엔드(`Bottle_Universe_BE`, 39개 API · 16.8만 건 주류 카탈로그)의 **실운영 병목·런타임 장애·동시성 한계를 해결**하기 위해 **Java 21(Virtual Threads) / Spring Boot 3.4 Core + Stateless Python 3.10 AI Microservice** 하이브리드 아키텍처로 재구축한 백엔드 프로젝트입니다.
+> 기존 FastAPI 단일 백엔드(`Bottle_Universe_BE`, 39개 API · 16.8만 건 주류 카탈로그)의 **실운영 병목·런타임 장애·동시성 한계를 해결**하기 위해 **Java 21 / Spring Boot 3.4 Core + Stateless Python 3.10 AI Microservice** 하이브리드 아키텍처로 재구축한 백엔드 프로젝트입니다.
 
 ---
 
@@ -24,7 +24,7 @@
 flowchart LR
     Client["Expo Web / Android Client<br/>(39 APIs · Zero FE Changes)"] --> Core
 
-    subgraph Core["Spring Boot 3.4.5 Core (Java 21 Virtual Threads)"]
+    subgraph Core["Spring Boot 3.4.5 Core (Java 21)"]
         Auth["Auth & Security<br/>Argon2id · HS256 · Redis Lua RL"]
         Catalog["Dogam · Catalog · Personal<br/>country_iso Index · Keyset · SSRF Proxy"]
         Review["Reviews · Flavor · Recommend<br/>StrictInt · TasteSpace L1 · Async Worker"]
@@ -60,7 +60,7 @@ flowchart LR
 
 | 영역 | 기술 |
 |---|---|
-| **Core Runtime** | Java 21 LTS (Virtual Threads), Spring Boot 3.4.5, Spring Security, Spring Data JPA + `JdbcClient` + QueryDSL 5.1 |
+| **Core Runtime** | Java 21 LTS, Spring Boot 3.4.5, Spring Security, Spring Data JPA + `JdbcClient` + QueryDSL 5.1 |
 | **Database & Migration** | PostgreSQL 16 (`pgvector`, `pg_trgm`, `tsvector`, Partial Index, `SKIP LOCKED`), Flyway |
 | **Cache & Resilience** | Caffeine (L1), Redis 7 (Rate Limit Lua · L2), Resilience4j 2.2 (`CircuitBreaker`, `Bulkhead`) |
 | **AI Microservice** | Python 3.10, FastAPI, BizRouter (Anthropic SDK), `umap-learn` / `scikit-learn` / `numpy` |

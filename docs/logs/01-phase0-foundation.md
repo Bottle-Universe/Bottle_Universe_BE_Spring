@@ -38,7 +38,7 @@
   - Java 21 Toolchain, Spring Boot 3.4.5, JPA + QueryDSL 5.1.0(`jakarta`), Flyway(PostgreSQL), Redis + Caffeine, Resilience4j 2.2.0, Actuator + Prometheus, Testcontainers BOM 1.21.4
   - macOS Colima 소켓 자동 감지 및 Docker Engine 29+ 대응(`systemProperty("api.version", "1.44")`)
 - `docker-compose.yml`, `.env.example`, `src/main/resources/application.yml`:
-  - `spring.threads.virtual.enabled=true`, `open-in-view=false`, `ddl-auto=validate`, `SNAKE_CASE` 직렬화, UTC 타임존
+  - `spring.threads.virtual.enabled=true`(2026-12-29에 끔, [이유](../troubleshooting/02-virtual-thread-freeze.md)), `open-in-view=false`, `ddl-auto=validate`, `SNAKE_CASE` 직렬화, UTC 타임존
   - `aiVision` / `aiEnrich` / `aiReviewAnalysis` Resilience4j CircuitBreaker·Bulkhead·TimeLimiter 정책 사전 구성
 - `src/main/resources/db/migration/V1__baseline_from_alembic_0007.sql`:
   - Alembic `0001_auth` ~ `0007_products_country_name` 최종 상태와 1:1 일치하는 **11개 테이블, 1개 Materialized View(`product_term_stats`), 1개 트리거 함수(`catalog_search_document`), 모든 CHECK/UNIQUE/GIN/Partial Index** 반영

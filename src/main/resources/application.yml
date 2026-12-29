@@ -3,7 +3,10 @@ spring:
     name: bottle-universe-be
   threads:
     virtual:
-      enabled: true
+      # 켜지 않는다. Java 21의 가상 스레드는 synchronized 안에서 기다릴 때 일꾼 스레드를 놓지 않는다.
+      # 운영 서버는 CPU가 2개라 일꾼도 2개뿐이고, 둘이 서로를 기다리면 /health까지 모두 멈춘다(2026-12-29).
+      # Java 24부터는 놓으므로(JEP 491) 올린 뒤에는 다시 켤 수 있다.
+      enabled: false
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:55432/bottle_universe}
     username: ${DB_USERNAME:bottle}

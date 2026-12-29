@@ -28,7 +28,8 @@ docs/
 │   ├── 02-recommendation-cache-benchmark.md
 │   └── 03-end-to-end-load-and-chaos-test.md
 └── troubleshooting/                           # 기술 트러블슈팅 기록
-    └── 01-testcontainers-docker29-api-version.md
+    ├── 01-testcontainers-docker29-api-version.md
+    └── 02-virtual-thread-freeze.md
 ```
 
 ---
@@ -41,7 +42,7 @@ docs/
 | **Phase 0** | Spring Boot 3.4 / Java 21 기반 구축, Flyway `V1` 승계, `422` 오류 봉투, 3종 커서, Testcontainers | 완료 | [01-phase0-foundation.md](./logs/01-phase0-foundation.md) | [ADR-0002](./adr/0002-persistence-and-flyway-migration-strategy.md) | [Testcontainers Docker 29 대응](./troubleshooting/01-testcontainers-docker29-api-version.md) |
 | **Phase 1** | 인증 9개 API 무중단 호환(Argon2id/HS256), `V2` Refresh Family 탈취 감지 · Grace Window, Redis Lua Rate Limit | 완료 | [02-phase1-auth-security.md](./logs/02-phase1-auth-security.md) | [ADR-0004](./adr/0004-refresh-token-family-and-zero-downtime-auth.md) | — |
 | **Phase 2** | 도감 `V3` `country_iso` 복합 부분 인덱스 · `pg_trgm`, 상품 상세 · 이미지 프록시, 보관함(`tasted:batch`) · 스캔 이력 | 완료 | [03-phase2-catalog-dogam-personal.md](./logs/03-phase2-catalog-dogam-personal.md) | [ADR-0003](./adr/0003-dogam-performance-optimization-strategy.md) | [도감 쿼리 최적화 벤치마크](./benchmarks/01-dogam-query-optimization.md) |
-| **Phase 3** | 리뷰 CRUD(`StrictInt`/`content_version`), 15축 실시간 집계, `TasteSpace` 백분위 추천 캐시, 취향 리포트 | 완료 | [04-phase3-reviews-flavor-recommend.md](./logs/04-phase3-reviews-flavor-recommend.md) | [ADR-0002](./adr/0002-persistence-and-flyway-migration-strategy.md) | [추천 캐시 벤치마크](./benchmarks/02-recommendation-cache-benchmark.md) |
+| **Phase 3** | 리뷰 CRUD(`StrictInt`/`content_version`), 15축 실시간 집계, `TasteSpace` 백분위 추천 캐시, 취향 리포트 | 완료 | [04-phase3-reviews-flavor-recommend.md](./logs/04-phase3-reviews-flavor-recommend.md) | [ADR-0002](./adr/0002-persistence-and-flyway-migration-strategy.md) | [추천 캐시 벤치마크](./benchmarks/02-recommendation-cache-benchmark.md) · [추천 캐시로 서버가 멈춘 문제](./troubleshooting/02-virtual-thread-freeze.md) |
 | **Phase 4** | 하이브리드 검색(`Matcher` DF/IDF · `SequenceMatcher`), `V4` 3D 좌표, Resilience4j 장애 격리, 긴 리뷰 워커, Python 3.10 AI 분리 | 완료 | [05-phase4-ai-isolation-and-cutover.md](./logs/05-phase4-ai-isolation-and-cutover.md) | [ADR-0001](./adr/0001-hybrid-architecture-spring-core-python-ai.md) | [통합 검증 & 카오스 리포트](./benchmarks/03-end-to-end-load-and-chaos-test.md) |
 
 ---

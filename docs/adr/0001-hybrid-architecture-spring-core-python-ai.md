@@ -41,7 +41,7 @@
 
 ### 대안 C: Spring Boot Core(단일 진입점 · 단일 DB 소유) + Stateless Python AI Microservice 경량 분리
 - **설명**:
-  - **Spring Boot Core (Java 21 + Virtual Threads)**가 39개 전체 외부 API, 인증/인가, PostgreSQL 단독 소유(Flyway), 카탈로그 하이브리드 검색(`Matcher`), 도감, 리뷰/집계, 추천(`TasteSpace`), 보관함, 비동기 큐(`FOR UPDATE SKIP LOCKED`), 캐시, **Resilience4j 장애 격리**를 전담한다.
+  - **Spring Boot Core (Java 21 + Virtual Threads, 2026-12-29부터 [플랫폼 스레드](../troubleshooting/02-virtual-thread-freeze.md))**가 39개 전체 외부 API, 인증/인가, PostgreSQL 단독 소유(Flyway), 카탈로그 하이브리드 검색(`Matcher`), 도감, 리뷰/집계, 추천(`TasteSpace`), 보관함, 비동기 큐(`FOR UPDATE SKIP LOCKED`), 캐시, **Resilience4j 장애 격리**를 전담한다.
   - **Python AI Microservice (Python 3.10 고정, DB 무접근)**는 내부망 전용 엔드포인트 5종(`/internal/v1/vision/extract`, `/internal/v1/enrich`, `/internal/v1/reviews/analyze`, `/internal/v1/flavor/vectorize`, `/internal/v1/flavor/position`)만 제공하는 순수 Stateless 추론기로 축소한다.
   - 상품 3D 좌표는 DB(`product_flavors`)에 사전 계산·영속화하여 `/lookup` 시점의 런타임 AI/UMAP 의존성을 제거한다.
 

@@ -74,9 +74,13 @@ public class ProductDetailService {
     }
 
     public ProductDetailOut getProduct(String productId, AuthenticatedUser user) {
+        // 이 출처의 와인 도수는 품종마다 값 하나로 채운 추정치다. 11만 건을 고쳐 쓰는 대신 읽을 때 표시한다.
         ProductRow product = jdbcClient.sql("""
                 SELECT id, name, name_orig, name_ko, name_en, brand, category, variety, style_orig, vintage,
-                       abv, abv_estimated, country, country_iso, region, description,
+                       abv,
+                       abv_estimated OR (category = '와인' AND abv IS NOT NULL
+                           AND source = 'winemag-data-130k (Wine Enthusiast)') AS abv_estimated,
+                       country, country_iso, region, description,
                        attributes::text AS attributes_json, image_url, source, is_active
                 FROM products
                 WHERE id = :id

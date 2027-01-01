@@ -69,6 +69,7 @@ docs/
 - **배경**: 긴 리뷰 LLM 분석 중 사용자가 리뷰를 수정·전환·삭제할 때 Stale Write 위험이 존재하고, 추천·취향 리포트가 매 요청마다 전체 평가 행을 실시간 집계함.
 - **해결**: `FOR UPDATE SKIP LOCKED` 임대 커밋 → 무잠금 AI 호출·원문 인용 검증 → `FOR UPDATE` + `content_version` 일치 시에만 반영하는 3단계 워커와, 세대(Generation) 키 격리 + Single-Flight Caffeine L1 `TasteSpace` 캐시(`AFTER_COMMIT` 무효화) 적용.
 - **검증**: 1,000상품/3,000관측치 기준 추천 **`p50 12.117ms → 3.353ms (3.6x)`**, **`p95 17.393ms → 5.207ms (3.3x)`** ([추천 캐시 벤치마크](./benchmarks/02-recommendation-cache-benchmark.md)).
+- **후속 (2027-01-01)**: 추천 후보를 13만 5천 개로 늘려도 모두 견줄 수 있게 계산 방식을 바꿈. 열 명이 함께 쓸 때 **`851ms → 38ms`**. 사진이나 한국어 이름이 있는 술은 순위 점수에 5%를 더함 ([Phase 3 일지 5절](./logs/04-phase3-reviews-flavor-recommend.md)).
 
 ### 5. 프론트엔드 수정 없는 39개 API 계약 호환 및 인증 보안 고도화
 - **배경**: 운영 중인 Expo Web / Android 앱이 39개 API 계약, `422 validation_error` 봉투, `pwdlib` Argon2id 해시, Raw UTF-8 HS256 JWT에 결합되어 있으며, Refresh 동시 갱신 경합 및 탈취 재사용 감지가 필요함.

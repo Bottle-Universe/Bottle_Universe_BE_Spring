@@ -55,16 +55,17 @@ public class ReviewRepository {
         }
     }
 
+    /**
+     * 추천에 쓰는 상품 하나(묶음이면 묶음 하나)의 향미 평균.
+     *
+     * @param showable 사진이나 한국어 이름이 있어 화면에서 알아보기 쉬운 상품
+     */
     public record FlavorProfile(
             String productId,
-            String name,
-            String nameKo,
-            String nameEn,
             String brand,
             String category,
-            String imageUrl,
+            boolean showable,
             Map<String, Double> averages,
-            Map<String, Long> counts,
             long userReviewCount,
             long aiEvaluationCount
     ) {
@@ -173,7 +174,36 @@ public class ReviewRepository {
                 .single();
     }
 
-    /** 묶음마다 프로필 하나만 만들어 같은 술이 추천에 겹쳐 나오거나 분포에 두 번 세이지 않게 한다. */
+    public record ProductLabel(String name, String nameKo, String nameEn, String imageUrl) {
+    }
+
+    /** 추천 결과에 보여 줄 이름과 사진. 그사이 내린 상품은 빠진다. */
+    public Map<String, ProductLabel> findProductLabels(List<String> productIds) {
+        Map<String, ProductLabel> labels = new HashMap<>();
+        if (productIds.isEmpty()) {
+            return labels;
+        }
+        jdbcClient.sql("""
+                SELECT id, name, name_ko, name_en, image_url
+                FROM products
+                WHERE id IN (:ids) AND is_active = true
+                """)
+                .param("ids", productIds)
+                .query(rs -> {
+                    labels.put(rs.getString("id"), new ProductLabel(
+                            rs.getString("name"),
+                            rs.getString("name_ko"),
+                            rs.getString("name_en"),
+                            rs.getString("image_url")
+                    ));
+                });
+        return labels;
+    }
+
+    /**
+     * 묶음마다 프로필 하나만 만들어 같은 술이 추천에 겹쳐 나오거나 분포에 두 번 세이지 않게 한다.
+     * 상품 표는 넓어서 다 읽으면 느리다. V13의 두 인덱스에 있는 열만 써서 표를 읽지 않게 한다.
+     */
     public List<FlavorProfile> findActiveFlavorProfiles() {
         StringBuilder selectCols = new StringBuilder();
         for (String axis : FlavorAxes.AXES) {
@@ -182,17 +212,16 @@ public class ReviewRepository {
         }
         String sql = """
                 SELECT (array_agg(p.id ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS product_id,
-                       (array_agg(p.name ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS name,
-                       (array_agg(p.name_ko ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS name_ko,
-                       (array_agg(p.name_en ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS name_en,
                        (array_agg(p.brand ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS brand,
-                       (array_agg(p.image_url ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS image_url,
+                       (array_agg(shown.id IS NOT NULL ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS showable,
                        p.category,
                 """ + selectCols + """
                 COUNT(*) FILTER (WHERE fo.source_type IN ('short_review', 'long_review_llm', 'external_review')) AS user_review_count,
                 COUNT(*) FILTER (WHERE fo.source_type = 'product_ai') AS ai_evaluation_count
                 FROM flavor_observations fo
                 JOIN products p ON p.id = fo.product_id
+                LEFT JOIN products shown ON shown.id = p.id AND shown.is_active = true
+                      AND (shown.image_url IS NOT NULL OR shown.name_ko IS NOT NULL)
                 LEFT JOIN product_groups g ON g.product_id = p.id
                 WHERE p.is_active = true
                 GROUP BY COALESCE(g.group_id, p.id), p.category
@@ -201,26 +230,19 @@ public class ReviewRepository {
         return List.copyOf(jdbcClient.sql(sql)
                 .query((rs, rowNum) -> {
                     Map<String, Double> averages = new LinkedHashMap<>();
-                    Map<String, Long> counts = new LinkedHashMap<>();
                     for (String axis : FlavorAxes.AXES) {
                         long cnt = rs.getLong("cnt_" + axis);
                         if (cnt > 0) {
-                            long sum = rs.getLong("sum_" + axis);
-                            averages.put(axis, (double) sum / cnt);
-                            counts.put(axis, cnt);
+                            averages.put(axis, (double) rs.getLong("sum_" + axis) / cnt);
                         }
                     }
                     String brand = rs.getString("brand");
                     return new FlavorProfile(
                             rs.getString("product_id"),
-                            rs.getString("name"),
-                            rs.getString("name_ko"),
-                            rs.getString("name_en"),
                             brand != null ? brand : "",
                             rs.getString("category"),
-                            rs.getString("image_url"),
+                            rs.getBoolean("showable"),
                             Collections.unmodifiableMap(averages),
-                            Collections.unmodifiableMap(counts),
                             rs.getLong("user_review_count"),
                             rs.getLong("ai_evaluation_count")
                     );

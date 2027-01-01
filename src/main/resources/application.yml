@@ -116,6 +116,7 @@ app:
     recommend-signature-max-gap: ${RECOMMEND_SIGNATURE_MAX_GAP:0.25}
     recommend-cross-category-ratio: ${RECOMMEND_CROSS_CATEGORY_RATIO:0.34}
     recommend-trust-bonus: ${RECOMMEND_TRUST_BONUS:0.05}
+    recommend-showable-bonus: ${RECOMMEND_SHOWABLE_BONUS:0.05}
     recommend-min-category-samples: ${RECOMMEND_MIN_CATEGORY_SAMPLES:30}
     recommend-reason-max-gap: ${RECOMMEND_REASON_MAX_GAP:0.2}
     analysis-max-attempts: ${REVIEW_ANALYSIS_MAX_ATTEMPTS:3}

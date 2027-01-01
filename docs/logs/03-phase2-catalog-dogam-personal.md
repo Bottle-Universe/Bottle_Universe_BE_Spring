@@ -170,3 +170,10 @@
   DELETE FROM flyway_schema_history WHERE version = '12';
   COMMIT;
   ```
+
+---
+
+## 7. 와인 도수의 추정 표시 (2027-01-01 추가)
+
+- **배경**: `winemag-data-130k (Wine Enthusiast)`에서 온 와인 도수는 품종마다 값 하나로 채운 추정치인데, 11만 7천여 건의 `abv_estimated`가 `false`로 들어 있다.
+- **해결**: 행을 고쳐 쓰는 대신 `GET /v1/products/{productId}`가 출처를 보고 `abv_estimated: true`로 답한다. 한꺼번에 많은 상품을 고치면 작은 운영 DB가 느려지기 때문이다. DB에 이미 `true`인 상품은 그대로다.

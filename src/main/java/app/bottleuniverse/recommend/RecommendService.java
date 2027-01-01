@@ -6,6 +6,7 @@ import app.bottleuniverse.review.ReviewService;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
+import java.util.Map;
 
 @Service
 public class RecommendService {
@@ -13,12 +14,15 @@ public class RecommendService {
     private final ReviewService reviewService;
     private final TasteSpaceCacheService tasteSpaceCacheService;
     private final ReviewProperties reviewProperties;
+    private final ReviewRepository reviewRepository;
 
     public RecommendService(
+            ReviewRepository reviewRepository,
             ReviewService reviewService,
             TasteSpaceCacheService tasteSpaceCacheService,
             ReviewProperties reviewProperties
     ) {
+        this.reviewRepository = reviewRepository;
         this.reviewService = reviewService;
         this.tasteSpaceCacheService = tasteSpaceCacheService;
         this.reviewProperties = reviewProperties;
@@ -37,6 +41,7 @@ public class RecommendService {
                 reviewProperties.getRecommendSignatureMaxGap(),
                 reviewProperties.getRecommendCrossCategoryRatio(),
                 reviewProperties.getRecommendTrustBonus(),
+                reviewProperties.getRecommendShowableBonus(),
                 reviewProperties.getRecommendMinCategorySamples(),
                 reviewProperties.getRecommendReasonMaxGap()
         );
@@ -47,39 +52,20 @@ public class RecommendService {
         int knownAxes = base != null ? base.averages().size() : 0;
 
         List<RecommendEngine.Recommendation> recs = base != null
-                ? RecommendEngine.recommend(base, snapshot.profiles(), settings, limit, snapshot.space())
+                ? RecommendEngine.recommend(base, snapshot.candidates(), settings, limit)
                 : List.of();
+
+        // 이름과 사진은 고른 술만 읽는다. 모든 후보의 것을 읽으면 상품 표 전체를 읽게 된다.
+        Map<String, ReviewRepository.ProductLabel> labels = reviewRepository.findProductLabels(
+                recs.stream().map(rec -> rec.profile().productId()).toList());
 
         long baseUserReviews = base != null ? base.userReviewCount() : 0L;
         boolean baseIncludesAi = base != null && base.aiEvaluationCount() > 0;
         String status = knownAxes >= settings.minCommonAxes() ? "ok" : "insufficient_flavor_data";
 
         List<RecommendDtos.RecommendationOut> items = recs.stream()
-                .map(rec -> new RecommendDtos.RecommendationOut(
-                        new RecommendDtos.RecommendedProductOut(
-                                rec.profile().productId(),
-                                rec.profile().name(),
-                                rec.profile().nameKo(),
-                                rec.profile().nameEn(),
-                                rec.profile().brand(),
-                                rec.profile().category(),
-                                rec.profile().imageUrl()
-                        ),
-                        RecommendEngine.roundHalfEven(rec.similarity(), 3),
-                        RecommendEngine.roundHalfEven(rec.rankScore(), 6),
-                        rec.commonAxes(),
-                        rec.profile().userReviewCount(),
-                        rec.profile().aiEvaluationCount(),
-                        !rec.trusted(),
-                        rec.profile().aiEvaluationCount() > 0,
-                        rec.crossCategory(),
-                        rec.reasons().stream()
-                                .map(m -> new RecommendDtos.AxisMatchOut(
-                                        m.axis(), m.label(), m.base(), m.candidate(), m.baseLevel(), m.candidateLevel()
-                                ))
-                                .toList(),
-                        rec.reasonText()
-                ))
+                .filter(rec -> labels.containsKey(rec.profile().productId())) // 스냅샷을 만든 뒤 내린 상품
+                .map(rec -> toOut(rec, labels.get(rec.profile().productId())))
                 .toList();
 
         return new RecommendDtos.RecommendationsOut(
@@ -97,6 +83,38 @@ public class RecommendService {
                         settings.minUserReviews(),
                         settings.minSimilarity()
                 )
+        );
+    }
+
+    private static RecommendDtos.RecommendationOut toOut(
+            RecommendEngine.Recommendation rec,
+            ReviewRepository.ProductLabel label
+    ) {
+        ReviewRepository.FlavorProfile profile = rec.profile();
+        return new RecommendDtos.RecommendationOut(
+                new RecommendDtos.RecommendedProductOut(
+                        profile.productId(),
+                        label.name(),
+                        label.nameKo(),
+                        label.nameEn(),
+                        profile.brand(),
+                        profile.category(),
+                        label.imageUrl()
+                ),
+                RecommendEngine.roundHalfEven(rec.similarity(), 3),
+                RecommendEngine.roundHalfEven(rec.rankScore(), 6),
+                rec.commonAxes(),
+                profile.userReviewCount(),
+                profile.aiEvaluationCount(),
+                !rec.trusted(),
+                profile.aiEvaluationCount() > 0,
+                rec.crossCategory(),
+                rec.reasons().stream()
+                        .map(m -> new RecommendDtos.AxisMatchOut(
+                                m.axis(), m.label(), m.base(), m.candidate(), m.baseLevel(), m.candidateLevel()
+                        ))
+                        .toList(),
+                rec.reasonText()
         );
     }
 }

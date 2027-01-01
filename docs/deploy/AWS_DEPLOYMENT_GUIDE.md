@@ -142,7 +142,7 @@ PGPASSWORD="${DB_PASSWORD}" PGSSLMODE=require psql \
 
 ---
 
-## 5. 애플리케이션 기동 (Flyway `V1→V12` 자동 승계) 및 3D 향미 좌표 백필
+## 5. 애플리케이션 기동 (Flyway `V1→V13` 자동 승계) 및 3D 향미 좌표 백필
 
 ```bash
 cd /opt/bottle-universe
@@ -150,7 +150,7 @@ cd /opt/bottle-universe
 # 1. 전체 스택 기동 (초기 로컬 이미지 빌드)
 docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
 
-# 2. Flyway V1 베이스라인 마킹 및 V2~V12 적용 로그 확인
+# 2. Flyway V1 베이스라인 마킹 및 V2~V13 적용 로그 확인
 docker compose --env-file .env.prod -f docker-compose.prod.yml logs -f spring-core
 
 # 3. 카탈로그에서 빠진 상품 넣기 (먼저 --dry-run으로 넣을 상품 확인)
@@ -227,7 +227,7 @@ aws s3 cp ./webp/ "s3://<상품 사진 버킷>/products/" --recursive \
   --content-type image/webp --cache-control "public, max-age=86400"
 ```
 
-올린 뒤 `products.image_url`을 `<product_images_base_url>/<파일 이름>`으로 바꿉니다. 추천 응답에는 캐시 때문에 최대 5분 뒤에 반영됩니다.
+올린 뒤 `products.image_url`을 `<product_images_base_url>/<파일 이름>`으로 바꿉니다. 추천 응답에도 바로 반영됩니다. 사진이 생긴 상품이 추천에서 조금 앞에 오는 것만 5분쯤 뒤에 반영됩니다.
 
 > **공개 전 확인**: `image_source = 's3:internal-test'`인 사진은 사용 허락을 확인하지 않은 내부 테스트용입니다. 앱을 외부에 공개하기 전에 교체하거나 내려야 합니다.
 

@@ -36,6 +36,9 @@ public class ReviewProperties {
     @DecimalMin("0.0")
     @DecimalMax("1.0")
     private double recommendTrustBonus = 0.05;
+    @DecimalMin("0.0")
+    @DecimalMax("1.0")
+    private double recommendShowableBonus = 0.05;
     @Min(1)
     private int recommendMinCategorySamples = 30;
     @DecimalMin("0.0")
@@ -68,6 +71,8 @@ public class ReviewProperties {
     public void setRecommendCrossCategoryRatio(double recommendCrossCategoryRatio) { this.recommendCrossCategoryRatio = recommendCrossCategoryRatio; }
     public double getRecommendTrustBonus() { return recommendTrustBonus; }
     public void setRecommendTrustBonus(double recommendTrustBonus) { this.recommendTrustBonus = recommendTrustBonus; }
+    public double getRecommendShowableBonus() { return recommendShowableBonus; }
+    public void setRecommendShowableBonus(double recommendShowableBonus) { this.recommendShowableBonus = recommendShowableBonus; }
     public int getRecommendMinCategorySamples() { return recommendMinCategorySamples; }
     public void setRecommendMinCategorySamples(int recommendMinCategorySamples) { this.recommendMinCategorySamples = recommendMinCategorySamples; }
     public double getRecommendReasonMaxGap() { return recommendReasonMaxGap; }

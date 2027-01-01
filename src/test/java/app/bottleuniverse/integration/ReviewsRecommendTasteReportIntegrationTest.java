@@ -11,6 +11,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.cache.Cache;
 import org.springframework.cache.CacheManager;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -19,6 +21,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
+import java.sql.Types;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -27,6 +30,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ReviewsRecommendTasteReportIntegrationTest extends PostgresRedisTestcontainersBase {
 
@@ -405,6 +409,64 @@ class ReviewsRecommendTasteReportIntegrationTest extends PostgresRedisTestcontai
         assertThat(recommendedIds("p1_dup")).containsExactly("p2_dup");
         Map<String, Object> remaining = restTemplate.getForEntity("/v1/products/p2_dup/flavor", Map.class).getBody();
         assertThat(((Number) remaining.get("external_scored_review_count")).longValue()).isEqualTo(1L);
+    }
+
+    /** V13: 원문이 없는 외부 리뷰 점수는 출처의 리뷰 식별자로 넣고, 사용자 리뷰로 센다. */
+    @Test
+    void externalScoresWithoutTextCountAsUserReviews() {
+        for (int i = 1; i <= 3; i++) {
+            insertScore("p1", "external_review", null, "site:" + i);
+        }
+        insertScore("p2", "external_review", null, "site:4");
+
+        Map<String, Object> flavor = restTemplate.getForEntity("/v1/products/p1/flavor", Map.class).getBody();
+        assertThat(flavor).containsEntry("external_scored_review_count", 3).containsEntry("user_review_count", 3)
+                .containsEntry("ai_evaluation_count", 0).containsEntry("insufficient_reviews", false);
+        assertThat(recommendedIds("p1")).containsExactly("p2");
+
+        assertThatThrownBy(() -> insertScore("p3", "external_review", null, "site:1"))
+                .as("같은 리뷰를 두 번 넣을 수 없다").isInstanceOf(DuplicateKeyException.class);
+        seedExternalObs("p3", 2, 7, 8, 8, 5);
+        jdbcClient.sql("DELETE FROM flavor_observations WHERE product_id = 'p3'").update();
+        assertThatThrownBy(() -> insertScore("p3", "external_review", "ext_p3", "site:5"))
+                .as("원문과 식별자를 함께 넣을 수 없다").isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> insertScore("p3", "external_review", null, null))
+                .as("출처가 없는 점수는 넣을 수 없다").isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> insertScore("p3", "product_ai", null, null))
+                .as("AI 평가의 식별자는 여전히 필요하다").isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    private void insertScore(String productId, String sourceType, String externalReviewId, String sourceKey) {
+        jdbcClient.sql("""
+                INSERT INTO flavor_observations (product_id, source_type, external_review_id, source_key,
+                                                 sweet, body, finish, peat_smoky, model_name, prompt_version)
+                VALUES (:productId, :sourceType, :externalReviewId, :sourceKey, 2, 7, 8, 9, 'claude-opus-5-5', 'v4')
+                """)
+                .param("productId", productId)
+                .param("sourceType", sourceType)
+                .param("externalReviewId", externalReviewId, Types.VARCHAR)
+                .param("sourceKey", sourceKey, Types.VARCHAR)
+                .update();
+    }
+
+    @Test
+    void productsWithPhotoOrKoreanNameComeSlightlyFirst() {
+        for (String productId : List.of("p1", "p2", "p3")) {
+            seedExternalObs(productId, 2, 7, 8, 8, 5);
+        }
+        assertThat(recommendedIds("p1")).containsExactly("p2", "p3");
+
+        jdbcClient.sql("UPDATE products SET name_ko = '야마자키 12년' WHERE id = 'p3'").update();
+        tasteSpaceCacheService.evictAll();
+        assertThat(recommendedIds("p1")).containsExactly("p3", "p2");
+
+        jdbcClient.sql("UPDATE products SET image_url = 'https://img.example/p2.webp' WHERE id = 'p2'").update();
+        tasteSpaceCacheService.evictAll();
+        assertThat(recommendedIds("p1")).containsExactly("p2", "p3");
+
+        // 스냅샷을 새로 읽기 전에 내린 상품은 바로 빠진다.
+        jdbcClient.sql("UPDATE products SET is_active = false WHERE id = 'p2'").update();
+        assertThat(recommendedIds("p1")).containsExactly("p3");
     }
 
     @SuppressWarnings("unchecked")

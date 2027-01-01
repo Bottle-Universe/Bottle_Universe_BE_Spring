@@ -304,6 +304,27 @@ class DogamCatalogPersonalIntegrationTest extends PostgresRedisTestcontainersBas
         assertThat(inactiveOther.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
     }
 
+    /** 품종마다 값 하나로 채운 와인 도수는 DB 표시가 빠져 있어도 추정치로 알린다. */
+    @Test
+    void wineStrengthFilledInByVarietyIsReportedAsEstimated() {
+        assertThat(abvEstimated("fr_1")).isFalse();
+
+        jdbcClient.sql("UPDATE products SET source = 'winemag-data-130k (Wine Enthusiast)' WHERE id IN ('fr_1', 'uk_1')")
+                .update();
+        assertThat(abvEstimated("fr_1")).isTrue();
+        assertThat(abvEstimated("uk_1")).as("와인만 해당한다").isFalse();
+
+        jdbcClient.sql("UPDATE products SET abv = NULL WHERE id = 'fr_1'").update();
+        assertThat(abvEstimated("fr_1")).as("도수가 없으면 추정치도 없다").isFalse();
+
+        jdbcClient.sql("UPDATE products SET abv_estimated = true WHERE id = 'uk_1'").update();
+        assertThat(abvEstimated("uk_1")).as("DB에 표시된 것은 그대로다").isTrue();
+    }
+
+    private boolean abvEstimated(String productId) {
+        return (boolean) restTemplate.getForEntity("/v1/products/" + productId, Map.class).getBody().get("abv_estimated");
+    }
+
     @Test
     @SuppressWarnings("unchecked")
     void personalCollectionCrudTastedBatchAtomicityAndMixedKeysetPagination() {

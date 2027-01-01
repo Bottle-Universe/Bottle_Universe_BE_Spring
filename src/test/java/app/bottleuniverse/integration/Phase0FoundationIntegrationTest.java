@@ -120,15 +120,45 @@ class Phase0FoundationIntegrationTest extends PostgresRedisTestcontainersBase {
                 CREATE TABLE legacy_alembic_sim.products (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
+                    brand TEXT NOT NULL DEFAULT '',
                     category TEXT NOT NULL DEFAULT '위스키',
                     country TEXT NOT NULL DEFAULT '',
                     region TEXT NOT NULL DEFAULT '',
+                    image_url TEXT,
                     is_active BOOLEAN NOT NULL DEFAULT true
                 )
                 """).update();
         jdbcClient.sql("""
                 INSERT INTO legacy_alembic_sim.products (id, name, category, country, region, is_active)
                 VALUES ('existing_1', 'Ardbeg 10', '위스키', '스코틀랜드', 'Islay', true)
+                """).update();
+        jdbcClient.sql("""
+                CREATE TABLE legacy_alembic_sim.flavor_observations (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    product_id TEXT NOT NULL,
+                    source_type VARCHAR(20) NOT NULL,
+                    review_id UUID,
+                    source_key TEXT,
+                    external_review_id TEXT,
+                    sweet SMALLINT,
+                    CONSTRAINT ck_flavor_observations_owner CHECK (
+                        (source_type IN ('short_review','long_review_llm')) = (review_id IS NOT NULL) AND
+                        (source_type = 'product_ai') = (source_key IS NOT NULL)
+                    ),
+                    CONSTRAINT ck_flavor_observations_external CHECK (
+                        (source_type <> 'external_review' OR external_review_id IS NOT NULL) AND
+                        (external_review_id IS NULL OR source_type IN ('external_review','product_ai'))
+                    )
+                )
+                """).update();
+        jdbcClient.sql("""
+                INSERT INTO legacy_alembic_sim.flavor_observations
+                    (product_id, source_type, review_id, source_key, external_review_id, sweet)
+                VALUES
+                    ('existing_1', 'short_review', gen_random_uuid(), NULL, NULL, 1),
+                    ('existing_1', 'external_review', NULL, NULL, 'ext_1', 2),
+                    ('existing_1', 'product_ai', NULL, 'ai:1', NULL, 3),
+                    ('existing_1', 'product_ai', NULL, 'ai:2', 'ext_2', 4)
                 """).update();
         jdbcClient.sql("""
                 CREATE TABLE legacy_alembic_sim.refresh_sessions (
@@ -162,6 +192,14 @@ class Phase0FoundationIntegrationTest extends PostgresRedisTestcontainersBase {
         String preservedName = jdbcClient.sql("SELECT name FROM " + legacySchema + ".products WHERE id = 'existing_1'")
                 .query(String.class).single();
         assertThat(preservedName).isEqualTo("Ardbeg 10");
+
+        // V13의 느슨한 제약에 기존 점수가 모두 맞고, 원문 없는 외부 점수도 들어간다
+        jdbcClient.sql("""
+                INSERT INTO legacy_alembic_sim.flavor_observations (product_id, source_type, source_key, sweet)
+                VALUES ('existing_1', 'external_review', 'site:1', 5)
+                """).update();
+        assertThat(jdbcClient.sql("SELECT sweet FROM " + legacySchema + ".flavor_observations ORDER BY sweet")
+                .query(Integer.class).list()).containsExactly(1, 2, 3, 4, 5);
 
         // V3 migration must backfill country_iso for legacy Alembic rows
         String backfilledIso = jdbcClient.sql("SELECT country_iso FROM " + legacySchema + ".products WHERE id = 'existing_1'")

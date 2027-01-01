@@ -7,7 +7,6 @@ import app.bottleuniverse.catalog.ProductNameSearch;
 import app.bottleuniverse.dogam.DogamRepository;
 import app.bottleuniverse.dogam.DogamRepository.NameLanguage;
 import app.bottleuniverse.recommend.TasteSpaceCacheService;
-import app.bottleuniverse.review.ReviewRepository;
 import app.bottleuniverse.support.PostgresRedisTestcontainersBase;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -67,9 +66,6 @@ class ProductDisplayNamesIntegrationTest extends PostgresRedisTestcontainersBase
 
     @Autowired
     private DogamRepository dogamRepository;
-
-    @Autowired
-    private ReviewRepository reviewRepository;
 
     private String userId;
     private HttpHeaders auth;
@@ -657,11 +653,13 @@ class ProductDisplayNamesIntegrationTest extends PostgresRedisTestcontainersBase
                 new HttpEntity<>(Map.of("type", "short", "scores", Map.of(
                         "sweet", 7, "acidity", 4, "umami", 8, "body", 5, "fruity", 9)), auth), Map.class);
 
-        assertThat(reviewRepository.findActiveFlavorProfiles())
-                .singleElement().satisfies(profile -> {
-                    assertThat(profile.nameKo()).isEqualTo("닷사이");
-                    assertThat(profile.nameEn()).isEqualTo("Dassai");
-                });
+        jdbcClient.sql("""
+                INSERT INTO flavor_observations (product_id, source_type, source_key, sweet, acidity, umami, fruity,
+                                                 model_name, prompt_version)
+                VALUES ('whisky_yama', 'product_ai', 'names', 7, 4, 8, 9, 'claude-opus-5-5', 'v2')
+                """).update();
+        tasteSpaceCacheService.evictAll();
+        assertNamed((Map<String, Object>) items(get("/v1/products/whisky_yama/recommendations")).get(0).get("product"));
         assertNamed(get("/v1/products/sake_dassai"));
         assertNamed((Map<String, Object>) items(get("/v1/users/me/products")).stream()
                 .map(item -> item.get("product"))

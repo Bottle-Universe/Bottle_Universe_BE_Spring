@@ -1,11 +1,15 @@
 package app.bottleuniverse.recommend;
 
+import app.bottleuniverse.flavor.FlavorAxes;
 import app.bottleuniverse.review.ReviewRepository;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -22,7 +26,21 @@ class RecommendEngineParityTest {
     private static ReviewRepository.FlavorProfile profile(
             String id, String brand, String category, Map<String, Double> averages, long userReviews
     ) {
-        return new ReviewRepository.FlavorProfile(id, id, null, null, brand, category, null, averages, Map.of(), userReviews, 0);
+        return profile(id, brand, category, false, averages, userReviews);
+    }
+
+    private static ReviewRepository.FlavorProfile profile(
+            String id, String brand, String category, boolean showable, Map<String, Double> averages, long userReviews
+    ) {
+        return new ReviewRepository.FlavorProfile(id, brand, category, showable, averages, userReviews, 0);
+    }
+
+    private static List<RecommendEngine.Recommendation> recommend(
+            ReviewRepository.FlavorProfile base, List<ReviewRepository.FlavorProfile> all,
+            RecommendEngine.Settings settings, int limit
+    ) {
+        TasteSpace space = new TasteSpace(all, settings.minCategorySamples());
+        return RecommendEngine.recommend(base, new CandidateTable(all, space), settings, limit);
     }
 
     @Test
@@ -61,7 +79,7 @@ class RecommendEngineParityTest {
                 Map.of("peat_smoky", 9.0, "body", 7.0, "finish", 8.0, "spicy", 5.0), 5);
 
         List<ReviewRepository.FlavorProfile> all = List.of(base, sherryNoPeat, peatedMatch);
-        var recs = RecommendEngine.recommend(base, all, settings, 10, null);
+        var recs = recommend(base, all, settings, 10);
 
         assertThat(recs).extracting(r -> r.profile().productId()).containsExactly("laphroaig");
         assertThat(recs.get(0).reasonText()).contains("피트·스모키").endsWith("수준이 비슷해요");
@@ -90,7 +108,7 @@ class RecommendEngineParityTest {
                 Map.of("sweet", 6.0, "fruity", 7.0, "alcohol", 8.0), 5);
 
         List<ReviewRepository.FlavorProfile> all = List.of(base, sameBrand1, sameBrand2, sameBrand3, wineMatch, beerInsufficient);
-        var recs = RecommendEngine.recommend(base, all, settings, 5, null);
+        var recs = recommend(base, all, settings, 5);
 
         assertThat(recs).extracting(r -> r.profile().productId())
                 .containsExactlyInAnyOrder("sb1", "sb2", "wine1");
@@ -98,6 +116,102 @@ class RecommendEngineParityTest {
         assertThat(wineRec.crossCategory()).isTrue();
         assertThat(wineRec.similarity()).isCloseTo(1.0, within(1e-9));
         assertThat(wineRec.commonAxes()).isEqualTo(3);
+    }
+
+    @Test
+    void showableProductsComeFirstOnlyWhenNearlyAsSimilar() {
+        var settings = RecommendEngine.Settings.defaults();
+        var base = profile("base", "A", "위스키", Map.of("sweet", 5.0, "fruity", 5.0, "body", 5.0), 5);
+        var same = profile("same", "B", "위스키", Map.of("sweet", 5.0, "fruity", 5.0, "body", 5.0), 5);
+        var closeWithPhoto = profile("close_photo", "C", "위스키", true,
+                Map.of("sweet", 5.0, "fruity", 5.0, "body", 6.0), 5);
+        var closeWithoutPhoto = profile("close_plain", "D", "위스키",
+                Map.of("sweet", 5.0, "fruity", 5.0, "body", 6.0), 5);
+        var farWithPhoto = profile("far_photo", "E", "위스키", true,
+                Map.of("sweet", 5.0, "fruity", 5.0, "body", 9.0), 5);
+
+        var recs = recommend(base, List.of(base, same, closeWithPhoto, closeWithoutPhoto, farWithPhoto), settings, 10);
+
+        // 유사도 0.967은 5%를 더해 1.0을 앞서지만, 0.867은 더해도 앞서지 못한다. 보여 주는 유사도는 그대로다.
+        assertThat(recs).extracting(r -> r.profile().productId())
+                .containsExactly("close_photo", "same", "close_plain", "far_photo");
+        assertThat(recs.get(0).similarity()).isEqualTo(recs.get(2).similarity());
+    }
+
+    /** 배열로 한꺼번에 계산한 결과가, 후보를 하나씩 견주어 모두 정렬한 결과와 같아야 한다. */
+    @Test
+    void rankingAllCandidatesAtOnceEqualsComparingThemOneByOne() {
+        Random random = new Random(20270101);
+        int compared = 0;
+        for (int round = 0; round < 60; round++) {
+            List<ReviewRepository.FlavorProfile> all = randomProfiles(random, 400);
+            // 표본이 모자라 점수를 10으로 나누는 경우와 백분위를 쓰는 경우를 번갈아 본다.
+            var settings = new RecommendEngine.Settings(3, 3, round % 3 == 0 ? 0.0 : 0.8, 0.2, 2, 0.9, 0.25, 0.34,
+                    0.05, 0.05, round % 2 == 0 ? 30 : 10_000, 0.2);
+            TasteSpace space = new TasteSpace(all, settings.minCategorySamples());
+            CandidateTable table = new CandidateTable(all, space);
+            for (int i = 0; i < 10; i++) {
+                var base = all.get(random.nextInt(all.size()));
+                int limit = 1 + random.nextInt(20);
+                var expected = compareOneByOne(base, all, settings, limit, space);
+                assertThat(RecommendEngine.recommend(base, table, settings, limit)).isEqualTo(expected);
+                compared += expected.size();
+            }
+        }
+        assertThat(compared).isGreaterThan(1_000);
+    }
+
+    private static List<ReviewRepository.FlavorProfile> randomProfiles(Random random, int count) {
+        List<String> categories = List.of("위스키", "와인", "맥주", "사케");
+        List<ReviewRepository.FlavorProfile> profiles = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            Map<String, Double> averages = new LinkedHashMap<>();
+            for (String axis : FlavorAxes.AXES) {
+                if (random.nextInt(3) > 0) {
+                    averages.put(axis, random.nextInt(21) / 2.0); // 값이 자주 겹쳐 같은 순위 점수도 나온다.
+                }
+            }
+            String brand = random.nextInt(4) == 0 ? "" : "Brand " + random.nextInt(15);
+            profiles.add(profile("p" + i, brand, categories.get(random.nextInt(4)), random.nextBoolean(),
+                    averages, random.nextInt(6)));
+        }
+        return profiles;
+    }
+
+    private static List<RecommendEngine.Recommendation> compareOneByOne(
+            ReviewRepository.FlavorProfile base, List<ReviewRepository.FlavorProfile> all,
+            RecommendEngine.Settings settings, int limit, TasteSpace space
+    ) {
+        if (base.averages().size() < settings.minCommonAxes()) {
+            return List.of();
+        }
+        Comparator<RecommendEngine.Recommendation> order = Comparator
+                .comparingDouble((RecommendEngine.Recommendation r) -> -r.rankScore())
+                .thenComparingLong(r -> -r.profile().userReviewCount())
+                .thenComparing(r -> r.profile().productId());
+        List<RecommendEngine.Recommendation> scored = all.stream()
+                .filter(candidate -> !candidate.productId().equals(base.productId()))
+                .map(candidate -> RecommendEngine.compare(base, candidate, settings, space, space.positions(base)))
+                .filter(rec -> rec != null && rec.similarity() >= settings.minSimilarity())
+                .sorted(order)
+                .toList();
+
+        int maxCross = Math.max(1, (int) (limit * settings.crossCategoryRatio()));
+        List<RecommendEngine.Recommendation> picked = new ArrayList<>();
+        // 첫 번째에는 다른 주종을 몫까지만 담고, 자리가 남으면 두 번째에 다른 주종으로 채운다.
+        for (boolean fillWithCross : new boolean[]{false, true}) {
+            for (RecommendEngine.Recommendation rec : scored) {
+                long crossTaken = picked.stream().filter(RecommendEngine.Recommendation::crossCategory).count();
+                String brand = rec.profile().brand();
+                long sameBrand = picked.stream().filter(r -> r.profile().brand().equals(brand)).count();
+                boolean allowed = fillWithCross ? rec.crossCategory() : !rec.crossCategory() || crossTaken < maxCross;
+                if (picked.size() < limit && allowed && !picked.contains(rec)
+                        && (brand.isEmpty() || sameBrand < settings.maxPerBrand())) {
+                    picked.add(rec);
+                }
+            }
+        }
+        return picked.stream().sorted(order).toList();
     }
 
     @Test
@@ -135,6 +249,7 @@ class RecommendEngineParityTest {
             cacheService.evictAll();
             releaseReaderA.countDown();
             assertThat(readerA.get().byProductId()).containsKey("stale_p");
+            assertThat(cacheService.cachedSnapshots()).as("아무도 찾지 않는 스냅샷은 남기지 않는다").isZero();
 
             // Reader C must NOT see stale_p; it must load fresh gen=1 snapshot
             var readerC = cacheService.getSnapshot(30);

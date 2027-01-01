@@ -6,6 +6,7 @@ import app.bottleuniverse.review.ReviewRepository;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -17,7 +18,8 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
- * {@code Bottle_Universe_BE/bottleuniverse/recommend/engine.py}의 순수 추천 알고리즘 1:1 이식.
+ * {@code Bottle_Universe_BE/bottleuniverse/recommend/engine.py}의 추천 알고리즘을 옮긴 것.
+ * 유사도와 고르는 규칙은 그대로이고, 알아보기 쉬운 상품을 조금 앞에 두는 {@code showableBonus}만 더했다.
  */
 public final class RecommendEngine {
 
@@ -36,11 +38,12 @@ public final class RecommendEngine {
             double signatureMaxGap,
             double crossCategoryRatio,
             double trustBonus,
+            double showableBonus,
             int minCategorySamples,
             double reasonMaxGap
     ) {
         public static Settings defaults() {
-            return new Settings(3, 3, 0.8, 0.2, 2, 0.9, 0.25, 0.34, 0.05, 30, 0.2);
+            return new Settings(3, 3, 0.8, 0.2, 2, 0.9, 0.25, 0.34, 0.05, 0.05, 30, 0.2);
         }
     }
 
@@ -149,9 +152,7 @@ public final class RecommendEngine {
             }
         }
         double overlap = totalWeight > 0.0 ? commonWeight / totalWeight : 0.0;
-        boolean trusted = candidate.userReviewCount() >= settings.minUserReviews();
-        double rankScore = similarity * (1.0 - settings.overlapWeight() + settings.overlapWeight() * overlap);
-        rankScore *= 1.0 + (trusted ? settings.trustBonus() : 0.0);
+        double rankScore = rankScore(candidate, similarity, overlap, settings);
 
         List<String> close = common.stream()
                 .filter(axis -> gaps.get(axis) <= settings.reasonMaxGap())
@@ -188,77 +189,220 @@ public final class RecommendEngine {
             ));
         }
 
-        return new Recommendation(candidate, similarity, rankScore, common.size(), trusted, cross, reasons);
+        return new Recommendation(candidate, similarity, rankScore, common.size(),
+                isTrusted(candidate, settings), cross, reasons);
     }
 
+    private static boolean isTrusted(ReviewRepository.FlavorProfile candidate, Settings settings) {
+        return candidate.userReviewCount() >= settings.minUserReviews();
+    }
+
+    private static double rankScore(
+            ReviewRepository.FlavorProfile candidate,
+            double similarity,
+            double overlap,
+            Settings settings
+    ) {
+        double score = similarity * (1.0 - settings.overlapWeight() + settings.overlapWeight() * overlap);
+        score *= 1.0 + (isTrusted(candidate, settings) ? settings.trustBonus() : 0.0);
+        score *= 1.0 + (candidate.showable() ? settings.showableBonus() : 0.0);
+        return score;
+    }
+
+    /**
+     * 모든 후보의 순위 점수를 배열로 계산하고, 결과에 담을 후보만 {@link #compare}로 이유까지 만든다.
+     * 후보를 거르는 조건과 점수는 {@link #compare}와 같아야 한다({@code RecommendEngineParityTest}가 견준다).
+     */
     public static List<Recommendation> recommend(
             ReviewRepository.FlavorProfile base,
-            List<ReviewRepository.FlavorProfile> candidates,
+            CandidateTable table,
             Settings settings,
-            int limit,
-            TasteSpace space
+            int limit
     ) {
         if (base == null || base.averages().size() < settings.minCommonAxes()) {
             return List.of();
         }
-        TasteSpace effectiveSpace = space != null ? space : new TasteSpace(candidates, settings.minCategorySamples());
-        Map<String, Double> basePositions = effectiveSpace.positions(base);
-
-        List<Recommendation> scored = new ArrayList<>();
-        for (ReviewRepository.FlavorProfile candidate : candidates) {
-            if (candidate.productId().equals(base.productId())) {
-                continue;
-            }
-            Recommendation rec = compare(base, candidate, settings, effectiveSpace, basePositions);
-            if (rec != null && rec.similarity() >= settings.minSimilarity()) {
-                scored.add(rec);
-            }
-        }
-        scored.sort(SORT_COMPARATOR);
+        Map<String, Double> basePositions = table.space().positions(base);
+        Ranking ranking = rank(base, basePositions, table, settings);
 
         int maxCross = Math.max(1, (int) (limit * settings.crossCategoryRatio()));
         List<Recommendation> picked = new ArrayList<>(limit);
-        Set<String> pickedIds = new HashSet<>();
         Map<String, Integer> brands = new HashMap<>();
-
+        List<Integer> heldBack = new ArrayList<>(); // 다른 주종의 몫이 차서 미뤄 둔 후보
         int crossTaken = 0;
-        for (Recommendation rec : scored) {
-            if (picked.size() >= limit) {
-                break;
-            }
-            if (rec.crossCategory() && crossTaken >= maxCross) {
+        while (picked.size() < limit && !ranking.isEmpty()) {
+            int i = ranking.poll();
+            ReviewRepository.FlavorProfile candidate = table.profile(i);
+            boolean cross = !candidate.category().equals(base.category());
+            if (cross && crossTaken >= maxCross) {
+                heldBack.add(i);
                 continue;
             }
-            if (tryTake(rec, settings.maxPerBrand(), brands, picked, pickedIds) && rec.crossCategory()) {
-                crossTaken++;
+            if (takeBrand(candidate, settings.maxPerBrand(), brands)) {
+                picked.add(compare(base, candidate, settings, table.space(), basePositions));
+                crossTaken += cross ? 1 : 0;
             }
         }
-        for (Recommendation rec : scored) {
+        for (int i : heldBack) {
             if (picked.size() >= limit) {
                 break;
             }
-            if (rec.crossCategory() && !pickedIds.contains(rec.profile().productId())) {
-                tryTake(rec, settings.maxPerBrand(), brands, picked, pickedIds);
+            if (takeBrand(table.profile(i), settings.maxPerBrand(), brands)) {
+                picked.add(compare(base, table.profile(i), settings, table.space(), basePositions));
             }
         }
         picked.sort(SORT_COMPARATOR);
         return picked;
     }
 
-    private static boolean tryTake(
-            Recommendation rec,
-            int maxPerBrand,
-            Map<String, Integer> brands,
-            List<Recommendation> picked,
-            Set<String> pickedIds
+    private static Ranking rank(
+            ReviewRepository.FlavorProfile base,
+            Map<String, Double> basePositions,
+            CandidateTable table,
+            Settings settings
     ) {
-        String brand = rec.profile().brand().strip().toLowerCase(Locale.ROOT);
+        int axes = basePositions.size();
+        int[] column = new int[axes];
+        double[] position = new double[axes];
+        boolean[] structural = new boolean[axes];
+        double weightSame = 0.0;
+        double weightCross = 0.0;
+        String signature = signatureAxis(basePositions, settings);
+        int signatureAt = -1;
+        int n = 0;
+        for (Map.Entry<String, Double> entry : basePositions.entrySet()) {
+            column[n] = FlavorAxes.AXES.indexOf(entry.getKey());
+            position[n] = entry.getValue();
+            structural[n] = FlavorAxes.STRUCTURAL_AXES.contains(entry.getKey());
+            weightSame += 1.0 + position[n];
+            weightCross += structural[n] ? 0.0 : 1.0 + position[n];
+            if (entry.getKey().equals(signature)) {
+                signatureAt = n;
+            }
+            n++;
+        }
+
+        Ranking ranking = new Ranking(table);
+        for (int i = 0; i < table.size(); i++) {
+            ReviewRepository.FlavorProfile candidate = table.profile(i);
+            boolean cross = !candidate.category().equals(base.category());
+            int common = 0;
+            double gapSum = 0.0;
+            double commonWeight = 0.0;
+            for (int k = 0; k < axes; k++) {
+                if (cross && structural[k]) {
+                    continue;
+                }
+                double other = table.position(i, column[k]);
+                if (other != other) { // NaN: 후보에 평가가 없는 항목
+                    continue;
+                }
+                common++;
+                gapSum += Math.abs(position[k] - other);
+                commonWeight += 1.0 + position[k];
+            }
+            if (common < settings.minCommonAxes()) {
+                continue;
+            }
+            if (signatureAt >= 0) {
+                double other = table.position(i, column[signatureAt]);
+                if (other != other || Math.abs(position[signatureAt] - other) > settings.signatureMaxGap()) {
+                    continue;
+                }
+            }
+            double similarity = 1.0 - gapSum / common;
+            if (similarity < settings.minSimilarity() || candidate.productId().equals(base.productId())) {
+                continue;
+            }
+            double totalWeight = cross ? weightCross : weightSame;
+            double overlap = totalWeight > 0.0 ? commonWeight / totalWeight : 0.0;
+            ranking.add(i, rankScore(candidate, similarity, overlap, settings));
+        }
+        ranking.heapify();
+        return ranking;
+    }
+
+    /** 순위가 높은 후보부터 하나씩 꺼내는 힙. 앞의 몇 개만 필요해 전체를 정렬하지 않는다. */
+    private static final class Ranking {
+        private final CandidateTable table;
+        private int[] index = new int[1024];
+        private double[] score = new double[1024];
+        private int size;
+
+        Ranking(CandidateTable table) {
+            this.table = table;
+        }
+
+        boolean isEmpty() {
+            return size == 0;
+        }
+
+        void add(int i, double rankScore) {
+            if (size == index.length) {
+                index = Arrays.copyOf(index, size * 2);
+                score = Arrays.copyOf(score, size * 2);
+            }
+            index[size] = i;
+            score[size++] = rankScore;
+        }
+
+        void heapify() {
+            for (int i = size / 2 - 1; i >= 0; i--) {
+                down(i);
+            }
+        }
+
+        int poll() {
+            int top = index[0];
+            size--;
+            index[0] = index[size];
+            score[0] = score[size];
+            down(0);
+            return top;
+        }
+
+        private void down(int at) {
+            while (true) {
+                int child = 2 * at + 1;
+                if (child >= size) {
+                    return;
+                }
+                if (child + 1 < size && before(child + 1, child)) {
+                    child++;
+                }
+                if (!before(child, at)) {
+                    return;
+                }
+                int i = index[at];
+                index[at] = index[child];
+                index[child] = i;
+                double s = score[at];
+                score[at] = score[child];
+                score[child] = s;
+                at = child;
+            }
+        }
+
+        /** {@link #SORT_COMPARATOR}와 같은 순서: 점수, 리뷰 수, 상품 ID. */
+        private boolean before(int a, int b) {
+            if (score[a] != score[b]) {
+                return score[a] > score[b];
+            }
+            ReviewRepository.FlavorProfile x = table.profile(index[a]);
+            ReviewRepository.FlavorProfile y = table.profile(index[b]);
+            if (x.userReviewCount() != y.userReviewCount()) {
+                return x.userReviewCount() > y.userReviewCount();
+            }
+            return x.productId().compareTo(y.productId()) < 0;
+        }
+    }
+
+    private static boolean takeBrand(ReviewRepository.FlavorProfile candidate, int maxPerBrand, Map<String, Integer> brands) {
+        String brand = candidate.brand().strip().toLowerCase(Locale.ROOT);
         if (!brand.isEmpty() && brands.getOrDefault(brand, 0) >= maxPerBrand) {
             return false;
         }
         brands.merge(brand, 1, Integer::sum);
-        picked.add(rec);
-        pickedIds.add(rec.profile().productId());
         return true;
     }
 

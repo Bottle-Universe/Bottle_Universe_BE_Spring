@@ -113,6 +113,11 @@ public final class LookupModels {
                     precomputedFlavor, null, null);
         }
 
+        public CatalogProductRecord withBrand(String newBrand) {
+            return new CatalogProductRecord(id, name, newBrand, category, variety, abv, country, region, description,
+                    attributes, source, precomputedFlavor, nameKo, nameEn);
+        }
+
         public boolean hasDisplayName() {
             return nameKo != null || nameEn != null;
         }

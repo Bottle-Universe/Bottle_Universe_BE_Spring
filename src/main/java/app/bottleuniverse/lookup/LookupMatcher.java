@@ -16,6 +16,9 @@ import java.util.Set;
  * 전역 {@code corpus_size} 및 {@code product_term_stats} DF/IDF를 주입받아
  * 후보 집합에 대해 lexical(0.6 Jaccard + 0.4 Ratcliff/Obershelp) + semantic(TF-IDF 코사인) +
  * 속성 소프트 리랭크(producer/age/vintage/abv/cask)를 정확히 동일하게 계산한다.
+ *
+ * <p>{@code brand}가 {@code attributes.producer}와 다른 상품만 이식한 계산과 다르다. 맥주는 {@code producer}에 이름 첫머리가,
+ * {@code brand}에 양조장이 있다. 라벨에서는 둘을 함께 읽기도 하고 하나만 읽기도 하므로 양쪽과 견준다.</p>
  */
 public final class LookupMatcher {
 
@@ -25,6 +28,8 @@ public final class LookupMatcher {
     private final List<LookupModels.CatalogProductRecord> products;
     private final List<String> keys;
     private final List<List<String>> docTokens;
+    /** {@code brand}를 {@code producer}로 바꾼 상품. 둘이 같으면 {@code null}. */
+    private final List<LookupModels.CatalogProductRecord> withoutBrand;
     private final Map<String, Long> df;
     private final Map<String, Double> idf;
     private final double defaultIdf;
@@ -38,6 +43,7 @@ public final class LookupMatcher {
         this.products = products;
         this.keys = new ArrayList<>(products.size());
         this.docTokens = new ArrayList<>(products.size());
+        this.withoutBrand = new ArrayList<>(products.size());
         long n = corpusSize != null ? corpusSize : products.size();
 
         Map<String, Long> localDf = new HashMap<>();
@@ -46,10 +52,10 @@ public final class LookupMatcher {
         for (int i = 0; i < products.size(); i++) {
             LookupModels.CatalogProductRecord p = products.get(i);
             String k = p.matchKey();
-            String dtStr = p.docText();
-            List<String> dt = dtStr.isEmpty() ? List.of() : List.of(dtStr.split(" "));
+            List<String> dt = docTokens(p);
             this.keys.add(k);
             this.docTokens.add(dt);
+            this.withoutBrand.add(withoutBrand(p));
 
             Set<String> uniqueDoc = new HashSet<>(dt);
             for (String t : uniqueDoc) {
@@ -74,6 +80,10 @@ public final class LookupMatcher {
     }
 
     public record RetrievedCandidate(int index, double lex, double sem) {
+
+        double base() {
+            return 0.55 * lex + 0.45 * sem;
+        }
     }
 
     public List<LookupModels.RankedCandidate> rank(LookupModels.LabelExtraction ex) {
@@ -112,9 +122,16 @@ public final class LookupMatcher {
         Map<String, Double> qvec = vec(qdoc);
         List<RetrievedCandidate> out = new ArrayList<>(cands.size());
         for (int idx : cands) {
-            double lex = lexScore(qkey, qset, idx);
-            double sem = cosine(qvec, vec(docTokens.get(idx)));
-            out.add(new RetrievedCandidate(idx, lex, sem));
+            RetrievedCandidate found = new RetrievedCandidate(
+                    idx, lexScore(qkey, qset, keys.get(idx)), cosine(qvec, vec(docTokens.get(idx))));
+            LookupModels.CatalogProductRecord plain = withoutBrand.get(idx);
+            if (plain != null) {
+                // 라벨에서 이름만 읽었으면 양조장의 단어가 점수를 깎으므로, 더 잘 맞는 쪽을 쓴다.
+                RetrievedCandidate byName = new RetrievedCandidate(
+                        idx, lexScore(qkey, qset, plain.matchKey()), cosine(qvec, vec(docTokens(plain))));
+                found = byName.base() > found.base() ? byName : found;
+            }
+            out.add(found);
         }
         return out;
     }
@@ -133,7 +150,7 @@ public final class LookupMatcher {
         for (RetrievedCandidate c : cands) {
             LookupModels.CatalogProductRecord p = products.get(c.index());
             Map<String, Object> a = p.attributes() != null ? p.attributes() : Map.of();
-            double base = 0.55 * c.lex() + 0.45 * c.sem();
+            double base = c.base();
             double boost = 0.0;
             Map<String, Object> why = new LinkedHashMap<>();
 
@@ -143,7 +160,7 @@ public final class LookupMatcher {
                         ? String.valueOf(rawProd)
                         : p.brand();
                 String pd = TextNormalizer.normText(candidateProducer);
-                if (!pd.isEmpty() && (pd.contains(qProd) || qProd.contains(pd))) {
+                if (isSameName(pd, qProd) || isSameName(TextNormalizer.normText(p.brand()), qProd)) {
                     boost += 0.12;
                     why.put("producer", "+0.12 match");
                 } else if (!pd.isEmpty()) {
@@ -240,8 +257,24 @@ public final class LookupMatcher {
         return sum;
     }
 
-    private double lexScore(String qkey, Set<String> qset, int idx) {
-        String k = keys.get(idx);
+    private static boolean isSameName(String name, String typed) {
+        return !name.isEmpty() && (name.contains(typed) || typed.contains(name));
+    }
+
+    private static List<String> docTokens(LookupModels.CatalogProductRecord product) {
+        String text = product.docText();
+        return text.isEmpty() ? List.of() : List.of(text.split(" "));
+    }
+
+    private static LookupModels.CatalogProductRecord withoutBrand(LookupModels.CatalogProductRecord product) {
+        Object producer = product.attributes() != null ? product.attributes().get("producer") : null;
+        if (producer == null || String.valueOf(producer).isBlank() || String.valueOf(producer).equals(product.brand())) {
+            return null;
+        }
+        return product.withBrand(String.valueOf(producer));
+    }
+
+    private static double lexScore(String qkey, Set<String> qset, String k) {
         Set<String> kset = k.isEmpty() ? Set.of() : new HashSet<>(List.of(k.split(" ")));
         Set<String> union = new HashSet<>(qset);
         union.addAll(kset);

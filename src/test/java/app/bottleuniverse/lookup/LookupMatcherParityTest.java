@@ -79,6 +79,43 @@ class LookupMatcherParityTest {
         assertTopHit(matcher, new LookupModels.LabelExtraction("Chateau Margaux", null, "2015", null, 13.5, null, "2015", "와인", null, 0.95), "v_margaux");
     }
 
+    @Test
+    void findsBeerByBreweryAndName() {
+        LookupMatcher matcher = new LookupMatcher(List.of(
+                beer("sierra", "Pale Ale", "Sierra Nevada Brewing Co."),
+                beer("deschutes", "Pale Ale", "Deschutes Brewery"),
+                beer("hite", "Hite", "Hite Brewery"),
+                beer("hite_stout", "Hite Stout", "Hite Brewery")
+        ), null, null);
+
+        assertTopHit(matcher, label("Deschutes Brewery", "Pale Ale"), "deschutes");
+        assertTopHit(matcher, label("Sierra Nevada", "Pale Ale"), "sierra");
+        // 이름이 양조장과 같은 맥주가 같은 양조장의 다른 맥주를 밀어내지 않는다.
+        assertTopHit(matcher, label("Hite Brewery Company LTD", "Stout"), "hite_stout");
+    }
+
+    @Test
+    void breweryDoesNotLowerScoreWhenOnlyNameIsRead() {
+        LookupModels.LabelExtraction nameOnly = label("Union Jack India Pale Ale", null);
+        LookupModels.CatalogProductRecord beer = beer("union", "Union Jack India Pale Ale", "Firestone Walker Brewing Co.");
+
+        double withBrewery = new LookupMatcher(List.of(beer), null, null).rank(nameOnly).get(0).score();
+        double withoutBrewery = new LookupMatcher(List.of(beer.withBrand(beer.name())), null, null)
+                .rank(nameOnly).get(0).score();
+
+        assertThat(withBrewery).isEqualTo(withoutBrewery);
+    }
+
+    private static LookupModels.LabelExtraction label(String producer, String expression) {
+        return new LookupModels.LabelExtraction(
+                producer, null, expression, null, null, null, null, "맥주", null, 0.95);
+    }
+
+    /** 맥주는 {@code producer}에 이름 첫머리가, {@code brand}에 양조장이 있다. */
+    private static LookupModels.CatalogProductRecord beer(String id, String name, String brewery) {
+        return prod(id, name, brewery, "맥주", 5.0, Map.of("producer", name, "abv", 5.0));
+    }
+
     private void assertTopHit(LookupMatcher matcher, LookupModels.LabelExtraction ex, String expectedId) {
         List<LookupModels.RankedCandidate> ranked = matcher.rank(ex);
         assertThat(ranked).isNotEmpty();

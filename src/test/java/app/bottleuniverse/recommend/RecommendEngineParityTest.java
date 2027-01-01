@@ -1,5 +1,6 @@
 package app.bottleuniverse.recommend;
 
+import app.bottleuniverse.catalog.WineKind;
 import app.bottleuniverse.flavor.FlavorAxes;
 import app.bottleuniverse.review.ReviewRepository;
 import org.junit.jupiter.api.Test;
@@ -9,6 +10,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -32,7 +34,11 @@ class RecommendEngineParityTest {
     private static ReviewRepository.FlavorProfile profile(
             String id, String brand, String category, boolean showable, Map<String, Double> averages, long userReviews
     ) {
-        return new ReviewRepository.FlavorProfile(id, brand, category, showable, averages, userReviews, 0);
+        return new ReviewRepository.FlavorProfile(id, brand, category, showable, null, averages, userReviews, 0);
+    }
+
+    private static ReviewRepository.FlavorProfile wine(String id, WineKind kind, Map<String, Double> averages) {
+        return new ReviewRepository.FlavorProfile(id, "", "와인", false, kind, averages, 0, 1);
     }
 
     private static List<RecommendEngine.Recommendation> recommend(
@@ -114,7 +120,7 @@ class RecommendEngineParityTest {
                 .containsExactlyInAnyOrder("sb1", "sb2", "wine1");
         var wineRec = recs.stream().filter(r -> r.profile().productId().equals("wine1")).findFirst().orElseThrow();
         assertThat(wineRec.crossCategory()).isTrue();
-        assertThat(wineRec.similarity()).isCloseTo(1.0, within(1e-9));
+        assertThat(wineRec.similarity()).isCloseTo((3 * 1.0 + 2 * 0.7) / 5, within(1e-9));
         assertThat(wineRec.commonAxes()).isEqualTo(3);
     }
 
@@ -132,10 +138,59 @@ class RecommendEngineParityTest {
 
         var recs = recommend(base, List.of(base, same, closeWithPhoto, closeWithoutPhoto, farWithPhoto), settings, 10);
 
-        // 유사도 0.967은 5%를 더해 1.0을 앞서지만, 0.867은 더해도 앞서지 못한다. 보여 주는 유사도는 그대로다.
+        // 유사도 0.86은 5%를 더해 0.88을 앞서지만, 0.80은 더해도 앞서지 못한다. 보여 주는 유사도는 그대로다.
         assertThat(recs).extracting(r -> r.profile().productId())
                 .containsExactly("close_photo", "same", "close_plain", "far_photo");
         assertThat(recs.get(0).similarity()).isEqualTo(recs.get(2).similarity());
+    }
+
+    /** 몇 항목만 같다고 100%라고 하지 않는다. 많이 견줄수록 본 그대로에 가까워진다. */
+    @Test
+    void similarityIsLoweredWhenFewAxesAreCompared() {
+        var settings = RecommendEngine.Settings.defaults();
+        Map<String, Double> five = Map.of("sweet", 5.0, "acidity", 6.0, "body", 5.0, "finish", 6.0, "fruity", 7.0);
+        Map<String, Double> eight = new LinkedHashMap<>(five);
+        eight.putAll(Map.of("spicy", 3.0, "oak_vanilla", 4.0, "floral_herbal", 5.0));
+        var base = profile("base", "", "와인", eight, 0);
+        var fewAxes = profile("few", "", "와인", five, 0);
+        var manyAxes = profile("many", "", "와인", eight, 0);
+
+        var recs = recommend(base, List.of(base, fewAxes, manyAxes), settings, 10);
+        assertThat(recs).extracting(r -> r.profile().productId()).containsExactly("many", "few");
+        assertThat(recs.get(0).similarity()).isCloseTo((8 + 2 * 0.7) / 10, within(1e-9));
+        assertThat(recs.get(1).similarity()).isCloseTo((5 + 2 * 0.7) / 7, within(1e-9));
+
+        // 후보를 거르는 기준은 낮추기 전의 값이다. 항목 셋이 0.8씩 비슷한 술은 0.76으로 보이지만 빠지지 않는다.
+        var three = profile("three", "", "와인", Map.of("sweet", 5.0, "body", 5.0, "fruity", 5.0), 0);
+        var edge = profile("edge", "", "와인", Map.of("sweet", 7.0, "body", 7.0, "fruity", 6.9), 0);
+        var beyond = profile("beyond", "", "와인", Map.of("sweet", 7.0, "body", 7.0, "fruity", 7.3), 0);
+        assertThat(recommend(three, List.of(three, edge, beyond), settings, 10)).singleElement().satisfies(rec -> {
+            assertThat(rec.profile().productId()).isEqualTo("edge");
+            assertThat(rec.similarity()).isLessThan(settings.minSimilarity());
+        });
+    }
+
+    @Test
+    void sameKindOfWineComesFirstOnlyWhenNearlyAsSimilar() {
+        var settings = RecommendEngine.Settings.defaults();
+        Map<String, Double> taste = Map.of("sweet", 5.0, "fruity", 5.0, "body", 5.0);
+        Map<String, Double> close = Map.of("sweet", 5.0, "fruity", 5.0, "body", 5.5);
+        Map<String, Double> far = Map.of("sweet", 5.0, "fruity", 5.0, "body", 8.0);
+        var base = wine("base", WineKind.RED, taste);
+        var white = wine("a_white", WineKind.WHITE, taste);
+        var unknown = wine("b_unknown", null, taste);
+        var closeRed = wine("c_red", WineKind.RED, close);
+        var farRed = wine("d_red", WineKind.RED, far);
+
+        var recs = recommend(base, List.of(base, white, unknown, closeRed, farRed), settings, 10);
+        // 조금 덜 비슷한 레드가 화이트보다 앞서지만, 많이 덜 비슷한 레드는 그러지 못한다. 화이트도 그대로 나온다.
+        assertThat(recs).extracting(r -> r.profile().productId())
+                .containsExactly("c_red", "a_white", "b_unknown", "d_red");
+        assertThat(recs.get(0).similarity()).isLessThan(recs.get(1).similarity());
+
+        // 종류를 모르는 와인끼리는 같은 종류로 치지 않는다.
+        assertThat(recommend(unknown, List.of(unknown, wine("z_unknown", null, close), white), settings, 10))
+                .extracting(r -> r.profile().productId()).containsExactly("a_white", "z_unknown");
     }
 
     /** 배열로 한꺼번에 계산한 결과가, 후보를 하나씩 견주어 모두 정렬한 결과와 같아야 한다. */
@@ -147,7 +202,7 @@ class RecommendEngineParityTest {
             List<ReviewRepository.FlavorProfile> all = randomProfiles(random, 400);
             // 표본이 모자라 점수를 10으로 나누는 경우와 백분위를 쓰는 경우를 번갈아 본다.
             var settings = new RecommendEngine.Settings(3, 3, round % 3 == 0 ? 0.0 : 0.8, 0.2, 2, 0.9, 0.25, 0.34,
-                    0.05, 0.05, round % 2 == 0 ? 30 : 10_000, 0.2);
+                    0.05, 0.05, round % 4, 0.03, round % 2 == 0 ? 30 : 10_000, 0.2);
             TasteSpace space = new TasteSpace(all, settings.minCategorySamples());
             CandidateTable table = new CandidateTable(all, space);
             for (int i = 0; i < 10; i++) {
@@ -172,8 +227,10 @@ class RecommendEngineParityTest {
                 }
             }
             String brand = random.nextInt(4) == 0 ? "" : "Brand " + random.nextInt(15);
-            profiles.add(profile("p" + i, brand, categories.get(random.nextInt(4)), random.nextBoolean(),
-                    averages, random.nextInt(6)));
+            String category = categories.get(random.nextInt(4));
+            WineKind kind = category.equals("와인") && random.nextInt(5) > 0 ? WineKind.values()[random.nextInt(4)] : null;
+            profiles.add(new ReviewRepository.FlavorProfile("p" + i, brand, category, random.nextBoolean(), kind,
+                    averages, random.nextInt(6), 0));
         }
         return profiles;
     }
@@ -192,7 +249,7 @@ class RecommendEngineParityTest {
         List<RecommendEngine.Recommendation> scored = all.stream()
                 .filter(candidate -> !candidate.productId().equals(base.productId()))
                 .map(candidate -> RecommendEngine.compare(base, candidate, settings, space, space.positions(base)))
-                .filter(rec -> rec != null && rec.similarity() >= settings.minSimilarity())
+                .filter(Objects::nonNull)
                 .sorted(order)
                 .toList();
 

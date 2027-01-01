@@ -39,6 +39,12 @@ public class ReviewProperties {
     @DecimalMin("0.0")
     @DecimalMax("1.0")
     private double recommendShowableBonus = 0.05;
+    @DecimalMin("0.0")
+    @DecimalMax("15.0")
+    private double recommendUnseenAxes = 2.0;
+    @DecimalMin("0.0")
+    @DecimalMax("1.0")
+    private double recommendWineKindBonus = 0.03;
     @Min(1)
     private int recommendMinCategorySamples = 30;
     @DecimalMin("0.0")
@@ -73,6 +79,10 @@ public class ReviewProperties {
     public void setRecommendTrustBonus(double recommendTrustBonus) { this.recommendTrustBonus = recommendTrustBonus; }
     public double getRecommendShowableBonus() { return recommendShowableBonus; }
     public void setRecommendShowableBonus(double recommendShowableBonus) { this.recommendShowableBonus = recommendShowableBonus; }
+    public double getRecommendUnseenAxes() { return recommendUnseenAxes; }
+    public void setRecommendUnseenAxes(double recommendUnseenAxes) { this.recommendUnseenAxes = recommendUnseenAxes; }
+    public double getRecommendWineKindBonus() { return recommendWineKindBonus; }
+    public void setRecommendWineKindBonus(double recommendWineKindBonus) { this.recommendWineKindBonus = recommendWineKindBonus; }
     public int getRecommendMinCategorySamples() { return recommendMinCategorySamples; }
     public void setRecommendMinCategorySamples(int recommendMinCategorySamples) { this.recommendMinCategorySamples = recommendMinCategorySamples; }
     public double getRecommendReasonMaxGap() { return recommendReasonMaxGap; }

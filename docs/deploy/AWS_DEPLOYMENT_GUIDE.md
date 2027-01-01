@@ -142,7 +142,7 @@ PGPASSWORD="${DB_PASSWORD}" PGSSLMODE=require psql \
 
 ---
 
-## 5. 애플리케이션 기동 (Flyway `V1→V13` 자동 승계) 및 3D 향미 좌표 백필
+## 5. 애플리케이션 기동 (Flyway `V1→V14` 자동 승계) 및 3D 향미 좌표 백필
 
 ```bash
 cd /opt/bottle-universe
@@ -150,7 +150,7 @@ cd /opt/bottle-universe
 # 1. 전체 스택 기동 (초기 로컬 이미지 빌드)
 docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
 
-# 2. Flyway V1 베이스라인 마킹 및 V2~V13 적용 로그 확인
+# 2. Flyway V1 베이스라인 마킹 및 V2~V14 적용 로그 확인
 docker compose --env-file .env.prod -f docker-compose.prod.yml logs -f spring-core
 
 # 3. 카탈로그에서 빠진 상품 넣기 (먼저 --dry-run으로 넣을 상품 확인)

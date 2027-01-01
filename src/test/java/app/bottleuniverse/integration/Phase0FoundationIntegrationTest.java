@@ -124,6 +124,7 @@ class Phase0FoundationIntegrationTest extends PostgresRedisTestcontainersBase {
                     category TEXT NOT NULL DEFAULT '위스키',
                     country TEXT NOT NULL DEFAULT '',
                     region TEXT NOT NULL DEFAULT '',
+                    variety TEXT NOT NULL DEFAULT '',
                     image_url TEXT,
                     is_active BOOLEAN NOT NULL DEFAULT true
                 )

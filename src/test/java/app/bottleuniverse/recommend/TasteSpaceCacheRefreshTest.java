@@ -86,7 +86,7 @@ class TasteSpaceCacheRefreshTest {
 
     private static List<ReviewRepository.FlavorProfile> profiles(int readNumber) {
         return List.of(new ReviewRepository.FlavorProfile(
-                "p", "B", "위스키", false, Map.of("sweet", (double) readNumber), 1, 0));
+                "p", "B", "위스키", false, null, Map.of("sweet", (double) readNumber), 1, 0));
     }
 
     /** 받은 스냅샷이 몇 번째로 읽은 것인지. */

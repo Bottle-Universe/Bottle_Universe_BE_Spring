@@ -19,11 +19,18 @@ import java.util.stream.Collectors;
 
 /**
  * {@code Bottle_Universe_BE/bottleuniverse/recommend/engine.py}의 추천 알고리즘을 옮긴 것.
- * 유사도와 고르는 규칙은 그대로이고, 알아보기 쉬운 상품을 조금 앞에 두는 {@code showableBonus}만 더했다.
+ * 원본과 다른 점은 셋이다. 견준 항목이 적으면 유사도를 낮추고({@link #settle}), 알아보기 쉬운 상품({@code showableBonus})과
+ * 같은 종류의 와인({@code wineKindBonus})을 조금 앞에 둔다.
  */
 public final class RecommendEngine {
 
     public static final int REASON_AXES = 3;
+
+    /**
+     * 평가가 없어 견주지 못한 항목의 유사도를 이만큼으로 본다. 2027-01-01의 점수로 재면 아무 술이나 견줄 때 0.68~0.70이고,
+     * 몇 항목만 보고 가장 비슷하다고 고른 술도 가려 둔 항목에서는 0.71~0.73이었다.
+     */
+    static final double UNSEEN_SIMILARITY = 0.7;
 
     private RecommendEngine() {
     }
@@ -39,11 +46,13 @@ public final class RecommendEngine {
             double crossCategoryRatio,
             double trustBonus,
             double showableBonus,
+            double unseenAxes,
+            double wineKindBonus,
             int minCategorySamples,
             double reasonMaxGap
     ) {
         public static Settings defaults() {
-            return new Settings(3, 3, 0.8, 0.2, 2, 0.9, 0.25, 0.34, 0.05, 0.05, 30, 0.2);
+            return new Settings(3, 3, 0.8, 0.2, 2, 0.9, 0.25, 0.34, 0.05, 0.05, 2.0, 0.03, 30, 0.2);
         }
     }
 
@@ -137,7 +146,11 @@ public final class RecommendEngine {
             gaps.put(axis, gap);
             gapSum += gap;
         }
-        double similarity = 1.0 - gapSum / common.size();
+        double seen = 1.0 - gapSum / common.size();
+        if (seen < settings.minSimilarity()) {
+            return null;
+        }
+        double similarity = settle(seen, common.size(), settings);
 
         double commonWeight = 0.0;
         double totalWeight = 0.0;
@@ -152,7 +165,7 @@ public final class RecommendEngine {
             }
         }
         double overlap = totalWeight > 0.0 ? commonWeight / totalWeight : 0.0;
-        double rankScore = rankScore(candidate, similarity, overlap, settings);
+        double rankScore = rankScore(base, candidate, similarity, overlap, settings);
 
         List<String> close = common.stream()
                 .filter(axis -> gaps.get(axis) <= settings.reasonMaxGap())
@@ -197,7 +210,16 @@ public final class RecommendEngine {
         return candidate.userReviewCount() >= settings.minUserReviews();
     }
 
+    /**
+     * 견준 항목만의 유사도를, 견주지 못한 항목이 {@code unseenAxes}개 더 있는 것처럼 낮춘다.
+     * 평가가 적은 술은 몇 항목만 같아도 1.0이 되기 때문이다. 항목이 많을수록 적게 낮아진다.
+     */
+    private static double settle(double seen, int common, Settings settings) {
+        return (common * seen + settings.unseenAxes() * UNSEEN_SIMILARITY) / (common + settings.unseenAxes());
+    }
+
     private static double rankScore(
+            ReviewRepository.FlavorProfile base,
             ReviewRepository.FlavorProfile candidate,
             double similarity,
             double overlap,
@@ -206,6 +228,8 @@ public final class RecommendEngine {
         double score = similarity * (1.0 - settings.overlapWeight() + settings.overlapWeight() * overlap);
         score *= 1.0 + (isTrusted(candidate, settings) ? settings.trustBonus() : 0.0);
         score *= 1.0 + (candidate.showable() ? settings.showableBonus() : 0.0);
+        boolean sameWineKind = base.wineKind() != null && base.wineKind() == candidate.wineKind();
+        score *= 1.0 + (sameWineKind ? settings.wineKindBonus() : 0.0);
         return score;
     }
 
@@ -310,13 +334,13 @@ public final class RecommendEngine {
                     continue;
                 }
             }
-            double similarity = 1.0 - gapSum / common;
-            if (similarity < settings.minSimilarity() || candidate.productId().equals(base.productId())) {
+            double seen = 1.0 - gapSum / common;
+            if (seen < settings.minSimilarity() || candidate.productId().equals(base.productId())) {
                 continue;
             }
             double totalWeight = cross ? weightCross : weightSame;
             double overlap = totalWeight > 0.0 ? commonWeight / totalWeight : 0.0;
-            ranking.add(i, rankScore(candidate, similarity, overlap, settings));
+            ranking.add(i, rankScore(base, candidate, settle(seen, common, settings), overlap, settings));
         }
         ranking.heapify();
         return ranking;

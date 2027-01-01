@@ -42,6 +42,8 @@ public class RecommendService {
                 reviewProperties.getRecommendCrossCategoryRatio(),
                 reviewProperties.getRecommendTrustBonus(),
                 reviewProperties.getRecommendShowableBonus(),
+                reviewProperties.getRecommendUnseenAxes(),
+                reviewProperties.getRecommendWineKindBonus(),
                 reviewProperties.getRecommendMinCategorySamples(),
                 reviewProperties.getRecommendReasonMaxGap()
         );

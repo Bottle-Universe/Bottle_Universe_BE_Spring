@@ -1,5 +1,6 @@
 package app.bottleuniverse.review;
 
+import app.bottleuniverse.catalog.WineKind;
 import app.bottleuniverse.common.cursor.CursorCodec;
 import app.bottleuniverse.flavor.FlavorAxes;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -59,12 +60,14 @@ public class ReviewRepository {
      * 추천에 쓰는 상품 하나(묶음이면 묶음 하나)의 향미 평균.
      *
      * @param showable 사진이나 한국어 이름이 있어 화면에서 알아보기 쉬운 상품
+     * @param wineKind 와인의 종류. 와인이 아니거나 모르면 {@code null}
      */
     public record FlavorProfile(
             String productId,
             String brand,
             String category,
             boolean showable,
+            WineKind wineKind,
             Map<String, Double> averages,
             long userReviewCount,
             long aiEvaluationCount
@@ -202,7 +205,8 @@ public class ReviewRepository {
 
     /**
      * 묶음마다 프로필 하나만 만들어 같은 술이 추천에 겹쳐 나오거나 분포에 두 번 세이지 않게 한다.
-     * 상품 표는 넓어서 다 읽으면 느리다. V13의 두 인덱스에 있는 열만 써서 표를 읽지 않게 한다.
+     * 상품 표는 넓어서 다 읽으면 느리다. {@code ix_products_active_recommend}(V14)와 {@code ix_products_active_showable}(V13)에
+     * 있는 열만 써서 표를 읽지 않게 한다.
      */
     public List<FlavorProfile> findActiveFlavorProfiles() {
         StringBuilder selectCols = new StringBuilder();
@@ -213,6 +217,7 @@ public class ReviewRepository {
         String sql = """
                 SELECT (array_agg(p.id ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS product_id,
                        (array_agg(p.brand ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS brand,
+                       (array_agg(p.variety ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS variety,
                        (array_agg(shown.id IS NOT NULL ORDER BY p.id = g.group_id DESC NULLS LAST, p.id))[1] AS showable,
                        p.category,
                 """ + selectCols + """
@@ -242,6 +247,7 @@ public class ReviewRepository {
                             brand != null ? brand : "",
                             rs.getString("category"),
                             rs.getBoolean("showable"),
+                            WineKind.of(rs.getString("category"), rs.getString("variety")),
                             Collections.unmodifiableMap(averages),
                             rs.getLong("user_review_count"),
                             rs.getLong("ai_evaluation_count")

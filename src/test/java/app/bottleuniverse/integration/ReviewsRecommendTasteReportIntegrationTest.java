@@ -469,6 +469,20 @@ class ReviewsRecommendTasteReportIntegrationTest extends PostgresRedisTestcontai
         assertThat(recommendedIds("p1")).containsExactly("p3");
     }
 
+    /** 품종으로 정한 종류가 추천까지 이어진다. 묶음이면 대표 상품의 품종을 본다. */
+    @Test
+    void wineOfTheSameKindComesSlightlyFirst() {
+        for (String productId : List.of("p1", "p2", "p3", "p4")) {
+            seedExternalObs(productId, 2, 7, 8, 8, 5);
+        }
+        jdbcClient.sql("UPDATE products SET category = '와인', variety = '샤르도네' WHERE id IN ('p2', 'p4')").update();
+        jdbcClient.sql("UPDATE products SET category = '와인', variety = '피노 누아' WHERE id = 'p1'").update();
+        jdbcClient.sql("UPDATE products SET category = '와인', variety = 'Merlot' WHERE id = 'p3'").update();
+        tasteSpaceCacheService.evictAll();
+        assertThat(recommendedIds("p1")).containsExactly("p3", "p2", "p4");
+        assertThat(recommendedIds("p4")).containsExactly("p2", "p1", "p3");
+    }
+
     @SuppressWarnings("unchecked")
     private Map<String, Object> recommendations(String productId) {
         ResponseEntity<Map> response = restTemplate.getForEntity(

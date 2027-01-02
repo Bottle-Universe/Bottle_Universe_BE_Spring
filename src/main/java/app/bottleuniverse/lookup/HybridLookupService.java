@@ -116,19 +116,18 @@ public class HybridLookupService {
         if (Boolean.TRUE.equals(webSearch)) {
             return searchWeb(ex, caller);
         }
-        Map<String, Object> result = lookupCatalogChecked(ex);
+        Map<String, Object> result = ex.isTypedSearch()
+                ? toLookupResult(ex, withDisplayNameMatches(ex, rank(ex)))
+                : lookupCatalogChecked(ex);
         // 1.2.0 빌드 13까지의 앱은 web_search를 보내지 않는다. 버튼을 누르면 라벨에서 읽은 값이 오고,
         // 이름 하나만 온 것은 입력하는 동안 저절로 나간 검색이다.
         boolean pressedInOldApp = webSearch == null && !ex.isTypedSearch();
         return pressedInOldApp && "MISS".equals(result.get("status")) ? searchWeb(ex, caller) : result;
     }
 
-    /** 도감에서만 찾는다. 이름을 입력했거나 라벨에 한글이 있으면 상품의 한글·영문 이름과도 비교한다. */
+    /** 라벨을 읽은 결과로 도감에서 찾는다. 라벨에 한글이 있을 때만 상품의 한글 이름과도 비교한다. */
     public Map<String, Object> lookupCatalogChecked(LookupModels.LabelExtraction ex) {
-        List<LookupModels.RankedCandidate> ranked = rank(ex);
-        return toLookupResult(ex, ex.isTypedSearch()
-                ? withDisplayNameMatches(ex, ranked)
-                : withKoreanLabelMatches(ex, ranked));
+        return toLookupResult(ex, withKoreanLabelMatches(ex, rank(ex)));
     }
 
     private static Map<String, Object> toLookupResult(
@@ -455,19 +454,27 @@ public class HybridLookupService {
 
     private List<FoundName> findKoreanLabelNames(KoreanLabelName label, String category) {
         List<String> words = ProductNameSearch.words(label.name());
-        if (words.isEmpty() || words.size() > MAX_TYPED_WORDS) {
+        List<String> productWords = ProductNameSearch.words(label.product());
+        // 주종만 적혀 있으면 견줄 이름이 없다. (위스키 / 12년)
+        if (productWords.isEmpty() || words.size() > MAX_TYPED_WORDS) {
             return List.of();
         }
         String knownCategory = category != null && ALLOWED_CATEGORIES.contains(category) ? category : null;
         List<FoundName> containing = findNamesContaining(words, label.spellings(), knownCategory, true);
-        if (!containing.isEmpty()) {
+        if (containing.stream().anyMatch(FoundName::isWhole)) {
             return containing;
         }
         // 생산자가 이름에 없는 제조사나 수입사여도, 나머지가 이름 전체와 같으면 그 상품이다.
         List<FoundName> withoutMaker = findNamesContaining(
-                ProductNameSearch.words(label.product()), label.spellings(), knownCategory, true)
+                productWords, label.spellings(), knownCategory, true)
                 .stream().filter(FoundName::isWhole).toList();
-        return withoutMaker.isEmpty() ? findSimilarNames(label, knownCategory) : withoutMaker;
+        if (containing.isEmpty() && !withoutMaker.isEmpty() && label.isProductEnough()) {
+            return withoutMaker;
+        }
+        // 상표가 빠졌거나 생산자까지 들어간 이름이 따로 있으면 사용자가 고르게 한다.
+        return Stream.concat(
+                withoutMaker.stream().map(found -> new FoundName(found.id(), false, found.typedShare())),
+                (containing.isEmpty() ? findSimilarNames(label, knownCategory) : containing).stream()).toList();
     }
 
     /** 글자를 조금 틀리게 읽었거나 이름에 없는 말이 섞인 라벨과 비슷한 이름. 비슷한 것부터 돌려준다. */

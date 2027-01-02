@@ -19,8 +19,10 @@ import java.util.stream.Stream;
  * @param name      상표와 이름, 숙성 연수와 빈티지를 이은 것
  * @param product   그중 상품을 가장 잘 가리키는 부분. 회사만 같은 상품을 거르는 데 쓴다
  * @param spellings 상품의 이름 전체와 같으면 그 상품으로 볼 수 있는 표기
+ * @param isProductEnough {@code product}만 같아도 그 상품으로 볼지. 상표를 따로 읽었으면 상표까지 같아야 한다.
+ *                        (카스 / 프레시는 이름이 "프레시"인 상품이 아니다)
  */
-record KoreanLabelName(String name, String product, List<String> spellings) {
+record KoreanLabelName(String name, String product, List<String> spellings, boolean isProductEnough) {
 
     private static final Pattern HANGUL = Pattern.compile("[가-힣]");
     /** 상품 이름에는 빈티지를 숫자로만 적는다. (2015년산 → 2015) */
@@ -54,7 +56,8 @@ record KoreanLabelName(String name, String product, List<String> spellings) {
         String product = product(producer, withoutKind(brand), withoutKind(expression));
         String name = join(maker(producer, withoutKind(brand)), product);
         return Optional.of(new KoreanLabelName(
-                withNumber(withNumber(name, age, ""), vintage, ""), product, List.copyOf(spellings)));
+                withNumber(withNumber(name, age, ""), vintage, ""), product, List.copyOf(spellings),
+                withoutKind(brand).isEmpty() || name.equals(product)));
     }
 
     private static void addSpellings(

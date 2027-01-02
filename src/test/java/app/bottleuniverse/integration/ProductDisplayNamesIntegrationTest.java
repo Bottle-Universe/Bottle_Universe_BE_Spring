@@ -598,6 +598,34 @@ class ProductDisplayNamesIntegrationTest extends PostgresRedisTestcontainersBase
     }
 
     @Test
+    void koreanLabelIsNotCertainWhenOnlyPartOfTheNameIsTheSame() {
+        insertNamed("fresh", "Fresh Ale", "맥주", "프레시", "Fresh Ale");
+        insertNamed("klaud", "Kloud", "맥주", "클라우드", "Kloud");
+        insertNamed("klaud_light", "Lotte Kloud Light", "맥주", "롯데 클라우드 라이트", "Lotte Kloud Light");
+
+        // 상표까지 읽었는데 나머지만 같으면 다른 상품일 수 있다.
+        assertThat(candidateIds(lookup(Map.of("brand", "카스", "expression", "프레시", "category", "맥주"))))
+                .containsExactly("fresh");
+        assertHit("klaud", Map.of("producer", "오비맥주", "brand", "Kloud", "expression", "클라우드", "category", "맥주"));
+        // 생산자까지 들어간 이름이 있어도 나머지가 이름 전체와 같은 상품을 빠뜨리지 않는다.
+        assertThat(candidateIds(lookup(Map.of("producer", "롯데", "expression", "클라우드", "category", "맥주"))))
+                .containsExactly("klaud", "klaud_light");
+        // 주종만 적혀 있으면 견줄 이름이 없다.
+        assertMiss(Map.of("expression", "위스키", "age", "12", "category", "위스키"));
+    }
+
+    @Test
+    void scannedLabelWithOnlyTheProducerIsNotATypedSearch() {
+        insertProduct("beer_sakura", "Sakura", "맥주");
+        insertSake("sake_sakura", "櫻", "사쿠라", "Sakura");
+
+        assertThat(scan(Map.of("producer", "Sakura"))).containsEntry("status", "HIT")
+                .extracting("product.id").isEqualTo("beer_sakura");
+        assertThat(scan(Map.of("producer", "사쿠라"))).containsEntry("status", "HIT")
+                .extracting("product.id").isEqualTo("sake_sakura");
+    }
+
+    @Test
     void koreanLabelTellsSameNamedProductsApartByStrength() {
         insertNamed("dalmore_40", "Dalmore 50 A", "위스키", "달모어 50년", "Dalmore 50 Year Old");
         insertNamed("dalmore_52", "Dalmore 50 B", "위스키", "달모어 50년", "Dalmore 50 Year Old");
@@ -607,6 +635,16 @@ class ProductDisplayNamesIntegrationTest extends PostgresRedisTestcontainersBase
         assertThat(candidateIds(lookup(Map.of("producer", "달모어", "age", "50", "category", "위스키"))))
                 .contains("dalmore_40", "dalmore_52");
         assertHit("dalmore_52", Map.of("producer", "달모어", "age", "50", "abv", 52.8, "category", "위스키"));
+    }
+
+    /** 사진 대신 라벨에서 읽은 값을 보낸다. */
+    private Map<String, Object> scan(Map<String, String> label) {
+        MultiValueMap<String, Object> form = new LinkedMultiValueMap<>();
+        label.forEach(form::add);
+        HttpHeaders multipart = new HttpHeaders();
+        multipart.setContentType(MediaType.MULTIPART_FORM_DATA);
+        Map<String, Object> scan = restTemplate.postForObject("/scan", new HttpEntity<>(form, multipart), Map.class);
+        return (Map<String, Object>) scan.get("result");
     }
 
     private void assertHit(String id, Map<String, Object> label) {
@@ -744,13 +782,8 @@ class ProductDisplayNamesIntegrationTest extends PostgresRedisTestcontainersBase
         assertThat(product(lookup(clear))).as("먼저 있던 상품").containsEntry("id", "founders_old");
         assertThat(candidateIds(lookup(partial))).as("묶인 상품은 한 번만")
                 .containsExactly("nadurra", "founders_old", "nadurra_oloroso");
-        MultiValueMap<String, Object> form = new LinkedMultiValueMap<>();
-        form.add("producer", "Glenlivet");
-        form.add("expression", "Founders Reserve");
-        HttpHeaders multipart = new HttpHeaders();
-        multipart.setContentType(MediaType.MULTIPART_FORM_DATA);
-        Map<String, Object> scan = restTemplate.postForObject("/scan", new HttpEntity<>(form, multipart), Map.class);
-        assertThat(product((Map<String, Object>) scan.get("result"))).as("촬영").containsEntry("id", "founders_old");
+        assertThat(product(scan(Map.of("producer", "Glenlivet", "expression", "Founders Reserve")))).as("촬영")
+                .containsEntry("id", "founders_old");
 
         jdbcClient.sql("UPDATE products SET is_active = false WHERE id = 'founders_old'").update();
         assertThat(product(lookup(clear))).as("먼저 있던 상품이 비활성").containsEntry("id", "founders_new");

@@ -16,6 +16,14 @@ class KoreanLabelNameTest {
     }
 
     @Test
+    void brandReadFromTheLabelCannotBeLeftOut() {
+        assertThat(read("오비맥주", "카스", "프레시", null, null).isProductEnough()).isFalse();
+        assertThat(read("오비맥주", "카스", "카스 프레시", null, null).isProductEnough()).isTrue();
+        assertThat(read("오비맥주", null, "카스 프레시", null, null).isProductEnough()).isTrue();
+        assertThat(read("오비맥주", "카스", null, null, null).isProductEnough()).isTrue();
+    }
+
+    @Test
     void companyAloneIsNotAName() {
         assertThat(read("오비맥주", "한맥", null, null, null).spellings()).doesNotContain("오비맥주");
         assertThat(read("오비맥주", null, "맥주", null, null).spellings()).doesNotContain("오비맥주");

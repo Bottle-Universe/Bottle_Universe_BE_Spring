@@ -1,0 +1,16 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.bottleuniverse.app",
+      "sha256_cert_fingerprints": [
+        "CE:52:71:FA:24:44:FC:69:29:13:F2:51:76:7C:DB:80:ED:8D:9B:F0:2B:F2:F6:32:36:1A:E0:9F:33:4B:93:84",
+        "FA:C6:17:45:DC:09:03:78:6F:B9:ED:E6:2A:96:2B:39:9F:73:48:F0:BB:6F:89:9B:83:32:66:75:91:03:3B:9C"
+      ]
+    }
+  }
+]
+

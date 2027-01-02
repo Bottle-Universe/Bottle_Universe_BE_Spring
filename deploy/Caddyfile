@@ -29,3 +29,27 @@
 		}
 	}
 }
+
+# 앱이 로그인 결과를 받는 주소. 아래 파일들에 이 도메인과 앱 ID가 적혀 있어 환경 변수로 바꾸지 않는다.
+auth.bottleuniverse.app {
+	@association path /.well-known/assetlinks.json /.well-known/apple-app-site-association
+	handle @association {
+		root * /etc/caddy/auth-site
+		header Content-Type application/json
+		file_server
+	}
+
+	# 로그인 결과가 앱 대신 브라우저로 열렸을 때 앱으로 돌려보낸다. 주소에 로그인 코드가 있어 접속 로그를 켜도 남기지 않는다.
+	@oauth path /oauth/google/callback /oauth/kakao/callback
+	log_skip @oauth
+	handle @oauth {
+		root * /etc/caddy/auth-site/oauth-callback
+		rewrite * /callback.html
+		header Cache-Control "no-store"
+		file_server
+	}
+
+	handle {
+		respond 404
+	}
+}

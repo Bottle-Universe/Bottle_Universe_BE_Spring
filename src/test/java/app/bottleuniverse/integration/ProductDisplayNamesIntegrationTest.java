@@ -18,6 +18,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -517,6 +518,39 @@ class ProductDisplayNamesIntegrationTest extends PostgresRedisTestcontainersBase
         setAbv("beer_juicy_strong", 8.5);
         assertThat(candidateIds(lookup(Map.of("producer", "big juicy"))))
                 .containsExactly("beer_juicy", "beer_juicy_strong");
+    }
+
+    @Test
+    void commonWordsFindProductsOnlyTogether() {
+        jdbcClient.sql("""
+                INSERT INTO products (id, name, category, country, source, search_text, doc_tokens, search_tokens)
+                SELECT word || n, initcap(word), '맥주', '일본', 'gold', word, ARRAY[word], ARRAY[word]
+                FROM (VALUES ('harvest', 1200), ('summer', 1300), ('winter', 1100)) AS words(word, products),
+                     generate_series(1, products) AS n
+                """).update();
+        insertProduct("both", "Summer Harvest", "맥주");
+        insertProduct("rare", "Yuzu Winter", "맥주");
+        jdbcClient.sql("REFRESH MATERIALIZED VIEW product_term_stats").update();
+
+        // 흔한 단어 둘이 함께 든 상품은 하나만 든 상품 수천 개가 있어도 찾는다.
+        assertThat(product(lookup(Map.of("brand", "Harvest", "expression", "Summer", "category", "맥주"))))
+                .containsEntry("id", "both");
+        assertThat(foundIds(lookup(Map.of("producer", "summer harvest winter")))).containsExactly("both");
+        // 드문 단어는 하나만 겹쳐도 찾는다.
+        assertThat(foundIds(lookup(Map.of("producer", "yuzu summer")))).containsExactly("rare");
+        // 함께 든 상품이 없으면 가장 드문 단어로만 찾는다.
+        assertThat(foundIds(lookup(Map.of("producer", "summer winter"))))
+                .isNotEmpty().allMatch(id -> id.toString().startsWith("winter") || id.equals("rare"));
+        // 흔한 단어 하나만 입력했으면 그 단어로 찾는다.
+        assertThat(foundIds(lookup(Map.of("producer", "summer")))).isNotEmpty();
+    }
+
+    @Test
+    void lookupIsUnavailableWhileThereAreNoActiveProducts() {
+        jdbcClient.sql("UPDATE products SET is_active = false").update();
+
+        assertThat(restTemplate.postForEntity("/lookup", Map.of("producer", "Hibiki 17"), Map.class).getStatusCode())
+                .isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
     }
 
     @Test

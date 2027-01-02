@@ -23,5 +23,9 @@
 		health_uri /health
 		health_interval 15s
 		health_timeout 5s
+		# Spring(Tomcat)은 60초 동안 쉰 연결을 끊는다. 그보다 먼저 버리지 않으면 끊기는 순간에 보낸 POST가 502로 끝난다.
+		transport http {
+			keepalive 30s
+		}
 	}
 }

@@ -58,6 +58,10 @@ public class HybridLookupService {
     /** 사용자가 후보 중에서 고르게 하려고 {@link #THETA_HIGH}보다 낮게 둔다. */
     private static final double DISPLAY_NAME_CANDIDATE_SCORE = 0.6;
     private static final int MAX_TYPED_WORDS = 15;
+    /** 한글 라벨과 이 비율 이상 같은 이름만 후보로 보여 준다. */
+    private static final double SIMILAR_NAME = 0.5;
+    /** 회사 이름만 같은 상품을 거르려고 나머지 부분도 견준다. 짧은 이름은 한 글자만 틀려도 비율이 크게 떨어져 더 낮게 둔다. */
+    private static final double SIMILAR_PRODUCT = 0.4;
     private static final Pattern DIGITS = Pattern.compile("[0-9]+");
     private static final Set<String> ALLOWED_CATEGORIES = Set.of("위스키", "와인", "맥주", "사케");
     private static final Set<String> ALLOWED_WEB_ATTRIBUTE_KEYS = Set.of(
@@ -112,16 +116,19 @@ public class HybridLookupService {
         if (Boolean.TRUE.equals(webSearch)) {
             return searchWeb(ex, caller);
         }
-        Map<String, Object> result = toLookupResult(ex, withDisplayNameMatches(ex, rank(ex)));
+        Map<String, Object> result = lookupCatalogChecked(ex);
         // 1.2.0 빌드 13까지의 앱은 web_search를 보내지 않는다. 버튼을 누르면 라벨에서 읽은 값이 오고,
         // 이름 하나만 온 것은 입력하는 동안 저절로 나간 검색이다.
         boolean pressedInOldApp = webSearch == null && !ex.isTypedSearch();
         return pressedInOldApp && "MISS".equals(result.get("status")) ? searchWeb(ex, caller) : result;
     }
 
-    /** 라벨을 읽은 결과로 찾는다. 라벨에는 원어 이름이 적혀 있으므로 한글·영문 이름은 비교하지 않는다. */
+    /** 도감에서만 찾는다. 이름을 입력했거나 라벨에 한글이 있으면 상품의 한글·영문 이름과도 비교한다. */
     public Map<String, Object> lookupCatalogChecked(LookupModels.LabelExtraction ex) {
-        return toLookupResult(ex, rank(ex));
+        List<LookupModels.RankedCandidate> ranked = rank(ex);
+        return toLookupResult(ex, ex.isTypedSearch()
+                ? withDisplayNameMatches(ex, ranked)
+                : withKoreanLabelMatches(ex, ranked));
     }
 
     private static Map<String, Object> toLookupResult(
@@ -354,9 +361,6 @@ public class HybridLookupService {
             LookupModels.LabelExtraction ex,
             List<LookupModels.RankedCandidate> byScore
     ) {
-        if (!ex.isTypedSearch()) {
-            return byScore;
-        }
         // 점수는 설명까지 비교해 매기므로, 이름을 그대로 적어도 빈티지나 등급이 다른 상품이 더 높을 수 있다.
         List<LookupModels.RankedCandidate> ranked = byScore.stream()
                 .sorted(Comparator.comparing(candidate -> !isWholeName(candidate.product(), ex.producer())))
@@ -368,7 +372,8 @@ public class HybridLookupService {
         if (words.isEmpty() || words.size() > MAX_TYPED_WORDS) {
             return ranked;
         }
-        List<DisplayNameMatch> containing = toMatches(findNamesContaining(words), found, ex.producer());
+        List<DisplayNameMatch> containing = toMatches(
+                findNamesContaining(words, List.of(String.join(" ", words)), null, false), found, ex.producer());
         if (found != null && isWholeName(found, ex.producer())) {
             List<LookupModels.RankedCandidate> sameNamed = distinctStrengths(mergeLinkedDuplicates(Stream.concat(
                             ranked.stream()
@@ -410,6 +415,97 @@ public class HybridLookupService {
             return List.of(new LookupModels.RankedCandidate(only.product(), 1.0, only.why()));
         }
         return candidates;
+    }
+
+    /**
+     * 한글이 적힌 라벨을 상품의 한글 이름과도 비교한다. (예: 오비맥주 / 카스 / 프레시)
+     *
+     * <p>이름 전체가 같은 상품이 하나면 확정한다. 나머지는 점수로 확정한 상품이 없을 때 후보로 보여 준다.</p>
+     */
+    private List<LookupModels.RankedCandidate> withKoreanLabelMatches(
+            LookupModels.LabelExtraction ex,
+            List<LookupModels.RankedCandidate> ranked
+    ) {
+        List<DisplayNameMatch> matches = KoreanLabelName.of(ex)
+                .map(label -> toMatches(findKoreanLabelNames(label, ex.category()), null, label.name()))
+                .orElse(List.of());
+        List<LookupModels.RankedCandidate> whole = distinctStrengths(mergeLinkedDuplicates(matches.stream()
+                .filter(DisplayNameMatch::isWhole)
+                .map(match -> displayNameCandidate(match.product()))
+                .toList()));
+        // 이름은 같고 도수만 다른 상품은 라벨에 적힌 도수로 가린다.
+        List<LookupModels.RankedCandidate> sameAbv = whole.stream()
+                .filter(candidate -> ex.abv() != null && ex.abv().equals(candidate.product().abv()))
+                .toList();
+        if (sameAbv.size() == 1) {
+            whole = sameAbv;
+        }
+        if (!whole.isEmpty() && !hasDifferentProducts(whole)) {
+            LookupModels.RankedCandidate found = whole.get(0);
+            return List.of(new LookupModels.RankedCandidate(found.product(), 1.0, found.why()));
+        }
+        boolean isFoundByScore = !ranked.isEmpty() && ranked.get(0).score() >= THETA_HIGH;
+        if (matches.isEmpty() || (whole.isEmpty() && isFoundByScore)) {
+            return ranked;
+        }
+        return mergeLinkedDuplicates(Stream.concat(
+                whole.isEmpty() ? matches.stream().map(match -> displayNameCandidate(match.product())) : whole.stream(),
+                ranked.stream().filter(candidate -> candidate.score() >= THETA_LOW)).toList());
+    }
+
+    private List<FoundName> findKoreanLabelNames(KoreanLabelName label, String category) {
+        List<String> words = ProductNameSearch.words(label.name());
+        if (words.isEmpty() || words.size() > MAX_TYPED_WORDS) {
+            return List.of();
+        }
+        String knownCategory = category != null && ALLOWED_CATEGORIES.contains(category) ? category : null;
+        List<FoundName> containing = findNamesContaining(words, label.spellings(), knownCategory, true);
+        if (!containing.isEmpty()) {
+            return containing;
+        }
+        // 생산자가 이름에 없는 제조사나 수입사여도, 나머지가 이름 전체와 같으면 그 상품이다.
+        List<FoundName> withoutMaker = findNamesContaining(
+                ProductNameSearch.words(label.product()), label.spellings(), knownCategory, true)
+                .stream().filter(FoundName::isWhole).toList();
+        return withoutMaker.isEmpty() ? findSimilarNames(label, knownCategory) : withoutMaker;
+    }
+
+    /** 글자를 조금 틀리게 읽었거나 이름에 없는 말이 섞인 라벨과 비슷한 이름. 비슷한 것부터 돌려준다. */
+    private List<FoundName> findSimilarNames(KoreanLabelName label, String category) {
+        return Objects.requireNonNull(repeatableReadTx.execute(status -> {
+            jdbcClient.sql("SELECT set_config('pg_trgm.word_similarity_threshold', :threshold, true)")
+                    .param("threshold", String.valueOf(SIMILAR_NAME))
+                    .query(String.class)
+                    .single();
+            // 주종을 그대로 견주면 trigram 인덱스 대신 주종 인덱스로 그 주종을 모두 읽는다.
+            return jdbcClient.sql("""
+                    WITH label AS MATERIALIZED (
+                        SELECT product_name_key(:name) AS name, product_name_key(:product) AS product
+                    )
+                    SELECT id, false AS is_whole, similarity AS typed_share
+                    FROM (
+                        SELECT DISTINCT ON (COALESCE(g.group_id, p.id))
+                               p.id,
+                               COALESCE(p.name_ko, p.name_en) COLLATE "C" AS display_name,
+                               word_similarity(label.name, p.name_search) AS similarity
+                        FROM label
+                        JOIN products p ON p.name_search %> label.name
+                        LEFT JOIN product_groups g ON g.product_id = p.id
+                        WHERE p.is_active = true
+                          AND p.category = COALESCE(:category::text, p.category)
+                          AND word_similarity(label.product, p.name_search) >= :similarProduct
+                        ORDER BY COALESCE(g.group_id, p.id), p.id = g.group_id DESC, p.id
+                    ) AS matched
+                    ORDER BY similarity DESC, length(display_name), display_name, id
+                    LIMIT 10
+                    """)
+                    .param("name", label.name())
+                    .param("product", label.product())
+                    .param("similarProduct", SIMILAR_PRODUCT)
+                    .param("category", category)
+                    .query(HybridLookupService::mapFoundName)
+                    .list();
+        }));
     }
 
     private static LookupModels.RankedCandidate displayNameCandidate(LookupModels.CatalogProductRecord product) {
@@ -479,11 +575,20 @@ public class HybridLookupService {
      *
      * <p>숫자는 통째로 맞아야 한다. ("맥캘란 18"은 "맥캘란 1841 레플리카"가, "글렌피딕 5년"은 "글렌피딕 15년"이 아니다)
      * 출처만 다른 같은 상품({@code product_groups})은 하나만 돌려준다.</p>
+     *
+     * @param spellings 이름 전체와 견줄 표기. 첫 번째 것은 입력이 그대로 이어졌는지도 견준다
+     * @param category  주종. 모르면 {@code null}
+     * @param fromStart 첫 단어로 시작하는 이름만 찾을지. 라벨의 상표가 다른 이름 속의 글자와 우연히 맞는 것을 거른다.
+     *                  (테라 → 젠느 이 프론테라)
      */
-    private List<FoundName> findNamesContaining(List<String> words) {
+    private List<FoundName> findNamesContaining(
+            List<String> words, List<String> spellings, String category, boolean fromStart
+    ) {
         Map<String, Object> params = new HashMap<>();
         String containsEvery = ProductNameSearch.containsEvery(words, params);
-        params.put("typed", String.join(" ", words));
+        params.put("spellings", spellings.toArray(String[]::new));
+        params.put("category", category);
+        params.put("start", fromStart ? words.get(0) : "");
         params.put("numbers", words.stream()
                 .flatMap(word -> DIGITS.matcher(word).results())
                 .map(number -> "(?<![0-9])" + number.group() + "(?![0-9])")
@@ -494,14 +599,20 @@ public class HybridLookupService {
                     SELECT DISTINCT ON (COALESCE(g.group_id, p.id))
                            p.id,
                            COALESCE(p.name_ko, p.name_en) COLLATE "C" AS display_name,
-                           typed.key = ANY (string_to_array(p.name_search, ' ')) AS is_whole,
-                           p.name_search LIKE '%%' || typed.key || '%%' AS is_phrase
+                           typed.keys && string_to_array(p.name_search, ' ') AS is_whole,
+                           p.name_search LIKE '%%' || typed.keys[1] || '%%' AS is_phrase
                     FROM products p
-                    CROSS JOIN (SELECT product_name_key(:typed) AS key) AS typed
+                    CROSS JOIN (
+                        SELECT ARRAY(SELECT product_name_key(spelling)
+                                     FROM unnest(:spellings::text[]) WITH ORDINALITY AS s(spelling, position)
+                                     ORDER BY position) AS keys
+                    ) AS typed
                     LEFT JOIN product_groups g ON g.product_id = p.id
                     WHERE p.is_active = true
                       AND normalize(concat_ws(' ', p.name_ko, p.name_en, array_to_string(p.name_aliases, ' ')), NFKC)
                           ~ ALL (:numbers::text[])
+                      AND p.category = COALESCE(:category::text, p.category)
+                      AND ' ' || p.name_search LIKE (SELECT '%% ' || product_name_key(:start) || '%%')
                       AND %s
                     ORDER BY COALESCE(g.group_id, p.id), is_whole DESC, p.id = g.group_id DESC, p.id
                 ) AS matched

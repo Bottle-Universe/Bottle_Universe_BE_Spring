@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Bottle Universe</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; background: #06070b; color: #fff; font: 17px/1.5 sans-serif; text-align: center; }
+  a { padding: 16px 32px; border-radius: 28px; background: #fbf8f2; color: #0d0f2e; font-weight: 700; text-decoration: none; }
+</style>
+</head>
+<body>
+<p id="t">로그인을 마치려면 앱으로 돌아가 주세요</p>
+<a id="go" hidden>앱으로 돌아가기</a>
+<script>
+  var ok = /^\/oauth\/(google|kakao)\/callback$/.test(location.pathname) && /Android/i.test(navigator.userAgent);
+  if (ok) {
+    var to = 'intent://auth.bottleuniverse.app' + location.pathname + location.search + '#Intent;scheme=https;package=com.bottleuniverse.app;end';
+    var a = document.getElementById('go');
+    a.href = to; a.hidden = false;
+    location.replace(to); // 바로 열리지 않는 브라우저에서는 버튼을 누르면 된다
+  } else document.getElementById('t').textContent = '앱에서 다시 로그인해 주세요';
+</script>
+</body>
+</html>

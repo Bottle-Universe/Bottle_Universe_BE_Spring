@@ -237,6 +237,18 @@ DB 주소만 바꾸면 예전 파일은 계속 열립니다. 사진을 내릴 �
 2. 버킷의 파일 목록과 `products.image_url`을 대조해, DB에서 쓰지 않는 파일을 S3에서 모두 지웁니다.
 3. 지운 파일의 주소를 로그인 없이 열어 `403`이 나오는지 확인합니다. 이미 받아 간 기기나 브라우저에는 최대 하루 동안 사본이 남을 수 있습니다.
 
+### 6.4 로그인 복귀 주소 (`deploy/auth-site/`)
+
+앱은 카카오·구글 로그인 결과를 `https://auth.bottleuniverse.app/oauth/{google,kakao}/callback`으로 받습니다. 설정은 `deploy/Caddyfile`에, 내려 주는 파일은 `deploy/auth-site/`에 있고 배포할 때 함께 반영됩니다.
+
+| 파일 | 용도 |
+|---|---|
+| `.well-known/assetlinks.json` | Android가 이 도메인의 링크를 앱으로 열어도 되는지 확인합니다. 앱 서명 키가 늘거나 바뀌면 지문을 고칩니다. |
+| `.well-known/apple-app-site-association` | iOS에서 같은 역할을 합니다. |
+| `oauth-callback/callback.html` | Android가 로그인 결과를 앱 대신 브라우저로 열었을 때 앱을 다시 엽니다. 이 페이지가 없으면 404가 나오고 로그인을 마칠 수 없습니다. |
+
+새 서버로 옮길 때는 `auth` DNS 레코드도 새 서버를 가리키게 바꿉니다. 로그인 코드가 주소에 들어 있으므로 두 callback 주소는 리다이렉트하거나 접속 로그에 남기지 않습니다.
+
 ---
 
 ## 7. 리소스 정리 (크레딧 종료 시)

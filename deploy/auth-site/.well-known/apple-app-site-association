@@ -1,0 +1,16 @@
+{
+  "webcredentials": {
+    "apps": ["34JRG7SP43.com.bottleuniverse.app"]
+  },
+  "applinks": {
+    "details": [
+      {
+        "appIDs": ["34JRG7SP43.com.bottleuniverse.app"],
+        "components": [
+          { "/": "/oauth/*" },
+          { "/": "/auth/verify-email*" }
+        ]
+      }
+    ]
+  }
+}

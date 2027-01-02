@@ -92,15 +92,11 @@ public class HybridLookupService {
         this.repeatableReadTx.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     }
 
-    public long activeCatalogSize() {
-        Long cnt = jdbcClient.sql("SELECT COUNT(*) FROM products WHERE is_active = true")
-                .query(Long.class)
-                .single();
-        return cnt != null ? cnt : 0L;
-    }
-
     public void requireCatalogReady() {
-        if (activeCatalogSize() <= 0L) {
+        boolean hasProducts = jdbcClient.sql("SELECT EXISTS (SELECT 1 FROM products WHERE is_active = true)")
+                .query(Boolean.class)
+                .single();
+        if (!hasProducts) {
             throw new ApiException(ErrorCode.CATALOG_UNAVAILABLE);
         }
     }
@@ -247,10 +243,7 @@ public class HybridLookupService {
                 return List.of();
             }
 
-            String tsQuery = filteredTerms.stream()
-                    .map(t -> "'" + t.replace("'", "''") + "'")
-                    .collect(Collectors.joining(" | "));
-            String[] termArray = filteredTerms.toArray(String[]::new);
+            CandidateTerms candidateTerms = CandidateTerms.of(filteredTerms, queryDf);
 
             // 흔한 단어로 된 이름은 설명에 그 단어가 든 상품에 밀려, 그대로 적어도 후보에 들지 못할 때가 있다. (예: Big Juicy)
             List<String> ids = jdbcClient.sql("""
@@ -263,15 +256,16 @@ public class HybridLookupService {
                                ) AS matched
                         FROM products
                         WHERE is_active = true
-                          AND (search_doc @@ to_tsquery('simple', :query) OR search_tokens && :terms::text[])
+                          AND (search_doc @@ to_tsquery('simple', :query) OR search_tokens && :anyOf::text[])
                           AND (:category::text IS NULL OR category = :category::text)
                         ORDER BY lower(name) = lower(:typed::text) DESC, matched DESC, id ASC
                         LIMIT :limit
                     ) AS candidates
                     ORDER BY matched DESC, id ASC
                     """)
-                    .param("query", tsQuery)
-                    .param("terms", termArray)
+                    .param("query", candidateTerms.tsQuery())
+                    .param("anyOf", candidateTerms.anyOf().toArray(String[]::new))
+                    .param("terms", filteredTerms.toArray(String[]::new))
                     .param("category", (ex.category() != null && !ex.category().isBlank()) ? ex.category() : null)
                     .param("typed", ex.isTypedSearch() ? ex.producer().strip() : null)
                     .param("limit", LookupMatcher.DEFAULT_CAND_LIMIT)

@@ -236,14 +236,10 @@ public class HybridLookupService {
         return repeatableReadTx.execute(status -> {
             List<String> terms = new ArrayList<>(termSet);
             Map<String, Long> queryDf = fetchDocumentFrequencies(terms);
-            List<String> filteredTerms = terms.stream()
-                    .filter(t -> queryDf.getOrDefault(t, 0L) <= LookupMatcher.DEFAULT_MAX_DF)
-                    .toList();
-            if (filteredTerms.isEmpty()) {
+            CandidateTerms candidateTerms = CandidateTerms.of(terms, queryDf);
+            if (candidateTerms.isEmpty()) {
                 return List.of();
             }
-
-            CandidateTerms candidateTerms = CandidateTerms.of(filteredTerms, queryDf);
 
             // 흔한 단어로 된 이름은 설명에 그 단어가 든 상품에 밀려, 그대로 적어도 후보에 들지 못할 때가 있다. (예: Big Juicy)
             List<String> ids = jdbcClient.sql("""
@@ -265,7 +261,7 @@ public class HybridLookupService {
                     """)
                     .param("query", candidateTerms.tsQuery())
                     .param("anyOf", candidateTerms.anyOf().toArray(String[]::new))
-                    .param("terms", filteredTerms.toArray(String[]::new))
+                    .param("terms", candidateTerms.all().toArray(String[]::new))
                     .param("category", (ex.category() != null && !ex.category().isBlank()) ? ex.category() : null)
                     .param("typed", ex.isTypedSearch() ? ex.producer().strip() : null)
                     .param("limit", LookupMatcher.DEFAULT_CAND_LIMIT)

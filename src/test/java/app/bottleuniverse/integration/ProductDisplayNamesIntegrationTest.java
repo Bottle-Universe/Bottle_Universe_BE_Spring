@@ -549,6 +549,24 @@ class ProductDisplayNamesIntegrationTest extends PostgresRedisTestcontainersBase
     }
 
     @Test
+    void koreanNameDoesNotFindProductsSharingOnlyACommonNumberOrWord() {
+        jdbcClient.sql("""
+                INSERT INTO products (id, name, category, country, source, search_text, doc_tokens, search_tokens)
+                SELECT word || n, initcap(word), '와인', '프랑스', 'gold', word, ARRAY[word], ARRAY[word]
+                FROM (VALUES ('2016'), ('리저브')) AS words(word), generate_series(1, 1100) AS n
+                """).update();
+        insertNamed("latour", "Château Latour 2016", "와인", "샤토 라투르 2016", "Château Latour 2016");
+        jdbcClient.sql("REFRESH MATERIALIZED VIEW product_term_stats").update();
+
+        assertThat(product(lookup(Map.of("producer", "샤토 라투르 2016")))).containsEntry("id", "latour");
+        assertThat(lookup(Map.of("producer", "토버모리 2016"))).containsEntry("status", "MISS");
+        assertThat(lookup(Map.of("producer", "토버모리 그랑 리저브"))).containsEntry("status", "MISS");
+        // 그 단어만 입력했으면 그 단어로 찾는다.
+        assertThat(foundIds(lookup(Map.of("producer", "2016")))).isNotEmpty();
+        assertThat(foundIds(lookup(Map.of("producer", "리저브")))).isNotEmpty();
+    }
+
+    @Test
     void labelWithHundredsOfCommonWordsIsStillSearched() {
         jdbcClient.sql("""
                 INSERT INTO products (id, name, category, country, source, search_text, doc_tokens, search_tokens)

@@ -33,6 +33,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -541,8 +543,24 @@ class ProductDisplayNamesIntegrationTest extends PostgresRedisTestcontainersBase
         // 함께 든 상품이 없으면 가장 드문 단어로만 찾는다.
         assertThat(foundIds(lookup(Map.of("producer", "summer winter"))))
                 .isNotEmpty().allMatch(id -> id.toString().startsWith("winter") || id.equals("rare"));
-        // 흔한 단어 하나만 입력했으면 그 단어로 찾는다.
+        // 흔한 단어 하나만 입력했으면 그 단어로 찾는다. 없는 단어가 섞여도 같다.
         assertThat(foundIds(lookup(Map.of("producer", "summer")))).isNotEmpty();
+        assertThat(foundIds(lookup(Map.of("brand", "Summer", "expression", "Zzz", "category", "맥주")))).isNotEmpty();
+    }
+
+    @Test
+    void labelWithHundredsOfCommonWordsIsStillSearched() {
+        jdbcClient.sql("""
+                INSERT INTO products (id, name, category, country, source, search_text, doc_tokens, search_tokens)
+                SELECT 'long_' || n, 'Long ' || n, '맥주', '일본', 'gold', words.text,
+                       string_to_array(words.text, ' '), string_to_array(words.text, ' ')
+                FROM (SELECT string_agg('word' || w, ' ') AS text FROM generate_series(1, 600) AS w) AS words,
+                     generate_series(1, 1100) AS n
+                """).update();
+        jdbcClient.sql("REFRESH MATERIALIZED VIEW product_term_stats").update();
+        String label = IntStream.rangeClosed(1, 600).mapToObj(n -> "word" + n).collect(Collectors.joining(" "));
+
+        assertThat(lookup(Map.of("expression", label))).containsKey("status").doesNotContainKey("error");
     }
 
     @Test

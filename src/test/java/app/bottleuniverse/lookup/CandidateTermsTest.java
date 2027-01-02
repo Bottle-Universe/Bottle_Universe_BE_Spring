@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -17,7 +19,7 @@ class CandidateTermsTest {
 
         assertThat(terms.anyOf()).containsExactly("augusta", "cascade");
         assertThat(terms.inPairs()).containsExactly("hills", "pale");
-        assertThat(terms.tsQuery()).isEqualTo("'augusta' | 'cascade' | 'hills' & ('pale')");
+        assertThat(terms.tsQuery()).isEqualTo("'augusta' | 'cascade' | ('hills') & ('pale')");
     }
 
     @Test
@@ -25,7 +27,7 @@ class CandidateTermsTest {
         CandidateTerms terms = CandidateTerms.of(
                 List.of("a", "b", "c", "d"), Map.of("a", 2000L, "b", 3000L, "c", 4000L, "d", 5000L));
 
-        assertThat(terms.tsQuery()).isEqualTo("'a' | 'b' & ('c' | 'd') | 'c' & ('d')");
+        assertThat(terms.tsQuery()).isEqualTo("'a' | ('b') & ('c' | 'd') | ('c') & ('d')");
     }
 
     @Test
@@ -34,6 +36,24 @@ class CandidateTermsTest {
 
         assertThat(terms.anyOf()).containsExactly("special");
         assertThat(terms.tsQuery()).isEqualTo("'special'");
+    }
+
+    @Test
+    void wordsInNoProductDoNotReplaceTheRarestWord() {
+        CandidateTerms terms = CandidateTerms.of(
+                List.of("zzz", "qqq", "special", "pale"), Map.of("special", 1933L, "pale", 6370L));
+
+        assertThat(terms.anyOf()).containsExactly("qqq", "zzz", "special");
+        assertThat(terms.inPairs()).containsExactly("pale");
+    }
+
+    @Test
+    void manyCommonWordsKeepTheConditionShort() {
+        List<String> words = IntStream.range(0, 1000).mapToObj(n -> "w" + n).toList();
+        String query = CandidateTerms.of(words, words.stream().collect(Collectors.toMap(word -> word, word -> 5000L)))
+                .tsQuery();
+
+        assertThat(query.length()).isLessThan(200_000);
     }
 
     @Test

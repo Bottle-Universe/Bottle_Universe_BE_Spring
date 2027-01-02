@@ -28,6 +28,7 @@ import org.springframework.util.MultiValueMap;
 
 import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -567,6 +568,99 @@ class ProductDisplayNamesIntegrationTest extends PostgresRedisTestcontainersBase
     }
 
     @Test
+    void koreanLabelIsComparedWithKoreanNames() {
+        insertNamed("cass", "Cass Fresh", "맥주", "카스 프레시", "Cass Fresh", "카스 후레쉬", "카스");
+        insertNamed("ob", "OB Lager Beer", "맥주", "OB 라거", "OB Lager Beer", "오비 맥주");
+        insertNamed("frontera", "Zenne y Frontera", "맥주", "젠느 이 프론테라", "Zenne y Frontera");
+        insertNamed("mac_double", "Macallan 12 Double Cask", "위스키", "맥캘란 12년 더블 캐스크", "Macallan 12 Double Cask");
+        insertNamed("wine_2015", "Bonnet 2015 Blanc", "와인", "샤또 보네 블랑 2015", "Château Bonnet Blanc 2015");
+        insertNamed("sake_cass", "かす", "사케", "카스", "Kasu");
+
+        // 제조사나 수입사는 상품 이름에 없어도 된다.
+        assertHit("cass", Map.of("producer", "오비맥주", "brand", "카스", "expression", "프레시", "category", "맥주"));
+        assertHit("cass", Map.of("producer", "오비맥주", "expression", "카스 후레쉬 생맥주 500ml", "category", "맥주"));
+        assertHit("mac_double", Map.of(
+                "producer", "디앤피스피리츠", "brand", "맥켈란", "expression", "더블 캐스크", "age", "12", "category", "위스키"));
+        assertHit("wine_2015", Map.of(
+                "producer", "Château Bonnet", "expression", "샤또 보네 블랑", "vintage", "2015", "category", "와인"));
+        // 글자를 틀리게 읽었거나 단어가 빠졌거나 연도가 다르면 사용자가 고르게 한다.
+        assertThat(candidateIds(lookup(Map.of("expression", "샤또 보테 블랑", "vintage", "2015", "category", "와인"))))
+                .containsExactly("wine_2015");
+        assertThat(candidateIds(lookup(Map.of("brand", "맥캘란", "expression", "캐스크", "category", "위스키"))))
+                .containsExactly("mac_double");
+        assertThat(candidateIds(lookup(Map.of("expression", "샤또 보네 블랑", "vintage", "2019", "category", "와인"))))
+                .containsExactly("wine_2015");
+        // 회사만 같거나 이름 속의 글자가 우연히 맞는 상품은 보여 주지 않는다.
+        assertMiss(Map.of("producer", "오비맥주", "brand", "한맥", "category", "맥주"));
+        assertMiss(Map.of("producer", "하이트진로", "brand", "테라", "category", "맥주"));
+        // 주종을 모르면 이름이 같은 다른 주종도 함께 보여 준다.
+        assertThat(candidateIds(lookup(Map.of("brand", "카스", "confidence", 0.9)))).contains("cass", "sake_cass");
+    }
+
+    @Test
+    void koreanLabelIsNotCertainWhenOnlyPartOfTheNameIsTheSame() {
+        insertNamed("fresh", "Fresh Ale", "맥주", "프레시", "Fresh Ale");
+        insertNamed("klaud", "Kloud", "맥주", "클라우드", "Kloud");
+        insertNamed("klaud_light", "Lotte Kloud Light", "맥주", "롯데 클라우드 라이트", "Lotte Kloud Light");
+
+        // 상표까지 읽었는데 나머지만 같으면 다른 상품일 수 있다.
+        assertThat(candidateIds(lookup(Map.of("brand", "카스", "expression", "프레시", "category", "맥주"))))
+                .containsExactly("fresh");
+        assertHit("klaud", Map.of("producer", "오비맥주", "brand", "Kloud", "expression", "클라우드", "category", "맥주"));
+        // 생산자까지 들어간 이름이 있어도 나머지가 이름 전체와 같은 상품을 빠뜨리지 않는다.
+        assertThat(candidateIds(lookup(Map.of("producer", "롯데", "expression", "클라우드", "category", "맥주"))))
+                .containsExactly("klaud", "klaud_light");
+        // 주종만 적혀 있으면 견줄 이름이 없다.
+        assertMiss(Map.of("expression", "위스키", "age", "12", "category", "위스키"));
+    }
+
+    @Test
+    void scannedLabelWithOnlyTheProducerIsNotATypedSearch() {
+        insertProduct("beer_sakura", "Sakura", "맥주");
+        insertSake("sake_sakura", "櫻", "사쿠라", "Sakura");
+
+        assertThat(scan(Map.of("producer", "Sakura"))).containsEntry("status", "HIT")
+                .extracting("product.id").isEqualTo("beer_sakura");
+        assertThat(scan(Map.of("producer", "사쿠라"))).containsEntry("status", "HIT")
+                .extracting("product.id").isEqualTo("sake_sakura");
+    }
+
+    @Test
+    void koreanLabelTellsSameNamedProductsApartByStrength() {
+        insertNamed("dalmore_40", "Dalmore 50 A", "위스키", "달모어 50년", "Dalmore 50 Year Old");
+        insertNamed("dalmore_52", "Dalmore 50 B", "위스키", "달모어 50년", "Dalmore 50 Year Old");
+        setAbv("dalmore_40", 40.0);
+        setAbv("dalmore_52", 52.8);
+
+        assertThat(candidateIds(lookup(Map.of("producer", "달모어", "age", "50", "category", "위스키"))))
+                .contains("dalmore_40", "dalmore_52");
+        assertHit("dalmore_52", Map.of("producer", "달모어", "age", "50", "abv", 52.8, "category", "위스키"));
+    }
+
+    /** 사진 대신 라벨에서 읽은 값을 보낸다. */
+    private Map<String, Object> scan(Map<String, String> label) {
+        MultiValueMap<String, Object> form = new LinkedMultiValueMap<>();
+        label.forEach(form::add);
+        HttpHeaders multipart = new HttpHeaders();
+        multipart.setContentType(MediaType.MULTIPART_FORM_DATA);
+        Map<String, Object> scan = restTemplate.postForObject("/scan", new HttpEntity<>(form, multipart), Map.class);
+        return (Map<String, Object>) scan.get("result");
+    }
+
+    private void assertHit(String id, Map<String, Object> label) {
+        Map<String, Object> result = lookup(label);
+        assertThat(result).as(label.toString()).containsEntry("status", "HIT");
+        assertThat(product(result)).as(label.toString()).containsEntry("id", id);
+    }
+
+    /** 웹 검색은 하지 않는다고 밝혀야 못 찾은 라벨을 웹에서 찾지 않는다. */
+    private void assertMiss(Map<String, Object> label) {
+        Map<String, Object> body = new HashMap<>(label);
+        body.put("web_search", false);
+        assertThat(lookup(body)).as(label.toString()).containsEntry("status", "MISS");
+    }
+
+    @Test
     void labelWithHundredsOfCommonWordsIsStillSearched() {
         jdbcClient.sql("""
                 INSERT INTO products (id, name, category, country, source, search_text, doc_tokens, search_tokens)
@@ -688,13 +782,8 @@ class ProductDisplayNamesIntegrationTest extends PostgresRedisTestcontainersBase
         assertThat(product(lookup(clear))).as("먼저 있던 상품").containsEntry("id", "founders_old");
         assertThat(candidateIds(lookup(partial))).as("묶인 상품은 한 번만")
                 .containsExactly("nadurra", "founders_old", "nadurra_oloroso");
-        MultiValueMap<String, Object> form = new LinkedMultiValueMap<>();
-        form.add("producer", "Glenlivet");
-        form.add("expression", "Founders Reserve");
-        HttpHeaders multipart = new HttpHeaders();
-        multipart.setContentType(MediaType.MULTIPART_FORM_DATA);
-        Map<String, Object> scan = restTemplate.postForObject("/scan", new HttpEntity<>(form, multipart), Map.class);
-        assertThat(product((Map<String, Object>) scan.get("result"))).as("촬영").containsEntry("id", "founders_old");
+        assertThat(product(scan(Map.of("producer", "Glenlivet", "expression", "Founders Reserve")))).as("촬영")
+                .containsEntry("id", "founders_old");
 
         jdbcClient.sql("UPDATE products SET is_active = false WHERE id = 'founders_old'").update();
         assertThat(product(lookup(clear))).as("먼저 있던 상품이 비활성").containsEntry("id", "founders_new");
